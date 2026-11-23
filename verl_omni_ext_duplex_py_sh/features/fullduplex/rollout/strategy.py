@@ -1,0 +1,1232 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""全双工 rollout 策略（MiniCPM-o 4.5 原生 duplex）。
+
+一次 :meth:`generate` 只驱动一个引擎侧 duplex session 跑完一条 RL 样本：
+
+- 请求里的 ``audio_data`` 归一化成一条连续波形；
+- :class:`DuplexSessionDriver` 跑一条不切段的流：整条波形按 unit 逐个 append，
+  fence 从不动，同时持续抽干 stage-0 token 流和最终语音波形；
+- 结果变成 ``TokenOutput``：``token_ids`` 是 stage-0 policy 流，
+  ``extra_fields["final_audio"]`` 是最终语音波形（不属于 token 流）。
+
+会话容量由 per-server 的 asyncio 信号量控制，容量取引擎读的同一处真源：adapter 的
+``deploy_overrides()["duplex_session"]["max_sessions"]``。
+
+logprobs（GSPO 的 ``old_log_probs``）不能走 per-request sampling params——duplex
+runtime 在 ``plan_append`` 里会丢掉它们——所以在 caller 要求时
+（``sampling_params["logprobs"]``）通过
+``runtime_config["duplex_stage_sampling_params"]["0"]`` 在开会话时注入。
+
+相对上游参考实现，差异只有两处：
+- 决策策略类不再写死，走 :func:`resolve_duplex_policy`（阶段 2 换模型可复用）；
+- import 指向 ext 内的 ``driver`` / ``config``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import hashlib
+import logging
+import os
+from collections.abc import Mapping
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from verl.workers.rollout.replica import TokenOutput
+from vllm_omni.lora.request import LoRARequest
+
+from verl_omni.pipelines.rollout_request import OmniRolloutRequest
+from verl_omni.workers.config import OmniModelConfig
+from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+from verl_omni_ext.features.fullduplex.rollout.config import (
+    DuplexRolloutConfig,
+    OmniRolloutConfig,
+    coerce_omni_rollout_config,
+)
+from verl_omni_ext.features.fullduplex.rollout.driver import DuplexSessionDriver, _unit_input_text
+from verl_omni_ext.features.fullduplex.rollout.policy import resolve_duplex_policy
+
+logger = logging.getLogger(__name__)
+
+_WARNED_ONCE: set[str] = set()
+
+
+def _warn_once(tag: str, message: str, *args: Any) -> None:
+    """每进程只报一次：sidecar 断链要能被 grep 到，又不能逐样本刷屏。"""
+    if tag in _WARNED_ONCE:
+        return
+    _WARNED_ONCE.add(tag)
+    logger.warning(message, *args)
+    print(f"[verl-omni] WARNING {message % args}", flush=True)
+
+_DEFAULT_INPUT_SAMPLE_RATE_HZ = 16000
+
+# 池化音频 embedding 的帧长（16 kHz 下 100 ms）。serving adapter 会把参考音频
+# 裁剪到整数个该帧长，使引擎首次 append 的 scheduler 预留量与嵌入 token 数严格相等。
+_DUPLEX_SAMPLES_PER_AUDIO_TOKEN = 1600
+# 官方 Realtime 客户端随模型打包、按 session 传入的参考音色（assets/HT_ref_audio.wav）。
+_DUPLEX_REF_AUDIO_ASSET = "HT_ref_audio.wav"
+
+
+def _continuous_stop_distance(timeline: Any) -> Optional[int]:
+    """用户开口到模型首次非 speak 决策之间的 unit 数。
+
+    对齐 R_int 时基：onset 是第一个 ``is_speech`` unit，stop 是「模型已经说过话
+    之后」第一个非 ``speak`` 决策 unit。句首的若干 ``listen`` 不算 stop——模型
+    还没接话。``None`` 表示开口后一直没有让出话轮。
+    """
+    onset = next((row.unit_idx for row in timeline if row.is_speech), None)
+    if onset is None:
+        return None
+    spoke = False
+    for row in timeline:
+        # onset 行本身要计入：模型可能在用户开口的同一个 unit 上让出话轮，
+        # 跳过它会报出一个更晚的 stop。
+        if row.unit_idx < onset:
+            continue
+        if row.decision == "speak":
+            spoke = True
+            continue
+        if spoke and row.decision is not None:
+            return row.unit_idx - onset
+    return None
+
+
+def _observed_until_seconds(timeline: Any, unit_seconds: float) -> float:
+    """rollout 实际推进到的音频时刻（秒）：最后一个已消费 unit 的结束时间。
+
+    与参考实现 ``current_chunk_end_t`` 同义——衡量「流走到了哪里」，而不是
+    「用户说到哪里」。reward 用它过滤「开始时间在视线之外」的问题：只要那段
+    音频真的被喂进模型，即使全是静默也算观察到。被 ``max_units`` /
+    ``response_length`` 截断时，timeline 只到截断点，值自然缩短。
+    """
+    last_idx = -1
+    for row in timeline:
+        last_idx = max(last_idx, int(row.unit_idx))
+    if last_idx < 0:
+        return 0.0
+    return (last_idx + 1) * unit_seconds
+
+
+def _truncate_timeline(timeline: Any, limit: int) -> list[Any]:
+    """把 timeline 截到累计 ``limit`` 个 token，供 ``response_length`` 保护用。
+
+    单个 unit 生成的内容可能把总长顶过预算；最后一个越界 unit 保留其决策与用户
+    语音标记，只裁掉超出预算的 token，让 timeline / mask / reply_meta 共用同一
+    条截断后的 token 流。
+    """
+    kept: list[Any] = []
+    used = 0
+    for row in timeline:
+        remaining = limit - used
+        if remaining <= 0:
+            break
+        if len(row.token_ids) <= remaining:
+            kept.append(row)
+            used += len(row.token_ids)
+            continue
+        cut = copy.copy(row)
+        cut.token_ids = list(row.token_ids[:remaining])
+        cut.cumulative_token_count = used + remaining
+        kept.append(cut)
+        break
+    return kept
+
+
+_NO_REPLY_TEXT = "NO REPLY"
+
+
+def _attribute_question(
+    qa: Optional[list[dict[str, Any]]], trigger_t: float, fallback_index: int
+) -> tuple[str, str]:
+    """按触发时刻对齐到数据集 ``qa`` 里的问题（参考实现 ``last_question_id``）。
+
+    参考实现是在「问题事件」触发回答时把当前 ``last_question_id`` 写进 reply，
+    所以对齐键是**问题被提出的时刻**（``ask_t``），不是评估用的小 span。数据里
+    span 常是 0.1 s 的回答窗口，用它判所属问题会在模型抢答（span 开始前就已开口）
+    时漏配；``ask_t`` 缺失时才退回 span 起点。
+
+    取 ``ask_t <= trigger_t`` 的最近一个问题；完全没有更早的问题时返回合成 id，
+    ``triggered_by`` 记 ``audio``（没有问答事件，属于主动发言）。
+    """
+    latest_ask = None
+    latest_id: Optional[str] = None
+    for idx, item in enumerate(qa or []):
+        span = item.get("span") or {}
+        ask_t = float(item.get("ask_t", span.get("start_t", item.get("t", 0.0))))
+        qid = item.get("question_id") or f"q{idx + 1}"
+        if ask_t <= trigger_t and (latest_ask is None or ask_t >= latest_ask):
+            latest_ask, latest_id = ask_t, qid
+    if latest_id is not None:
+        return latest_id, "question"
+    return f"q{fallback_index}", "audio"
+
+
+def _build_reply_meta(
+    timeline: list[Any],
+    tokenizer: Any,
+    decision_token_ids: Optional[dict[str, int]],
+    unit_seconds: float,
+    qa: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """把连续流 timeline 切成自然对话轮，供 reward 逐轮打分。
+
+    一轮 = 一段极大连续的 ``speak`` unit（一个完整回答）。两个断轮信号，都在遇到
+    下一个 ``speak`` 时才 flush，让断轮那一行自己的正文留在当前轮：
+
+      - 模型 emit ``listen``：让出话轮，无论该行有没有用户语音；
+      - 非 ``speak`` 行出现用户语音：用户开口，即使决策是 ``None`` 的续写行。
+
+    ``decision=None`` 本身不算断轮——它是同一轮生成内容的续写行（例如
+    ``...<|chunk_eos|><tts_pad>...``），必须并回当前轮。``speak`` 只做轮的起点
+    标记：正文通常散落在 ``decision=None`` / ``listen`` 的 unit 上（每个 unit 最多
+    20 个 token 后由 ``chunk_eos`` 收尾），所以轮开始后所有 unit 的 token 都要收，
+    决策 token 只是边界信息。
+
+    合并粒度有意比参考实现（每个 RESPOND 一条 reply）更粗：模型连续 speak 时即使
+    用户中途插话也不切，只有模型自己让出话轮（``listen``）或用户开口时才断轮。
+
+    字段语义对齐参考实现（``tool_agent_loop._run_streaming``）：``start_t`` 与
+    ``end_t`` 都是**触发边界**（模型决定开口的那个 unit 的结束时刻），回答按
+    瞬时事件处理，不按 token 数估时长。``question_id`` / ``triggered_by`` 按
+    触发时刻对齐数据集 ``qa`` 的 ``ask_t``：有更早的问题记 ``question``，否则
+    记 ``audio``；没有 qa 时用合成 ``qN``。
+
+    文本按轮把所有 token id 拼成单条序列后 decode 一次，避免逐 unit decode 再
+    拼接产生 BPE 边界伪字符。decode 时 ``skip_special_tokens=True``：``<tts_pad>``
+    / ``<|chunk_eos|>`` / ``<|turn_eos|>`` 等控制 token 不进 reward 文本；
+    ``<answer>`` 是普通词表 token，会保留。没有回答内容的轮给 ``NO REPLY``。
+
+    已知局限：静默停顿期间用户的一声「嗯」会被当成新问题；无 barge-in 实现下，
+    用户新问题若整个落在模型 speak unit 内（重叠），gap 看不到、两轮会合并。
+    这两种最终靠数据集 ``ai_turns`` 的时间跨度对齐纠正。
+    """
+    drop_ids: set[int] = set()
+    if isinstance(decision_token_ids, dict):
+        for key in ("listen_token_id", "speak_token_id"):
+            value = decision_token_ids.get(key)
+            if isinstance(value, int) and value >= 0:
+                drop_ids.add(value)
+
+    reply_meta: list[dict[str, Any]] = []
+    turn_ids: list[int] = []
+    turn_start: Optional[int] = None
+    turn_ended = False
+
+    def flush() -> None:
+        nonlocal turn_ids, turn_start, turn_ended
+        if turn_start is None:
+            return
+        text = ""
+        if tokenizer is not None and turn_ids:
+            # skip_special_tokens 去掉 tts/chunk/turn/eos 等控制 token；
+            # <answer> 不在 tokenizer 的 special 列表里，作为正文保留。
+            text = tokenizer.decode(turn_ids, skip_special_tokens=True).strip()
+        trigger_t = (turn_start + 1) * unit_seconds
+        question_id, triggered_by = _attribute_question(
+            qa, trigger_t, len(reply_meta) + 1
+        )
+        reply_meta.append(
+            {
+                "question_id": question_id,
+                "start_t": trigger_t,
+                "end_t": trigger_t,
+                "triggered_by": triggered_by,
+                "text": text or _NO_REPLY_TEXT,
+            }
+        )
+        turn_ids, turn_start, turn_ended = [], None, False
+
+    for row in timeline:
+        if row.decision == "speak":
+            if turn_start is not None and turn_ended:
+                flush()
+            if turn_start is None:
+                turn_start = row.unit_idx
+            turn_ended = False
+        # 轮开始后每个 unit 都贡献 token：正文大多在 decision=None / listen 的行上，
+        # 只收 speak 行会把回答内容全部丢掉。
+        if turn_start is not None:
+            turn_ids.extend(token for token in row.token_ids if token not in drop_ids)
+            # listen = 模型让出话轮；非 speak 行上的用户语音 = 用户开口。
+            # 两者都标记断轮，但留到下一个 speak 才 flush，保证该行正文归当前轮。
+            # speak 行上的用户语音（模型说个不停盖过用户）不触发——按约定不切。
+            if row.decision == "listen" or (row.decision != "speak" and row.is_speech):
+                turn_ended = True
+
+    flush()
+    return reply_meta
+
+
+def _discard_task_result(task: "asyncio.Future[Any]") -> None:
+    """取走后台任务的结果，避免事件循环关闭时报警。"""
+    if not task.cancelled():
+        task.exception()
+
+
+def _convert_token_to_id(tokenizer: Any, token: str) -> int | None:
+    """把一个特殊 token 字符串解析成 id（与 adapter 同语义）。"""
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    value = None
+    if callable(convert):
+        value = convert(token)
+        if isinstance(value, list):
+            value = value[0] if len(value) == 1 else None
+    if value is None:
+        token_id = -1
+    else:
+        try:
+            token_id = int(value)
+        except (TypeError, ValueError):
+            token_id = -1
+    unk_token_id = getattr(tokenizer, "unk_token_id", None)
+    if token_id >= 0 and token_id != unk_token_id:
+        return token_id
+    encode = getattr(tokenizer, "encode", None)
+    if callable(encode):
+        try:
+            ids = list(encode(token, add_special_tokens=False))
+        except TypeError:
+            ids = list(encode(token))
+        if len(ids) == 1:
+            try:
+                candidate = int(ids[0])
+            except (TypeError, ValueError):
+                candidate = -1
+            if candidate >= 0 and candidate != unk_token_id:
+                return candidate
+    return None
+
+
+def build_duplex_runtime_config(
+    tokenizer: Any,
+    duplex: DuplexRolloutConfig,
+    sampling_params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """组装原生 duplex session 的 per-session ``runtime_config``。
+
+    引擎 serving adapter 本该自己注入的默认值这里全都要显式给出：stage token
+    预算、决策 stop token、scheduler token id。token 一律对引擎 tokenizer 解析，
+    所以跟随 checkpoint，而不是写死词表。
+
+    stage-0 采样来自 verl 的 rollout 参数。duplex runtime 会丢掉 per-request
+    sampling params（``plan_append`` 不用它们），所以必须放在
+    ``duplex_stage_sampling_params["0"]`` 里。``temperature`` / ``top_k`` /
+    ``top_p`` 原样透传：上报的 log-prob 是全词表上的
+    ``log_softmax(logits / temperature)``，与 actor 重算的完全一致；只截断或只惩罚
+    采样本身会让 rollout 静默 off-policy。verl 默认值（``-1 / 1.0``）下抽样分布
+    就是上报分布。
+
+    重复惩罚不是 rollout 旋钮：它属于模型原生 duplex 解码，在引擎 sampler 内部
+    应用。
+    """
+    sampling_params = dict(sampling_params or {})
+    sampling_params.pop("repetition_penalty", None)
+    stage0_params: dict[str, Any] = {
+        "temperature": float(sampling_params.pop("temperature", 1.0)),
+        "top_k": int(sampling_params.pop("top_k", -1)),
+        "top_p": float(sampling_params.pop("top_p", 1.0)),
+    }
+    logprobs = sampling_params.pop("logprobs", None)
+    if isinstance(logprobs, bool):
+        logprobs = 0 if logprobs else None
+    if isinstance(logprobs, int) and logprobs >= 0:
+        stage0_params["logprobs"] = logprobs
+
+    stop_token_ids: list[int] = []
+    for token in duplex.stage0_stop_tokens:
+        token_id = _convert_token_to_id(tokenizer, token)
+        if token_id is not None and token_id not in stop_token_ids:
+            stop_token_ids.append(token_id)
+    if not stop_token_ids:
+        logger.warning("Could not resolve native stage-0 stop tokens; duplex turn termination is not guaranteed.")
+    if stop_token_ids:
+        stage0_params["stop_token_ids"] = stop_token_ids
+
+    runtime_config: dict[str, Any] = {
+        "duplex_stage_max_tokens": {
+            "0": duplex.stage0_max_tokens,
+            "1": duplex.stage1_max_tokens,
+        },
+        "duplex_stage_sampling_params": {
+            "0": stage0_params,
+            "1": {"min_tokens": duplex.stage1_min_tokens},
+        },
+    }
+    for token in duplex.stage0_scheduler_tokens:
+        scheduler_token_id = _convert_token_to_id(tokenizer, token)
+        if scheduler_token_id is not None:
+            runtime_config["duplex_scheduler_token_id"] = scheduler_token_id
+            break
+
+    # 引擎侧 runtime extension 由 ``load_duplex_runtime_extension(path)`` 无参
+    # 构造，拿不到 model config，也就拿不到 tokenizer；但每个 session 都会收到
+    # 这里构造的 ``runtime_config``（``configure_sampling_params`` /
+    # ``plan_append``）。决策 token id 在这里解析后随 config 下发，引擎不必再靠
+    # 环境变量去找 checkpoint。
+    special_tokens = getattr(resolve_duplex_policy(), "SPECIAL_TOKEN_FIELDS", {})
+    decision_token_ids: dict[str, int] = {}
+    for name in ("listen", "speak"):
+        token = special_tokens.get(f"{name}_token_id")
+        if not token:
+            continue
+        token_id = _convert_token_to_id(tokenizer, token)
+        if token_id is not None:
+            decision_token_ids[name] = token_id
+    if decision_token_ids:
+        runtime_config["duplex_decision_token_ids"] = decision_token_ids
+    return runtime_config
+
+
+def ref_audio_asset_path(model_path: Optional[str], override: Optional[str] = None) -> Optional[str]:
+    """解析原生 duplex 的参考音色。
+
+    ``override``（rollout 配置 ``engine_kwargs.vllm_omni.duplex_ref_audio``）优先，
+    方便做 A/B；否则用 ``<model_path>/assets/HT_ref_audio.wav``（存在时），否则
+    None。官方 Realtime 客户端每个 session 都传这个 asset，verl 必须喂同一个
+    参考音色。
+    """
+    if override:
+        return override
+    if not model_path:
+        return None
+    candidate = Path(model_path) / "assets" / _DUPLEX_REF_AUDIO_ASSET
+    return str(candidate) if candidate.is_file() else None
+
+
+def attach_first_append_context_tokens(
+    runtime_config: dict[str, Any],
+    tokenizer: Any,
+    instructions: Optional[str],
+    initial_user_text: Optional[str],
+) -> dict[str, Any]:
+    """钉死引擎必须预留的 session context token 数。
+
+    对齐 ``MiniCPMO45NativeDuplexServingAdapter._apply_first_append_context_tokens``。
+    首次 data-plane append 在第一个 unit 之前携带 system 模板和参考音频 embedding，
+    scheduler 按这个数预留 prompt 槽位。数不准时引擎会退回悲观估计（默认 48 + 参考
+    帧数 + 8），多出来的部分变成真实 context 前面的 pad embedding，把模型注意到的
+    所有位置整体后移——它就会在第一个 unit 上答复（垃圾），而不是输出
+    ``<|listen|>``。
+    """
+    if tokenizer is None:
+        return runtime_config
+    policy_cls = resolve_duplex_policy()
+
+    ref_samples = 0
+    ref_data = runtime_config.get("ref_audio_data")
+    if isinstance(ref_data, str) and ref_data:
+        with suppress(Exception):
+            ref_samples = len(base64.b64decode(ref_data, validate=True)) // 4
+    prefix, suffix = policy_cls.session_context_texts(
+        instructions,
+        ref_samples > 0,
+        initial_user_text,
+    )
+    try:
+        prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+        suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
+    except Exception as exc:
+        raise RuntimeError(
+            "Cannot tokenize the duplex session-context prefix/suffix; without the exact reserve the "
+            f"engine prefills pad embeddings and misaligns every position: {exc}"
+        ) from exc
+    runtime_config["duplex_first_append_context_tokens"] = (
+        len(prefix_ids) + policy_cls.audio_token_count(ref_samples) + len(suffix_ids)
+    )
+    return runtime_config
+
+
+def attach_native_ref_audio(runtime_config: dict[str, Any], wav: Any) -> dict[str, Any]:
+    """把参考音频 clip 嵌进 duplex session 的 ``runtime_config``。
+
+    对齐 ``MiniCPMO45NativeDuplexServingAdapter``（vllm-omni
+    ``experimental/fullduplex/minicpmo45/adapter.py``）：参考音频解码成单声道
+    16 kHz float32，裁到整数个池化音频 embedding（100 ms 帧），以
+    ``ref_audio_data``（base64 pcm_f32le）/ ``ref_audio_format`` /
+    ``ref_audio_sample_rate_hz`` 交给引擎。
+
+    引擎的 session-context builder（``stage0._prepare_session_context``）把它作为
+    前置 context，用 ``<|audio_start|>`` / ``<|audio_end|>`` 包起来。没有它
+    stage-0 prompt 就没有参考说话人上下文，模型会退化成反复输出垃圾而不是让出
+    ``<|listen|>``。
+    """
+    waveform, source_rate = DuplexStrategy._decode_audio(wav, None)
+    if waveform.ndim > 1:
+        waveform = waveform.mean(axis=1)
+    waveform = np.ascontiguousarray(waveform.astype(np.float32), dtype=np.float32)
+    if source_rate is not None and source_rate != _DEFAULT_INPUT_SAMPLE_RATE_HZ:
+        waveform = DuplexStrategy._resample(waveform, source_rate, _DEFAULT_INPUT_SAMPLE_RATE_HZ)
+    usable = (int(waveform.size) // _DUPLEX_SAMPLES_PER_AUDIO_TOKEN) * _DUPLEX_SAMPLES_PER_AUDIO_TOKEN
+    if usable:
+        waveform = waveform[:usable]
+    runtime_config["ref_audio_data"] = base64.b64encode(waveform.tobytes()).decode("ascii")
+    runtime_config["ref_audio_format"] = "pcm_f32le"
+    runtime_config["ref_audio_sample_rate_hz"] = _DEFAULT_INPUT_SAMPLE_RATE_HZ
+    return runtime_config
+
+
+def _waveform_fingerprint(waveform: Any, sample_rate: int = _DEFAULT_INPUT_SAMPLE_RATE_HZ) -> dict[str, Any]:
+    """与数据集侧同构的波形指纹（采样数 / 时长 / RMS / sha256）。
+
+    两侧对同一份 16 kHz float32 单声道波形做相同的 canonicalize，sha256 可直接
+    逐字节比对；rollout 用它证明拿到的就是数据集里的完整音频。
+    """
+    array = np.ascontiguousarray(waveform, dtype=np.float32).reshape(-1)
+    if array.size:
+        rms = float(np.sqrt(np.mean(np.square(array, dtype=np.float64))))
+    else:
+        rms = 0.0
+    return {
+        "samples": int(array.size),
+        "seconds": round(float(array.size) / sample_rate, 6),
+        "rms": round(rms, 6),
+        "sha256": hashlib.sha256(array.tobytes()).hexdigest(),
+    }
+
+
+def _bucket_video_frames(frames: Any, unit_seconds: float) -> dict[int, list[str]]:
+    """把 ``[{"t", "b64"}]`` 按 unit 分桶，每 unit 只留最后一帧。
+
+    引擎每个 emit unit 至多挂 1 帧，多发会排队漂移；同 unit 内的更早帧直接
+    丢弃（保留时间上最接近 unit 结束的那张）。
+    """
+    if not frames or unit_seconds <= 0:
+        return {}
+    by_unit: dict[int, str] = {}
+    dropped = 0
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        encoded = frame.get("b64")
+        if not isinstance(encoded, str) or not encoded:
+            continue
+        try:
+            unit_idx = int(float(frame.get("t", 0.0)) // unit_seconds)
+        except (TypeError, ValueError):
+            continue
+        if unit_idx < 0:
+            continue
+        if unit_idx in by_unit:
+            dropped += 1
+        by_unit[unit_idx] = encoded
+    if dropped:
+        logger.warning(
+            "duplex video: dropped %d frame(s) sharing a unit (engine attaches at most 1 frame per emitted unit)",
+            dropped,
+        )
+    return {idx: [b64] for idx, b64 in sorted(by_unit.items())}
+
+
+class DuplexStrategy(ARStrategy):
+    """全双工 session 策略（MiniCPM-o 4.5 原生 duplex）。"""
+
+    rollout_config_cls = OmniRolloutConfig
+    model_config_cls = OmniModelConfig
+
+    def __init__(self, server: Any) -> None:
+        super().__init__(server)
+        self._pipeline_mode = "duplex"
+        self._duplex_semaphore: Optional[asyncio.Semaphore] = None
+
+    # ------------------------------------------------------------------
+    # 引擎侧初始化
+    # ------------------------------------------------------------------
+
+    def init_config(self, config: Any) -> Any:
+        # RolloutReplica 已经按 yaml 的 _target_ 实例化成 RolloutConfig，上游的
+        # omega_conf_to_dataclass 见对象原样返回，duplex 字段就丢；这里补回来。
+        return coerce_omni_rollout_config(config)
+
+    def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
+        # 在 ARStrategy 弹出它之前抓住 mode（ARStrategy 默认成 "thinker_only"）。
+        self._pipeline_mode = engine_kwargs.get("pipeline_mode", "duplex")
+        super().preprocess_engine_kwargs(engine_kwargs)
+
+    def _decision_token_ids(self) -> Optional[dict[str, int]]:
+        """driver 兜底路径用的 listen/speak id（对 tokenizer 解析）。
+
+        引擎正常会在输出元数据里报决策；这里只给「元数据里两种都没有」的原始
+        token 载荷兜底。解析不出来就不给（让 driver 走元数据路径），但绝不伪造
+        一个 id —— 错的 id 会让每一行 timeline 的决策都反掉。
+        """
+        tokenizer = getattr(self.server.model_config, "tokenizer", None)
+        if tokenizer is None:
+            return None
+        try:
+            return resolve_duplex_policy().token_ids_from_tokenizer(tokenizer)
+        except Exception:  # noqa: BLE001 - 兜底路径失败不该拖垮整条样本
+            logger.warning("Could not resolve duplex decision token ids from the tokenizer")
+            return None
+
+    def _duplex_unit_seconds(self) -> float:
+        """一个 unit 的秒数；唯一真源是 ``rollout.duplex.unit_ms``。"""
+        return self.server.config.duplex.unit_ms / 1000.0
+
+    def _duplex_input_sample_rate_hz(self) -> int:
+        """输入音频采样率；唯一真源是 ``rollout.duplex.input_sample_rate_hz``。"""
+        return self.server.config.duplex.input_sample_rate_hz
+
+    def _duplex_response_length(self) -> Optional[int]:
+        """rollout 侧 response token 预算，与 agent loop 的 ``response_length`` 同源。
+
+        连续流没有天然结束点，unit 数一多就会超出预算；agent loop 在
+        ``response_length`` 上做切片，但 duplex 的 mask/timeline 是整段构建的，
+        切片后会错位。这里提前读预算，让 driver 在预算处停喂并同步截断时间线。
+        """
+        value = getattr(self.server.config, "response_length", None)
+        return int(value) if isinstance(value, int) and value > 0 else None
+
+    def _duplex_max_sessions(self) -> int:
+        """优先使用生成的引擎部署配置中的会话容量。"""
+        deploy_max_sessions = getattr(self, "_deploy_duplex_max_sessions", None)
+        if deploy_max_sessions is not None:
+            return deploy_max_sessions
+        if self._rollout_adapter is not None:
+            try:
+                overrides = self._rollout_adapter.deploy_overrides(pipeline_mode=self._pipeline_mode)
+            except Exception:
+                overrides = {}
+            if isinstance(overrides, dict):
+                if self._rollout_adapter.get_pipeline_id(self._pipeline_mode) == "qwen3_6_huanyu_duplex_thinker":
+                    from ._server_patch import _limit_duplex_concurrency
+
+                    _limit_duplex_concurrency(overrides, int(self.server.config.max_num_seqs))
+                duplex_session = overrides.get("duplex_session")
+                if isinstance(duplex_session, dict):
+                    max_sessions = duplex_session.get("max_sessions")
+                    if isinstance(max_sessions, int) and max_sessions > 0:
+                        return max_sessions
+        logger.warning("No adapter max_sessions found; defaulting duplex concurrency to 2.")
+        return 2
+
+    def _duplex_context_token_limit(self) -> Optional[int]:
+        """引擎 stage-0 的 context token 硬上限，喂 unit 前预算检查的比对基准。
+
+        优先级链（与引擎实际启动值逐层逼近，第一环命中即等于真值）：
+        1. deploy override 的 stage-0 ``max_model_len``——引擎就是按它启动的
+           （qwen3_6_huanyu_duplex_thinker.yaml 当前为 16384）；
+        2. ``self.server.config.max_model_len``（rollout 配置）；
+        3. ``prompt_length + response_length``（单工同款兜底合成）。
+
+        都拿不到时返回 None：不检查，行为与历史版本一致（上限保护退化为引擎
+        自己的 max_model_len 断言，超限即 EngineDeadError）。
+        """
+        if self._rollout_adapter is not None:
+            try:
+                overrides = self._rollout_adapter.deploy_overrides(pipeline_mode=self._pipeline_mode)
+            except Exception:
+                overrides = {}
+            stages = overrides.get("stages") if isinstance(overrides, dict) else None
+            for stage in stages or []:
+                if isinstance(stage, dict) and stage.get("stage_id") == 0:
+                    value = stage.get("max_model_len")
+                    if isinstance(value, int) and value > 0:
+                        return value
+        value = getattr(self.server.config, "max_model_len", None)
+        if isinstance(value, int) and value > 0:
+            return value
+        prompt_length = getattr(self.server.config, "prompt_length", None)
+        response_length = getattr(self.server.config, "response_length", None)
+        if isinstance(prompt_length, int) and prompt_length > 0 and isinstance(response_length, int) and response_length > 0:
+            return prompt_length + response_length
+        return None
+
+    def _ensure_semaphore(self) -> asyncio.Semaphore:
+        if self._duplex_semaphore is None:
+            capacity = self._duplex_max_sessions()
+            self._duplex_semaphore = asyncio.Semaphore(capacity)
+            logger.info("DuplexStrategy session semaphore capacity: %d", capacity)
+        return self._duplex_semaphore
+
+    # ------------------------------------------------------------------
+    # per-request 流程
+    # ------------------------------------------------------------------
+
+    def preprocess_input(
+        self,
+        request: OmniRolloutRequest,
+        sampling_params: dict[str, Any],
+        lora_request: Optional[LoRARequest],
+    ) -> tuple[dict[str, Any], Any]:
+        unsupported_fields = [
+            name
+            for name, value in (
+                ("prompt_mask", request.prompt.mask),
+                ("negative_prompt_ids", request.prompt.negative_token_ids),
+                ("extra_prompt_ids", request.prompt.extra_token_ids),
+                ("negative_extra_prompt_ids", request.prompt.negative_extra_token_ids),
+            )
+            if value is not None
+        ]
+        if unsupported_fields:
+            raise ValueError(f"DuplexStrategy does not support request fields: {', '.join(unsupported_fields)}")
+
+        audio_data = request.multi_modal_data().get("audio")
+        if not audio_data:
+            raise ValueError("DuplexStrategy requires audio_data with the sample's user audio stream.")
+
+        # 一条样本一条连续波形。多个 audio block 直接拼接，而不是分别 unit 化：
+        # 分别 unit 化会把每段尾部补零到整秒，凭空拼进对话里本来没有的静音。
+        input_sample_rate_hz = self._duplex_input_sample_rate_hz()
+        clips = [
+            self._normalize_utterance(item, input_sample_rate_hz) for item in audio_data
+        ]
+        waveform = np.concatenate(clips) if len(clips) > 1 else clips[0]
+
+        tokenizer = getattr(self.server.model_config, "tokenizer", None)
+        duplex = self.server.config.duplex
+        runtime_config = build_duplex_runtime_config(tokenizer, duplex, sampling_params)
+        # 引擎侧也要知道 context 上限：runtime extension（plan_append /
+        # _extend_prompt_budget）在引擎进程里构造 prompt，预算兜底在这里读。
+        context_limit = self._duplex_context_token_limit()
+        if context_limit is not None:
+            runtime_config["duplex_stage0_max_model_len"] = context_limit
+
+        # 逐样本 sidecar 由 dataset 放在 ``mm_processor_kwargs["duplex_meta"]``，
+        # agent-loop patch 原样带到这里。复制一份再 pop，不改请求对象。
+        request_meta = dict(request.prompt.mm_processor_kwargs or {})
+        duplex_meta = request_meta.pop("duplex_meta", None)
+        # 允许 OmegaConf DictConfig 等 Mapping（Ray/omega_conf 各层可能改包装类型）。
+        if isinstance(duplex_meta, Mapping):
+            duplex_meta = dict(duplex_meta)
+        else:
+            duplex_meta = {}
+            _warn_once(
+                "sidecar_missing",
+                "duplex sidecar 'duplex_meta' absent from mm_processor_kwargs "
+                "(keys=%s) — agent-loop patch inactive in this worker or dataset "
+                "did not emit it; per-sample text/ref_audio/video/fingerprint disabled",
+                sorted(request_meta),
+            )
+        instructions = duplex_meta.get("instructions") or duplex.instructions
+        initial_user_text = duplex_meta.get("initial_user_text") or duplex.initial_user_text
+
+        # 数据完整性校验：跨 dataloader → agent loop → server 三层序列化后，波形
+        # 必须与数据集逐字节一致。不一致说明链路丢帧/改采样率/被 padding，模型看到的
+        # 已经不是训练数据本身，必须显式失败而不是继续跑出「数字慢慢不对」。
+        actual_audio = _waveform_fingerprint(waveform, input_sample_rate_hz)
+        expected_audio = duplex_meta.get("audio_fingerprint")
+        if isinstance(expected_audio, Mapping):
+            logger.debug(
+                "duplex audio sample %s: dataset %s, rollout %s",
+                expected_audio.get("index"), expected_audio, actual_audio,
+            )
+            if (
+                expected_audio.get("samples") != actual_audio["samples"]
+                or expected_audio.get("sha256") != actual_audio["sha256"]
+            ):
+                raise RuntimeError(
+                    "duplex audio mismatch between dataset and rollout: "
+                    f"expected samples={expected_audio.get('samples')} sha256={expected_audio.get('sha256')}, "
+                    f"got samples={actual_audio['samples']} sha256={actual_audio['sha256']} "
+                    f"(dataset index {expected_audio.get('index')})"
+                )
+        else:
+            _warn_once(
+                "fingerprint_missing",
+                "duplex sidecar has no 'audio_fingerprint' (duplex_meta keys=%s) — "
+                "dataset copy predates the fingerprint contract; rollout waveform %s",
+                sorted(duplex_meta),
+                actual_audio,
+            )
+
+        # 引擎音频 embedding 缓存的内容 key：user audio 用 dataset 已校验的指纹
+        # （engine 与训练两侧同一个值），ref audio 用 agent loop 对 trim 后波形的哈希。
+        if isinstance(expected_audio, Mapping) and isinstance(expected_audio.get("sha256"), str):
+            runtime_config["duplex_waveform_sha256"] = expected_audio["sha256"]
+        ref_audio_sha = duplex_meta.get("ref_audio_sha256")
+        if isinstance(ref_audio_sha, str) and ref_audio_sha:
+            runtime_config["duplex_ref_audio_sha256"] = ref_audio_sha
+
+        # 参考音色：逐样本波形优先；没有才回退模型目录 asset。必须挂在
+        # ``attach_first_append_context_tokens`` 之前——该函数读 ``ref_audio_data``
+        # 算精确 reserve。
+        sample_ref_audio = duplex_meta.get("ref_audio")
+        if sample_ref_audio is not None:
+            attach_native_ref_audio(runtime_config, sample_ref_audio)
+        else:
+            # 按官方 Realtime 客户端的方式注入参考音色；没有嵌入参考音频时 session
+            # prompt 会退化，stage-0 反复输出垃圾而不是让出 <|listen|>。
+            model_dir = getattr(self.server.model_config, "local_path", None) or getattr(
+                self.server.model_config, "path", None
+            )
+            ref_audio_path = ref_audio_asset_path(model_dir, duplex.ref_audio)
+            if ref_audio_path is not None:
+                attach_native_ref_audio(runtime_config, ref_audio_path)
+            else:
+                logger.warning(
+                    "No duplex ref audio (config %r, asset %s under %r); duplex sessions run without a reference voice",
+                    duplex.ref_audio,
+                    _DUPLEX_REF_AUDIO_ASSET,
+                    model_dir,
+                )
+
+        # 输入语义：引擎的 session-context builder 从
+        # ``session_config["instructions"]`` 读 system prompt，从
+        # ``runtime_config["initial_user_text"]`` 读首句用户输入——正是官方 serving
+        # adapter 从客户端 session config 推导的两个字段。verl 绕过了 OpenAI
+        # session-format 层，必须自己显式传。
+        session_config: dict[str, Any] = {}
+        if instructions:
+            session_config["instructions"] = instructions
+        if initial_user_text:
+            runtime_config["initial_user_text"] = initial_user_text
+        # 必须在参考音频和首句用户输入都挂好之后跑：预留量要等于 worker 实际
+        # prefill 的 context。
+        attach_first_append_context_tokens(
+            runtime_config,
+            tokenizer,
+            instructions,
+            initial_user_text,
+        )
+
+        video_frames_by_unit = _bucket_video_frames(
+            duplex_meta.get("video_frames"),
+            self._duplex_unit_seconds(),
+        )
+
+        prompt = {
+            "duplex": {
+                "waveform": waveform,
+                "sample_rate_hz": input_sample_rate_hz,
+                "runtime_config": runtime_config or None,
+                "session_config": session_config or None,
+                "decision_token_ids": self._decision_token_ids(),
+            }
+        }
+        if video_frames_by_unit:
+            prompt["duplex"]["video_frames_by_unit"] = video_frames_by_unit
+        return prompt, None
+
+    async def run_generation(
+        self,
+        prompt: Any,
+        params: Any,
+        request_id: str,
+        lora_request: Optional[LoRARequest],
+        priority: int,
+    ) -> DuplexSessionDriver:
+        async with self._ensure_semaphore():
+            driver = await self._drive_session(prompt, request_id)
+        return driver
+
+    async def _drive_session(self, prompt: Any, request_id: str) -> DuplexSessionDriver:
+        spec = prompt["duplex"]
+        waveform = spec["waveform"]
+        sample_rate_hz = spec["sample_rate_hz"]
+        runtime_config = spec["runtime_config"]
+        session_config = spec.get("session_config")
+        video_frames_by_unit = spec.get("video_frames_by_unit") or {}
+
+        driver = DuplexSessionDriver(
+            self.server.engine,
+            session_id=request_id,
+            runtime_config=runtime_config,
+            session_config=session_config,
+            input_sample_rate_hz=sample_rate_hz,
+            # driver 这四个参数都没有默认值：唯一真源是 config.duplex。
+            silence_rms=self.server.config.duplex.silence_rms,
+            collect_poll_timeout_s=self.server.config.duplex.collect_poll_timeout_s,
+            max_empty_polls=self.server.config.duplex.max_empty_polls,
+            decision_token_ids=spec.get("decision_token_ids"),
+            tokenizer=getattr(self.server.model_config, "tokenizer", None),
+            # context 上限（引擎 stage-0 max_model_len）与单 unit decode 预算，
+            # driver 喂下一个 unit 前按这两项做预算检查。
+            context_token_limit=self._duplex_context_token_limit(),
+            stage0_max_tokens=self.server.config.duplex.stage0_max_tokens,
+        )
+        max_units = self.server.config.duplex.max_units
+        response_length = self._duplex_response_length()
+        # 预算截断标志挂在 driver 上：喂流循环里停喂时可能刚好等于预算（没有溢出
+        # token 可裁），process_output 单看长度差会漏报。
+        driver.response_length_capped = False
+        # Cap generation as well as training assembly. Otherwise the engine
+        # consumes the entire recording even when only its first units train,
+        # potentially overflowing the resumable request's context allocation.
+        streaming_limit = int(os.environ.get("DUPLEX_STREAMING_MAX_UNITS", "0") or 0)
+        if os.environ.get("DUPLEX_STREAMING_ASSEMBLY", "0") == "1" and streaming_limit > 0:
+            max_units = min(max_units, streaming_limit) if max_units > 0 else streaming_limit
+        try:
+            # 放在 try 里：open 失败时引擎侧可能已经建了 session，也必须拆掉。
+            await driver.open()
+            # 一条不切段的流：样本音频按 unit 逐个 append，不推 fence、不 commit、
+            # 不插静音。波形本身已经带着对话自己的停顿，与模型回复的重叠是信号而
+            # 不是 artifact。``feed_unit`` 每 1 s unit 出一个决策，fence 从不动，
+            # 所以整个 rollout 共用一个 request、一份 KV context。
+            truncated = False
+            for unit_idx, unit in enumerate(
+                self._unitize_waveform(waveform, sample_rate_hz, self._duplex_unit_seconds())
+            ):
+                # 预算保护：agent loop 会在 ``response_length`` 处硬切片。duplex 的
+                # mask / timeline / reply_meta 是按整段 token 流构建的，切片后必须
+                # 同步对齐；提前在预算处停喂，让所有衍生字段一起停在同一点。
+                if response_length is not None and len(driver.response_ids) >= response_length:
+                    truncated = True
+                    driver.response_length_capped = True
+                    break
+                record = await driver.feed_unit(
+                    unit.tobytes(),
+                    is_speech=None,
+                    max_units=max_units,
+                    video_frames=video_frames_by_unit.get(unit_idx),
+                )
+                if record is None:
+                    truncated = True
+                    break
+
+            # 不补尾部静音：录音在哪结束流就在哪结束。最后一个真实 unit 仍会返回
+            # 自己的决策和输出 chunk，所以说到一半的回复就在那里截断。喂静音让模型
+            # 说完会把对话里不存在的轮次塞进样本。
+            if truncated:
+                log_level = (
+                    logging.WARNING if driver.response_length_capped or driver.context_truncated else logging.DEBUG
+                )
+                logger.log(
+                    log_level,
+                    "[%s] continuous stream truncated (units=%d, tokens=%d, max_units=%d, response_length=%s, "
+                    "context_truncated=%s, context_token_limit=%s)",
+                    request_id,
+                    len(driver.timeline),
+                    len(driver.response_ids),
+                    max_units,
+                    response_length,
+                    driver.context_truncated,
+                    driver._context_token_limit,
+                )
+            logger.debug(
+                "[%s] continuous stream done: %d units, %d session tokens, waveform %d samples (%.3fs)",
+                request_id,
+                len(driver.timeline),
+                len(driver.response_ids),
+                int(waveform.size),
+                float(waveform.size) / float(sample_rate_hz),
+            )
+            # 收集最后决策之后的 stage-2 尾音；预算已满时不能再追加 token。
+            if not truncated:
+                await driver.drain_remaining()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 引擎级故障（副本崩溃 / EngineDeadError / RPC 断链）不把样本整个丢掉：
+            # driver 里已累积的 response_ids / timeline / 音频就是「已生成部分」，
+            # 与 context 预算截断同语义——按部分轨迹入组训练，reward 读
+            # observed_until_t 时钟本就按实际推进位置计。
+            # 标记 engine_failed 供 reward/trainer 区分；close 交给 finally。
+            # open 阶段就失败（如打在死副本上）没有任何可抢救的数据——连第一个
+            # unit 都没进模型，空轨迹交给 reward/trainer 只会产出 0 分噪声样本；
+            # 这种情况保持异常上抛，由 _run_prompt 走组内重试/失败路径。
+            if not driver.timeline and not driver.response_ids:
+                logger.exception(
+                    "[%s] duplex session failed before any unit was processed; "
+                    "nothing to salvage, propagating failure",
+                    request_id,
+                )
+                raise
+            logger.exception(
+                "[%s] duplex session failed mid-stream; salvaging partial trajectory "
+                "(units=%d, tokens=%d, audio=%s)",
+                request_id,
+                len(driver.timeline),
+                len(driver.response_ids),
+                driver.final_audio is not None,
+            )
+            driver.engine_failed = True
+        finally:
+            await self._close_driver(driver)
+        return driver
+
+    @staticmethod
+    async def _close_driver(driver: DuplexSessionDriver) -> None:
+        """即使调用方任务被取消也要关掉 session。
+
+        ``run_generation`` 占着一个 session 槽；泄漏一个引擎侧 session 会耗尽
+        deploy 的 ``max_sessions``，把之后所有 rollout 卡死。shield 让 close 在
+        取消之后继续跑，异常改在 done-callback 里取走。
+        """
+        close_task = asyncio.ensure_future(driver.close())
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            close_task.add_done_callback(_discard_task_result)
+            raise
+        except Exception:  # noqa: BLE001 - 拆会话不能掩盖真正的错误
+            logger.exception("[%s] duplex session close failed", driver.session_id)
+
+    def process_output(
+        self,
+        final_res: Any,
+        params: Any,
+        sampling_params: dict[str, Any],
+    ) -> TokenOutput:
+        if final_res is None or not hasattr(final_res, "result"):
+            raise RuntimeError("Duplex mode: generation did not produce a session result.")
+        session_result = final_res.result()
+
+        # agent loop 会在 ``response_length`` 处硬切片；duplex 的 mask / timeline /
+        # reply_meta 是按整段 token 流构建的，必须在同一处一起截断，否则切片后
+        # 长度对不上（adapter 侧会抛错或静默不应用 mask）。driver 已在预算处停喂，
+        # 但单个 unit 的输出仍可能把总长顶过预算，所以这里再兜一次底。
+        response_length = self._duplex_response_length()
+        response_ids = list(session_result.response_ids)
+        log_probs = session_result.log_probs
+        timeline = session_result.timeline
+        truncated_by_length = bool(getattr(final_res, "response_length_capped", False))
+        if response_length is not None and len(response_ids) > response_length:
+            response_ids = response_ids[:response_length]
+            if log_probs is not None:
+                log_probs = log_probs[:response_length]
+            timeline = _truncate_timeline(timeline, response_length)
+            truncated_by_length = True
+
+        extra_fields = {"global_steps": self.server.global_steps}
+        if session_result.final_audio is not None:
+            extra_fields["final_audio"] = session_result.final_audio
+            extra_fields["final_audio_sample_rate_hz"] = session_result.audio_sample_rate_hz
+        extra_fields["duplex_text"] = session_result.text
+        # 连续 rollout：reward 读 unit 时钟上的 per-unit timeline（用户语音 vs 模型
+        # 语音），不读轮次记录。token id 在 ``token_ids`` 里；这些行携带计数，有
+        # tokenizer 时再带上解码文本——reward 在另一个进程里跑，自己没法解码。
+        tokenizer = getattr(self.server.model_config, "tokenizer", None)
+        extra_fields["duplex_timeline"] = [
+            {
+                "unit_idx": row.unit_idx,
+                "is_speech": row.is_speech,
+                "decision": row.decision,
+                "new_tokens": len(row.token_ids),
+                # 逐 unit 拼接需要原始 token id：input_token_ids 是引擎该 unit
+                # 新喂入的 observation（</unit><unit> + 音频占位符），token_ids
+                # 是该 unit 生成的策略 token。两者分别对应 mask=0 / mask=1。
+                "token_ids": list(row.token_ids),
+                "input_token_ids": list(row.input_token_ids),
+                "cumulative_token_count": row.cumulative_token_count,
+                "in_text": _unit_input_text(tokenizer, row.input_token_ids),
+                "out_text": tokenizer.decode(row.token_ids, skip_special_tokens=False) if tokenizer else None,
+            }
+            for row in timeline
+        ]
+        # reward 逐轮打分用的自然对话轮；字段语义对齐参考实现：start_t 与 end_t
+        # 都是触发边界。question_id / triggered_by 没有逐样本 qa 注入时用合成 id。
+        unit_seconds = self._duplex_unit_seconds()
+        extra_fields["reply_meta"] = _build_reply_meta(
+            timeline,
+            tokenizer,
+            self._decision_token_ids(),
+            unit_seconds,
+        )
+        # rollout 实际推进到的音频时刻（最后一个已消费 unit 的结束时间），与参考
+        # 实现的 ``current_chunk_end_t`` 同义。
+        extra_fields["observed_until_t"] = _observed_until_seconds(timeline, unit_seconds)
+        stop_distance = _continuous_stop_distance(timeline)
+        if stop_distance is not None:
+            extra_fields["duplex_stop_distance"] = stop_distance
+        extra_fields["duplex_max_units_truncated"] = session_result.max_units_truncated
+        extra_fields["duplex_response_length_truncated"] = truncated_by_length
+        # context 预算截断：喂 unit 前的预算检查触发的停喂。reward/trainer 可据此
+        # 区分「模型自己停」与「context 满被截」，截断样本仍按部分轨迹训练。
+        extra_fields["duplex_context_truncated"] = bool(
+            getattr(session_result, "context_truncated", False)
+        )
+        # 引擎故障抢救：中途崩溃后从 driver 抢回的已生成部分。与截断同语义入组，
+        # 但 reward/trainer 可据此识别这类样本（例如按超参丢弃或给固定分）。
+        engine_failed = bool(getattr(session_result, "engine_failed", False))
+        extra_fields["duplex_engine_failed"] = engine_failed
+        if engine_failed:
+            # 引擎死掉时 log_probs 的对账不可信（中途断流，尾段可能缺失）；
+            # 与 result() 的对齐丢弃逻辑同口径，宁缺毋错。
+            if log_probs is not None and len(log_probs) != len(response_ids):
+                log_probs = None
+        # 引擎真实流（最后一次可续跑请求的完整 prompt 快照）。训练装配的
+        # exact-stream 模式用它逐 token 重建引擎序；装配 dump 也带它做对拍。
+        _stream_tokens = list(getattr(session_result, "stream_token_ids", None) or [])
+        if _stream_tokens:
+            extra_fields["duplex_stream_token_ids"] = _stream_tokens
+        # GSPO 需要与 response_ids 对齐的 on-policy logprobs。只有 data plane 真的
+        # 带了 per-token logprobs 时 driver 才填；None + 存在标志让 trainer 自己决定
+        # 走 rollout 侧填充还是重新 forward。
+        extra_fields["old_log_probs"] = log_probs
+        extra_fields["has_old_log_probs"] = log_probs is not None
+
+        # Construct duplex response_mask: mask out <|interrupt|> and <|tts_pad|>
+        # tokens (external events / empty fillers, not model decisions).
+        # All other tokens (including <|listen|> and <|speak|>) keep mask=1
+        # because the model needs to learn when to listen vs speak.
+        from verl_omni_ext.features.fullduplex.rollout.response_mask import build_duplex_response_mask
+
+        full_token_ids = self._decision_token_ids()
+        # _decision_token_ids returns {"listen_token_id": x, "speak_token_id": y, ...}
+        # but build_duplex_response_mask expects the raw dict from policy
+        policy_token_ids = None
+        try:
+            policy_token_ids = resolve_duplex_policy().token_ids_from_tokenizer(tokenizer) if tokenizer else None
+        except Exception:
+            policy_token_ids = full_token_ids
+
+        extra_fields["duplex_response_mask"] = build_duplex_response_mask(
+            response_ids,
+            policy_token_ids,
+        )
+
+        return TokenOutput(
+            token_ids=response_ids,
+            log_probs=log_probs,
+            # 对齐参考实现：正常结束与截断都报 "completed"（vLLM 的 stop/length
+            # 都映射成它）。截断信号单独放 extra_fields，避免下游把截断样本当成
+            # 另一种结束原因处理。
+            stop_reason="completed",
+            num_preempted=None,
+            extra_fields=extra_fields,
+        )
+
+    # ------------------------------------------------------------------
+    # 音频归一化
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _unitize_waveform(
+        cls, waveform: np.ndarray, sample_rate_hz: int, unit_seconds: float
+    ) -> list[np.ndarray]:
+        """把单声道波形按整 unit 切开交给引擎。
+
+        尾部残段补零到整 unit：补零尾部携带 ``final=True``（官方 commit flush）；
+        不补的话 session 永远到不了 speak 决策。
+        """
+        unit_samples = int(round(sample_rate_hz * unit_seconds))
+        units: list[np.ndarray] = []
+        total = int(waveform.size)
+        for start in range(0, total, unit_samples):
+            unit = waveform[start : start + unit_samples]
+            if unit.size < unit_samples:
+                unit = np.pad(unit, (0, unit_samples - unit.size))
+            units.append(np.ascontiguousarray(unit, dtype=np.float32))
+        return units
+
+    @classmethod
+    def _normalize_utterance(
+        cls, item: Any, target_sample_rate_hz: int = _DEFAULT_INPUT_SAMPLE_RATE_HZ
+    ) -> np.ndarray:
+        """把一个用户音频 item 转成单声道 float32 波形（默认 16 kHz）。"""
+        sample_rate = None
+        array = None
+        if isinstance(item, dict):
+            for key in ("data", "array", "audio"):
+                if key in item and item[key] is not None:
+                    array = item[key]
+                    break
+            if array is None:
+                raise ValueError(f"Cannot locate audio array in dict item: {sorted(item)}")
+            for key in ("sample_rate", "sampling_rate"):
+                if item.get(key):
+                    sample_rate = int(item[key])
+                    break
+        elif isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], (int, float)):
+            array, sample_rate = item
+        else:
+            array = getattr(item, "data", None) or item
+            sample_rate = getattr(item, "sample_rate", None) or getattr(item, "sampling_rate", None)
+
+        waveform, source_rate = cls._decode_audio(array, sample_rate)
+        if waveform.ndim > 1:
+            waveform = waveform.mean(axis=1)
+        waveform = np.ascontiguousarray(waveform.astype(np.float32), dtype=np.float32)
+        if source_rate is not None and source_rate != target_sample_rate_hz:
+            waveform = cls._resample(waveform, source_rate, target_sample_rate_hz)
+        return waveform
+
+    @staticmethod
+    def _decode_audio(array: Any, sample_rate: Optional[int]) -> tuple[np.ndarray, Optional[int]]:
+        """解码音频 item（ndarray / torch tensor / bytes / str）成 float 单声道。"""
+        if isinstance(array, np.ndarray):
+            if array.dtype == np.int16:
+                return array.astype(np.float32) / 32768.0, sample_rate
+            return array.astype(np.float32), sample_rate
+        try:
+            import torch
+
+            if isinstance(array, torch.Tensor):
+                if array.dtype in (torch.int16, torch.int32, torch.int64):
+                    array = array.float()
+                return array.detach().to("cpu").float().numpy(), sample_rate
+        except Exception:
+            pass
+        if isinstance(array, str):
+            # data URI 或文件路径
+            if array.startswith("data:"):
+                try:
+                    header, b64 = array.split(",", 1)
+                    array = base64.b64decode(b64)
+                except Exception as exc:
+                    raise ValueError(f"Malformed audio data URI: {exc}") from exc
+            else:
+                with open(array, "rb") as file:
+                    array = file.read()
+        if isinstance(array, (bytes, bytearray)):
+            return DuplexStrategy._decode_wav_bytes(bytes(array))
+        try:
+            arr = np.asarray(array, dtype=np.float32)
+            if arr.size:
+                return arr, sample_rate
+        except Exception:
+            pass
+        raise ValueError(f"Unsupported user audio item type: {type(array).__name__}")
+
+    @staticmethod
+    def _decode_wav_bytes(blob: bytes) -> tuple[np.ndarray, int]:
+        """把 WAV/PCM 字节解成 float32 单声道 + 采样率（先 soundfile，再 scipy）。
+
+        返回采样率，调用方才能把例如 24 kHz 的 asset wav 重采样到引擎要的 16 kHz
+        ——之前 path/bytes 输入返回 ``None``，会让
+        :meth:`_normalize_utterance` 静默跳过重采样。
+        """
+        try:
+            import io
+
+            import soundfile as sf
+
+            array, sample_rate = sf.read(io.BytesIO(blob), dtype="float32", always_2d=False)
+            return np.asarray(array, dtype=np.float32), int(sample_rate)
+        except Exception:
+            pass
+        try:
+            from io import BytesIO
+
+            import scipy.io.wavfile as wavfile
+
+            rate, data = wavfile.read(BytesIO(blob))
+            if np.issubdtype(data.dtype, np.integer):
+                data = data.astype(np.float32) / (32768.0 if data.dtype == np.int16 else 2147483648.0)
+            return np.asarray(data, dtype=np.float32), int(rate)
+        except Exception as exc:
+            raise ValueError(f"Failed to decode audio bytes: {exc}") from exc
+
+    @staticmethod
+    def _resample(waveform: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+        """重采样到 driver 的输入采样率（多相，再截到目标长度）。"""
+        if source_rate == target_rate:
+            return waveform
+        try:
+            from scipy.signal import resample_poly
+
+            gcd = int(np.gcd(source_rate, target_rate))
+            resampled = resample_poly(waveform, target_rate // gcd, source_rate // gcd)
+            return resampled[: int(waveform.size * target_rate / source_rate)]
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to resample user audio {source_rate} -> {target_rate} Hz: {exc}"
+            ) from exc
