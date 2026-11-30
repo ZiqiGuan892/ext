@@ -67,6 +67,13 @@ def find_audio_bounds(
             bounds.append((interior_start, position))
             interior_start = None
         elif interior_start is not None and token != placeholder_token_id:
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "[audio_bounds_probe] ids[%d:%d]=%s (span started at %d, placeholder_id=%d, start_id=%d, end_id=%d)",
+                max(0, position - 16), position + 16,
+                ids[max(0, position - 16):position + 16],
+                interior_start - 1, placeholder_token_id, start_token_id, end_token_id,
+            )
             raise ValueError(f"non-placeholder token {token} inside audio span at position {position}")
     if interior_start is not None:
         raise ValueError(f"unclosed audio span starting at position {interior_start - 1}")

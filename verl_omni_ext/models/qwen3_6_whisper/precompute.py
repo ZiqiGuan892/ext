@@ -1,6 +1,7 @@
 """预计算 embedding 注入（Whisper + Qwen3-VL visual + 新增 video cache）。
 
-当 ``MINICPMO_EMBED_CACHE_DIR`` 非空时，``build_qwen36_forward_adapter`` 会调用
+**默认不走**。只有 ``MINICPMO_USE_PRECOMPUTE=1`` **且** ``MINICPMO_EMBED_CACHE_DIR``
+指向一个**确实存在**的目录时，``build_qwen36_forward_adapter`` 才会调用
 ``patch_precomputed_embeddings`` 冻结 encoder 并 patch ``get_audio_embedding``；
 ``_inject_precomputed_embeddings`` 在每次 forward 前从 dataloader 注入的
 ``_precomputed_*_embeds`` 字段中 unwrap NonTensorData，按 batch 对齐后写回
@@ -23,6 +24,16 @@ import types
 from typing import Any
 
 import torch
+
+from .tune_policy import (
+    VISION_MERGER,
+    VISION_OFF,
+    VISION_TUNE_ENV,
+    VISUAL_PREFIX,
+    apply_vision_policy,
+    describe_vision_mode,
+    vision_tune_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -238,21 +249,54 @@ def patch_precomputed_embeddings(module: Any, cache_dir: str):
             frozen_names.append(f"{attr_name}({n_params / 1e6:.1f}M)")
 
     # Visual encoder 在 model.visual（新模型）
+    #
+    # 2026-10-10 修正一处**静默覆盖**：这里原来无条件
+    # ``visual_sub.requires_grad_(False)``，而它跑在
+    # ``thinker_adapter._configure_multimodal_encoders`` **之后** —— 于是
+    # ``MINICPMO_TUNE_VISION=1``（或 merger）在 census 里会显示成 TUNE，随后被
+    # 这里悄悄翻回冻结，日志上只剩一句「froze encoders」，看不出是谁否决了谁。
+    # 现在两个调用点问同一个 ``tune_policy``，否决权归还给显式开关。
     visual_sub = getattr(model_sub, "visual", None) if model_sub is not None else None
+    visual_prefix = VISUAL_PREFIX
     if visual_sub is None:
         for name in ("vpm", "vision_tower", "visual"):
             sub = getattr(module, name, None)
             if sub is not None:
                 visual_sub = sub
+                visual_prefix = name
                 break
     if visual_sub is not None:
+        vision_mode = vision_tune_mode()
         n_params = sum(p.numel() for p in visual_sub.parameters())
-        visual_sub.requires_grad_(False)
-        frozen_names.append(f"visual({n_params / 1e6:.1f}M)")
+        if vision_mode == VISION_OFF:
+            visual_sub.requires_grad_(False)
+            frozen_names.append(f"visual({n_params / 1e6:.1f}M)")
+        elif vision_mode == VISION_MERGER:
+            # 只冻非 merger 的部分：merger 归 tune 开关管（README 要求解冻的那一个）
+            kept, _ = apply_vision_policy(visual_sub, vision_mode, visual_prefix=visual_prefix)
+            frozen_names.append(
+                f"visual(blocks 等 {n_params / 1e6:.1f}M 部分冻结，merger {kept / 1e6:.1f}M 保持可训)"
+            )
+            print(
+                f"[verl-omni] qwen3.6-whisper precompute: **拒绝整段冻结 visual** —— "
+                f"{VISION_TUNE_ENV}={vision_mode}（{describe_vision_mode(vision_mode)}）优先。"
+                f" 注意：precompute 的缓存注入在本模型（qwen3.6-whisper）里**没有任何调用点**"
+                f"（只有 minicpmo_5_0 的 data-dict forward 会调 `_inject_precomputed_embeddings`），"
+                f"所以塔始终实时前向、梯度通路是通的 —— 解冻 merger 是有效的。",
+                flush=True,
+            )
+        else:
+            print(
+                f"[verl-omni] qwen3.6-whisper precompute: **跳过 visual 冻结** —— "
+                f"{VISION_TUNE_ENV}={vision_mode}（{describe_vision_mode(vision_mode)}）优先。"
+                f" 同上：本模型没有 precompute 注入调用点，塔实时前向，整塔解冻有效。",
+                flush=True,
+            )
 
     print(
-        f"[verl-omni] qwen3.6-whisper precompute: froze encoders [{', '.join(frozen_names)}]. "
-        f"Cache dir: {cache_dir}",
+        f"[verl-omni] qwen3.6-whisper precompute: froze encoders [{', '.join(frozen_names) or 'none'}]. "
+        f"Cache dir: {cache_dir}"
+        + ("" if os.path.isdir(cache_dir) else "  ⚠ 该目录不存在"),
         flush=True,
     )
 
@@ -271,8 +315,26 @@ def patch_precomputed_embeddings(module: Any, cache_dir: str):
             device = "cpu"
         if len(wavforms) == 0:
             return [torch.zeros(1, 1, dtype=torch.float32, device=device)]
-        # Cache miss with audio present: return zero embeddings matching
-        # audio_bounds structure.
+        # Cache miss with audio present.
+        #
+        # 2026-10-14：这里原来**静默返回全零 embedding**（下面的分支还在），而本模块
+        # docstring 把「cache miss 必须 FATAL raise」写成铁律 —— 理由写得很清楚：
+        # FSDP2 集合通信要求所有 rank 同步，静默 fallback 会让不同 rank 走不同分支，
+        # 变成不对称集合通信。docstring 与代码直接矛盾，且「全零」是本项目里最难查的
+        # 失效形态（训练照跑、loss 照降，音频那一路全是噪声）。现在按铁律 raise。
+        #
+        # 只在 precompute **已显式启用**时才会走到这里（见 forward.py 的
+        # MINICPMO_USE_PRECOMPUTE 闸门），所以默认路径不受影响。要复现旧的填零行为
+        # 做对照，显式设 MINICPMO_PRECOMPUTE_ZERO_FILL_ON_MISS=1。
+        if os.environ.get("MINICPMO_PRECOMPUTE_ZERO_FILL_ON_MISS", "0") != "1":
+            raise RuntimeError(
+                "precompute cache miss：这一批有音频要编码，但 data['_precomputed_audio_embeds'] "
+                "是 None —— 缓存里没有这一行的音频 embedding。原实现会静默返回全零 embedding，"
+                "那会让音频那一路变成噪声而 loss 看不出来（见本模块 docstring 的铁律）。"
+                "两条正路：(1) 用 examples/data_process/precompute_embeddings_qwen36.py 把缺的"
+                "条目补进 MINICPMO_EMBED_CACHE_DIR；(2) 关掉 precompute"
+                "（MINICPMO_USE_PRECOMPUTE=0，默认）走实时前向。"
+            )
         hidden_size = 2048
         audio_bounds = data.get("audio_bounds", [])
         bs = input_ids.shape[0] if isinstance(input_ids, torch.Tensor) else 1

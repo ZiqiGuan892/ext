@@ -1,4 +1,3 @@
-
 """
 MiniCPM-o 5.0 vllm-omni thinker-only pipeline 拓扑定义（frozen，对齐 vllm-omni 验证值）
 

@@ -11,170 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Forward-signature adapter for MiniCPM-o 5.0 thinker training.
+"""Adapt verl keyword inputs to the MiniCPM-O data-dictionary forward.
 
-The problem
------------
-verl calls the training module with **keyword arguments only**
-(``verl/workers/engine/fsdp/transformer_impl.py:1526``)::
-
-    raw_output = self.module(**model_inputs, use_cache=False)
-
-where ``model_inputs`` is ``{"input_ids", "attention_mask", "position_ids",
-*multi_modal_inputs}``, and then reads ``raw_output.logits``
-(``transformer_impl.py:1348`` packed / ``:1439`` dense).
-
-MiniCPM-o's remote code does not have that signature.  V0-4 (2026-08-28,
-measured) reports::
-
-    class MiniCPMO.forward(self, data, **kwargs)
-
-That is the MiniCPM-V/o family convention: a **single positional dict**.  Called
-the way verl calls it, ``data`` never gets bound, and Python raises
-``TypeError: forward() missing 1 required positional argument: 'data'`` on the
-very first micro-batch -- after the model has loaded, so it fails deep into V3
-rather than at startup.
-
-The fix
--------
-``configure_model`` installs ``build_minicpmo_forward_adapter(module)``, which
-re-exposes a verl-shaped keyword signature and dispatches:
-
-* **Text-only batch** (no multimodal keys) -> call the LLM backbone directly.
-  V0-6 confirmed ``MiniCPMO.__init__`` does
-  ``self.llm = AutoModelForCausalLM.from_config(text_config)``, so the backbone
-  is a stock CausalLM: keyword-compatible with verl and already returning
-  ``.logits``.  For MiniCPM-o 5.0 that backbone is Qwen3.5-MoE -- the same code
-  path the validated Qwen3.5-MoE GSPO run exercises.  This is the path V1-V3
-  take.
-* **Multimodal batch** -> repack into the ``data`` dict and call the original
-  ``MiniCPMO.forward`` so the vision/audio embedding merge still happens.
-
-Precedent for rebinding forward from ``configure_model`` is
-``verl_omni/pipelines/qwen3_omni/thinker_training_adapter.py:47-64``
-(``module.forward = module.thinker.forward``).  This module has to do more than
-rebind because the two signatures are not merely differently-named, they are
-differently-*shaped*.
-
-Status of the multimodal branch
--------------------------------
-V0-6 (2026-08-28) read the ``data`` contract out of the checkpoint's remote
-code, so the key set below is measured, not guessed::
-
-    MiniCPMO.forward(self, data, **kwargs):
-        vllm_embedding, _ = self.get_vllm_embedding(data)          # input_ids, image_bound
-        vllm_embedding = self.get_omni_embedding(data, ...)        # audio_bounds, audio_features?
-        position_ids = self._compute_position_ids(data)            # input_ids, image_bound,
-                                                                   # position_ids, attention_mask?, tgt_sizes?
-        return self.llm(input_ids=None, position_ids=position_ids,
-                        inputs_embeds=vllm_embedding, **kwargs)
-
-Note ``image_bound`` and ``audio_bounds`` are read with ``data[...]``, not
-``data.get(...)``: they are **required even for a text-only batch**.
-
-What the upstream trainer actually puts in ``data`` (2026-08-29, measured)
--------------------------------------------------------------------------
-Read out of ModelBest's own HF-side SFT trainer, which drives this very
-checkpoint family through this very ``forward``.  Paths are on the training
-machine under ``final_minicpm/sft-tunnel/``::
-
-    model_vlu_minicpm/train_minicpmv.py:905    output = vllm_engine(data=batch)
-                                       :907    logits = output.logits...
-
-    multimodal_common/dataset/dataloader.py:268-295  # the collator's batch dict
-        data['input_ids']    (1, S)          data['target']      (1, S)
-        data['position_ids'] (1, S)   <-- 2-D, NOT (3,B,S) or (4,B,S)
-        data['cu_seqlens']   (nseq+1,) int32          # packed, like verl
-        data['max_seqlen']   int
-        data['pixel_values'] [ list[Tensor(3,H,W)] ]  # outer list is per-sample
-        data['image_bound']  [ Tensor(N,2) ]  or  [[]]      # :285 / :287
-        data['tgt_sizes']    [ Tensor(N,2) ]  or  [[]]      # :290 / :292
-        # plus bookkeeping the model ignores: context/length/spans/raw_data/
-        # source/keys/temproal_ids/use_4x_downsample
-    dataloader_audio.py adds: audio_features (Ba,80,mel), audio_feature_lens,
-        audio_bounds, and the tts_* family.
-
-Three consequences, each of which changes this file:
-
-1. **Absent modality is ``[[]]``, not absent and not ``None``.**  The collator
-   always emits the key; a packed sequence carrying no image gets a one-element
-   outer list holding an empty list.  So "required even for a text-only batch"
-   is satisfied by a *sentinel*, not by real data -- which is why the repack
-   below synthesises ``[[]]`` instead of refusing the batch.
-
-2. **The caller passes plain 2-D ``position_ids``.**  Upstream never builds a
-   4-channel m-RoPE tensor, not even for image batches.
-
-3. **Upstream packs too** (``cu_seqlens`` with a leading zero, ``B=1``, several
-   samples concatenated into one 8192-token row), and it still supplies
-   ``position_ids`` explicitly.
-
-An earlier revision of this docstring concluded from 2 that "canvas mode
-discards verl's position ids" was a contract rather than a defect, and closed
-the question.  **That was wrong, and V0-11 measured it wrong** (2026-08-29,
-section (2), on this checkpoint)::
-
-    读 data['position_ids'] : False
-    调 _text_position_ids   : True
-
-MiniCPM-o **5.0** ignores the position ids it is handed and recomputes them
-from ``input_ids``/``attention_mask``.  What upstream passes is therefore not
-evidence about what 5.0 consumes -- see pitfall 34b.
-
-Cross-check on a working GPU RL run (2026-08-29)
-------------------------------------------------
-``MB_NPU/verl_mm-feature-one-step-offline_half_duplex_omni`` is a *working*
-verl-based RL stack for MiniCPM-o **4.5** -- same architecture, the LLM
-backbone swapped from Qwen3-8B to Qwen3.5.  Its shipped remote code
-(``scripts/MiniCPM_o_4_5/modeling_minicpmo.py:783-800``) is the direct
-contrast::
-
-    def forward(self, data, **kwargs):
-        vllm_embedding, _ = self.get_vllm_embedding(data)
-        vllm_embedding = self.get_omni_embedding(data, input_embeddings=..., ...)
-        position_ids = data["position_ids"]          # <-- read, then passed through
-        if position_ids.dtype != torch.int64:
-            position_ids = position_ids.long()
-        return self.llm(input_ids=None, position_ids=position_ids,
-                        inputs_embeds=vllm_embedding, **kwargs)
-
-No ``_compute_position_ids``, no canvas branch: **4.5 lets the caller own the
-positions; 5.0 took that ownership away.**  And the caller in that stack builds
-them as a plain 1-D ramp even for image batches
-(``verl/utils/dataset/minicpmo_dataset.py:886``)::
-
-    position_ids = torch.clip(torch.cumsum(attention_mask, dim=-1) - 1, min=0)
-
-So the hazard is real, it is specific to 5.0, and it is not something the
-working reference had to solve.  Concretely, with
-``use_remove_padding=True`` verl passes ``(1, total_nnz)`` and
-``attention_mask=None``; ``_text_position_ids`` then has nothing to restart on
-and lays one monotonic ramp across the whole pack, mis-positioning every
-sub-sequence after the first -- silently.  ``_reject_packed_mm_batch`` below
-refuses that combination rather than let it train.
-
-What the working reference *does* solve is the other half of packing: how the
-multimodal payload is rebased into packed coordinates.  Its recipe, for when
-this branch is enabled (``verl/utils/dataset/vision_utils.py:105-141`` and
-``verl/utils/model.py:733-741``)::
-
-    # 1. per-sample lists, NOT torch.cat -- concatenating destroys the
-    #    per-sample structure get_vllm_embedding indexes with [i]
-    # 2. image_bound[i] -= left_padding_length[i]; image_bound[i] += cu_seqlens[i]
-    # 3. pixel_values -> [flat_list]      (one packed "sample")
-    #    image_bound  -> [vstack(bounds)] (None if empty)
-    #    tgt_sizes    -> [vstack(sizes)]  (None if empty)
-    # 4. multi_modal_inputs.pop("image_sizes")  -- bookkeeping the LLM rejects
-
-That is deliberately *not* implemented here: without a 5.0 position-id answer
-it would produce a batch that is right about pixels and wrong about positions,
-which is the most expensive kind of wrong, because it does not raise.  It is
-recorded so the mm phase starts from a known recipe.
-
-The multimodal branch therefore stays behind ``MINICPMO_ENABLE_MM_FORWARD=1``.
-Text-only RL (V1-V3) is unaffected: it goes straight to the backbone with
-verl's own packed, per-sequence-restarting positions, which are correct by
-construction.  See implementation plan §4.7.
+The multimodal path keeps media bounds aligned with each sample. Packed inputs
+require explicit sequence boundaries and canvas positions; their GDN layers
+are isolated per sequence. Attention masks are forwarded to the language model.
+Precomputed embeddings are injected only when explicitly enabled.
 """
 
 import logging
@@ -182,7 +24,6 @@ import os
 
 import torch
 
-# from verl_omni.utils import hang_probe as _hang_probe
 
 logger = logging.getLogger(__name__)
 
@@ -197,33 +38,6 @@ _DEVICE_HOOK_FLAG = "_verl_omni_minicpmo_vision_pos_emb_device_hook"
 # installed, so repeated calls to build_minicpmo_forward_adapter don't
 # double-register it.
 _AUDIO_UNSHARD_FLAG = "_verl_omni_minicpmo_audio_fsdp_unshard_hook"
-
-# How many times _apm_unshard_pre_hook has run in this process.  Printed with
-# every trace line so a per-rank divergence is visible by comparing counters
-# across ranks in one log.
-_APM_UNSHARD_CALL_COUNT = 0
-
-# Per-call tracing for the multimodal path: one line per audio-encoder unshard
-# and one per multimodal forward, on every rank.  Off by default because a
-# 700-step run would emit hundreds of thousands of lines; turn it on for a
-# diagnostic run.  Failures and first calls print regardless of this setting.
-_MM_TRACE = os.environ.get("MINICPMO_MM_TRACE", "0") == "1"
-
-# Trace the first N calls unconditionally, not just the first one.
-#
-# This is the single change that would have saved logs 20-26.  The old gate was
-# `call_no == 1`, and compute_log_prob runs exactly 2 micro-batches per rank
-# (train_batch_size 8 x rollout.n 8 / 32 ranks / micro_batch_size_per_gpu 1).
-# So round 1 was traced, round 2 -- the one every run dies in -- was silent, and
-# the "32 ranks all report n=1, therefore the collective counts match" reading
-# of log 24 was an artefact of the gate rather than a measurement.
-#
-# 8 covers both compute_log_prob rounds plus the actor update rounds with room
-# to spare, at a cost of a few hundred lines per run.
-_MM_TRACE_FIRST_N = int(os.environ.get("MINICPMO_MM_TRACE_FIRST_N", "8"))
-
-# How many multimodal (data-dict route) forwards have run in this process.
-_MM_FORWARD_CALL_COUNT = 0
 
 # Candidate attribute names for the LLM backbone inside MiniCPMO, most likely
 # first.  V0-6 confirmed ``llm`` on the released checkpoint --
@@ -399,16 +213,6 @@ def _is_empty_payload(value):
     return False
 
 
-def _describe(value):
-    """Shape if it has one, else the type name. Never raises; mocks pass strings."""
-    shape = getattr(value, "shape", None)
-    if shape is not None:
-        return f"{type(value).__name__}{tuple(shape)}"
-    if value is None:
-        return "None"
-    return type(value).__name__
-
-
 def _position_embedding_device_hook(module, args, kwargs):
     """forward_pre_hook: move position-embedding indices onto the weight's device.
 
@@ -491,19 +295,6 @@ def patch_vision_position_embedding_device(module):
         )
 
 
-def _dist_rank():
-    """Global rank, or -1 when torch.distributed is not up yet.
-
-    Only used to label diagnostics, so it must never raise.
-    """
-    try:
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            return torch.distributed.get_rank()
-    except Exception:
-        pass
-    return -1
-
-
 def _apm_unshard_pre_hook(module, args):
     """forward_pre_hook: unshard all FSDP2-wrapped nn.Embedding children on the
     audio encoder before its forward runs.
@@ -529,10 +320,6 @@ def _apm_unshard_pre_hook(module, args):
     reshard happens automatically when the parent FSDP unit's post-forward
     hook fires.
     """
-    global _APM_UNSHARD_CALL_COUNT
-    _APM_UNSHARD_CALL_COUNT += 1
-    call_no = _APM_UNSHARD_CALL_COUNT
-
     # Sorted by dotted name so every rank walks the same modules in the same
     # order.  The module tree is structurally identical across ranks, so this
     # makes the *sequence* of unshard() calls rank-invariant.  named_modules()
@@ -547,36 +334,14 @@ def _apm_unshard_pre_hook(module, args):
         key=lambda name_child: name_child[0],
     )
 
-    unsharded, failed = [], []
-    for _name, child in targets:
-        # Per-unshard heartbeat, not per-hook: each unshard() is an all-gather,
-        # so if we wedge inside this loop the watchdog dump has to name the
-        # exact module we wedged on -- "apm unshard call=2" alone would not.
-        #_hang_probe.beat(f"apm_unshard call={call_no} -> {_name}")
+    failed = []
+    for name, child in targets:
         try:
             child.unshard()
-            unsharded.append(_name)
         except Exception as exc:
-            # Do NOT swallow this.  The old version passed silently on the
-            # theory that a failure meant "already unsharded", but an
-            # already-unsharded module returns cleanly -- so anything landing
-            # here is a real problem that was previously invisible.
-            failed.append(f"{_name}: {type(exc).__name__}: {exc}")
-    #_hang_probe.beat(f"apm_unshard call={call_no} done")
-
-    # print, not logger: Ray workers swallow logger output on the vLLM-driver
-    # ranks (0/4/8/12 under TP=4), which is why log 20 had zero visibility
-    # here.  unshard() issues an all-gather, so if this count differs across
-    # ranks the next collective deadlocks with no Python error anywhere --
-    # exactly the 174s silent hang in log 20.  Compare `call=` and `n=` across
-    # ranks: they must match rank for rank at every call number.
-    if failed or call_no <= _MM_TRACE_FIRST_N or _MM_TRACE:
-
-        print(
-            f"[verl-omni] apm unshard rank={_dist_rank()} call={call_no} "
-            f"n={len(unsharded)}/{len(targets)} failed={failed or '(none)'}",
-            flush=True,
-        )
+            failed.append(f"{name}: {type(exc).__name__}: {exc}")
+    if failed:
+        logger.warning("Audio encoder unshard failed: %s", failed)
 
 
 def patch_audio_encoder_fsdp_unshard(module):
@@ -608,21 +373,6 @@ def patch_audio_encoder_fsdp_unshard(module):
     apm.register_forward_pre_hook(_apm_unshard_pre_hook)
     setattr(module, _AUDIO_UNSHARD_FLAG, True)
 
-    # Detect FSDP-wrapped children by their unshard method (FSDPModule instances
-    # have it; plain nn.Module does not).
-    fsdp_children = [
-        n for n, m in apm.named_modules()
-        if callable(getattr(m, "unshard", None))
-    ][:20]
-
-    # print, not logger: Ray workers suppress logger.info (proven by the fact
-    # that the vision position-embedding patch's logger.info never appeared
-    # in logs 21-23 despite the patch demonstrably working).
-    print(
-        "[verl-omni] MiniCPM-o audio encoder FSDP unshard hook installed on "
-        f"{type(apm).__name__} (FSDP children with unshard: {fsdp_children}).",
-        flush=True,
-    )
 
 
 def find_llm_backbone(module):
@@ -691,7 +441,6 @@ def build_minicpmo_forward_adapter(module):
     llm_attr, llm = find_llm_backbone(module)
     original_forward = module.forward
     allow_mm = os.environ.get("MINICPMO_ENABLE_MM_FORWARD", "0") == "1"
-    logged_first_call = []
 
     # The vision tower's position_embedding weight is on NPU after model load,
     # but the HF-cached SiglipVisionEmbeddings.forward computes pos_ids on CPU
@@ -717,47 +466,51 @@ def build_minicpmo_forward_adapter(module):
     _precompute_cache_dir = os.environ.get("MINICPMO_EMBED_CACHE_DIR", "")
     patch_audio_encoder_fsdp_unshard(module)
 
-    # Precomputed embedding injection: if MINICPMO_EMBED_CACHE_DIR is set,
-    # freeze the encoders and patch get_audio_embedding to use cached
-    # embeddings. This bypasses Whisper + ViT during forward, eliminating the
-    # multimodal load imbalance that causes FSDP2 per-layer AllGather timeout.
-    # See precompute.py for the offline cache generation script.
-    if _precompute_cache_dir:
+    # Precomputed embedding injection: freeze the encoders and patch
+    # get_audio_embedding to use cached embeddings. This bypasses Whisper + ViT
+    # during forward, eliminating the multimodal load imbalance that causes
+    # FSDP2 per-layer AllGather timeout. See precompute.py for the offline
+    # cache generation script.
+    #
+
+    _precompute_on = os.environ.get("MINICPMO_USE_PRECOMPUTE", "0") == "1"
+    _packed_mm_on = os.environ.get(_PACKED_MM_OVERRIDE, "0") == "1"
+    if _packed_mm_on:
+        if _precompute_on:
+            raise RuntimeError("Packed MiniCPM-O multimodal forward requires precompute to be disabled")
+        from .packed_mm import install_packed_gdn, install_packed_position_override
+        install_packed_position_override(module)
+        _gdn_layers = install_packed_gdn(llm)
+        logger.info("Installed packed GDN handling on %d layers", _gdn_layers)
+    if _precompute_on:
+        if not _precompute_cache_dir:
+            raise RuntimeError(
+                "MINICPMO_USE_PRECOMPUTE=1 但没有给 MINICPMO_EMBED_CACHE_DIR —— "
+                "不知道去哪个目录读缓存。要么把 cache 目录补上，要么把 "
+                "MINICPMO_USE_PRECOMPUTE 置 0（默认）走实时前向。"
+            )
+        if not os.path.isdir(_precompute_cache_dir):
+            raise RuntimeError(
+                f"MINICPMO_USE_PRECOMPUTE=1 但缓存目录不存在：{_precompute_cache_dir!r}。"
+                " 这种配置下每一行都会 cache miss，而 miss 的兜底是**静默全零 embedding**，"
+                "训练会照跑、loss 照降、数值全错。要么先生成缓存，要么把 "
+                "MINICPMO_USE_PRECOMPUTE 置 0（默认）。"
+            )
         from .precompute import patch_precomputed_embeddings
         patch_precomputed_embeddings(module, _precompute_cache_dir)
 
-    def _forward(input_ids=None, attention_mask=None, position_ids=None, **kwargs):
+    def _forward(input_ids=None, attention_mask=None, position_ids=None,
+                 cu_seqlens=None, cu_seqlens_cpu=None, **kwargs):
+        if cu_seqlens is not None:
+            kwargs["cu_seqlens"] = cu_seqlens
+        if cu_seqlens_cpu is not None:
+            kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
         mm_keys = sorted(k for k in kwargs if k not in _CORE_KEYS and k not in _PASSTHROUGH_KEYS)
         # Route on payload, not on presence -- see _is_empty_payload. The two
         # lists differ exactly when the processor emitted its empty sentinels
         # for a text-only row, which on this checkpoint is every V1-V3 batch.
         mm_payload_keys = [k for k in mm_keys if not _is_empty_payload(kwargs[k])]
         empty_mm_keys = [k for k in mm_keys if k not in mm_payload_keys]
-
-        if not logged_first_call:
-            # Once per adapted module. The first real batch is the only place
-            # the actual tensor shapes become visible, and this port is being
-            # developed against logs from a machine we cannot attach to.
-            #
-            # print, not logger.info: the logger.info version of this line did
-            # not appear anywhere in the 12.txt run even though this function
-            # demonstrably executed (it raised three lines below). Ray worker
-            # stdout is captured; this module's logger level is not ours to
-            # assume. A diagnostic that silently does not print is worse than
-            # none, because its absence reads as "the code did not run".
-            logged_first_call.append(True)
-            print(
-                "[verl-omni] MiniCPM-o forward adapter, first call: "
-                f"route={'backbone' if not mm_payload_keys else ('data-dict' if allow_mm else 'REJECTED')} "
-                f"backbone={type(llm).__name__} "
-                f"input_ids={_describe(input_ids)} "
-                f"attention_mask={_describe(attention_mask)} "
-                f"position_ids={_describe(position_ids)} "
-                f"multimodal_keys_with_payload={mm_payload_keys or '(none)'} "
-                f"multimodal_keys_empty={empty_mm_keys or '(none)'} "
-                f"passthrough={sorted(k for k in kwargs if k in _PASSTHROUGH_KEYS)}",
-                flush=True,
-            )
 
         if not mm_payload_keys and not allow_mm:
             # Text-only: straight to the LLM backbone, which already speaks
@@ -788,60 +541,31 @@ def build_minicpmo_forward_adapter(module):
 
         if not allow_mm:
             raise NotImplementedError(
-                "MiniCPM-o 5.0 multimodal training forward is not validated yet. This batch "
-                f"carries real payload under {mm_payload_keys} (empty sentinels, ignored: "
-                f"{empty_mm_keys or '(none)'}). The remote code's data-dict contract is now "
-                "known and cross-checked against ModelBest's own HF SFT collator (required: "
-                f"{list(_DATA_REQUIRED_KEYS)}, of which {list(_MODALITY_BOUND_KEYS)} accept the "
-                f"empty sentinel [[]]; optional: {list(_DATA_OPTIONAL_KEYS)}). What is NOT settled "
-                "is position ids: V0-11 measured that 5.0's canvas branch ignores "
-                "data['position_ids'] and calls _text_position_ids(input_ids, attention_mask) "
-                "instead. MiniCPM-o 4.5 -- the version the working GPU RL stack trains -- reads "
-                "data['position_ids'] and passes it straight through, so that reference does not "
-                "cover this. With use_remove_padding=True verl passes a packed (1,total_nnz) batch "
-                "and attention_mask=None, and one monotonic ramp then covers the whole pack: every "
-                "sub-sequence after the first is positioned wrong, silently. Set "
-                "actor_rollout_ref.model.use_remove_padding=False to sidestep it. See "
-                "implementation plan section 4.7. Two ways forward: keep the dataset text-only for "
-                "V1-V3 RL, or set MINICPMO_ENABLE_MM_FORWARD=1 to try the repack below and report "
-                "what breaks."
+                "MiniCPM-O multimodal input requires MINICPMO_ENABLE_MM_FORWARD=1 "
+                f"(received {mm_payload_keys})."
             )
 
-        if attention_mask is None and os.environ.get(_PACKED_MM_OVERRIDE, "0") != "1":
-            # Pitfall 29, made unbypassable. attention_mask=None is verl's
-            # signature for "this batch is packed" (use_remove_padding=True):
-            # transformer_impl passes the (1, total_nnz) row and relies on
-            # position_ids alone to mark the sequence boundaries. 5.0 does not
-            # read those position ids, and _text_position_ids has no mask to
-            # restart on, so it lays a single ramp across the pack.
-            #
-            # This is the one failure mode in this file that produces no error,
-            # no shape mismatch and no NaN -- just a model trained on
-            # mis-positioned tokens. It gets a hard refusal rather than a
-            # warning for exactly that reason.
+        if attention_mask is None and not _packed_mm_on:
             raise NotImplementedError(
-                "Refusing a packed multimodal batch: attention_mask is None, which means verl "
-                "packed the sequences (use_remove_padding=True), and MiniCPM-o 5.0 recomputes "
-                "position ids via _text_position_ids instead of reading data['position_ids'] "
-                "(V0-11, measured). With no attention mask there is nothing to restart the ramp "
-                "on, so every packed sub-sequence after the first would be positioned wrong -- and "
-                "nothing would raise. Fix by setting "
-                "actor_rollout_ref.model.use_remove_padding=False (verified to work; this is what "
-                "the text-only V1-V3 runs use), or port the rebase recipe quoted in this module's "
-                "docstring from verl_mm's process_multi_modal_inputs_for_minicpmo AND resolve the "
-                "5.0 position-id question first. To override anyway -- only for a shape-debugging "
-                f"run whose loss you will not trust -- set {_PACKED_MM_OVERRIDE}=1."
+                "Packed MiniCPM-O multimodal forward is disabled. Use remove_padding=False, "
+                f"or explicitly enable the experimental boundary-safe path with {_PACKED_MM_OVERRIDE}=1."
             )
 
         # Repack into the single `data` dict the remote code expects, in the
         # shape ModelBest's own collator produces (dataloader.py:268-295).
         data = {"input_ids": input_ids, "attention_mask": attention_mask, "position_ids": position_ids}
-        dropped = []
         for k in mm_keys:
             if k in _MM_DROP_KEYS:
-                dropped.append(k)
                 continue
             data[k] = kwargs[k]
+
+        if attention_mask is None:
+            if cu_seqlens is None:
+                raise ValueError("Packed MiniCPM-O multimodal forward requires cu_seqlens")
+            if getattr(module.config, "mrope_mode", None) != "canvas":
+                raise ValueError("Packed MiniCPM-O multimodal forward requires canvas M-RoPE")
+            from .packed_mm import repack_media
+            data = repack_media(module, data, cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens)
 
         # audio_features is the one key the per-sample-list collation gets wrong.
         #
@@ -896,97 +620,24 @@ def build_minicpmo_forward_adapter(module):
         # is what lets a mixed batch -- some samples with images, some without --
         # go through one code path instead of two.
         batch_size = getattr(input_ids, "shape", (1,))[0] if input_ids is not None else 1
-        synthesised = []
         for k in _MODALITY_BOUND_KEYS:
             if data.get(k) is None:
                 data[k] = _empty_bound_sentinel(batch_size)
-                synthesised.append(k)
-
-        # Compact per-rank forward trace, via print so it survives on the
-        # vLLM-driver ranks (0/4/8/12 under TP=4) whose logger is muted -- in
-        # log 20 only 12 of 16 ranks were visible here, which is why lockstep
-        # had to be inferred rather than read off.
-        #
-        # `slices` is the number of image slices in this micro-batch (tgt_sizes
-        # rows). It varies per sample (1 vs 7 observed in log 20) and is the
-        # prime suspect for a rank-dependent collective count: if the vision
-        # tower is invoked per slice rather than once per micro-batch, unequal
-        # slice totals mean unequal all-gathers and a silent deadlock.
-        # Compare, per call number, that every rank reports the same `n=`.
-        global _MM_FORWARD_CALL_COUNT
-        _MM_FORWARD_CALL_COUNT += 1
-        _call_no = _MM_FORWARD_CALL_COUNT
-        if _call_no <= _MM_TRACE_FIRST_N or _MM_TRACE:
-            _tgt = data.get("tgt_sizes")
-            if isinstance(_tgt, list):
-                _slices = sum(
-                    t.shape[0] for t in _tgt if isinstance(t, torch.Tensor) and t.dim() > 0
-                )
-            elif isinstance(_tgt, torch.Tensor) and _tgt.dim() > 0:
-                _slices = _tgt.shape[0]
-            else:
-                _slices = -1
-            _audio = data.get("audio_features")
-            _frames = _audio.shape[-1] if isinstance(_audio, torch.Tensor) else -1
-            # has_image / has_audio are the fields to diff across ranks first.
-            #
-            # Under FSDP2 with reshard_after_forward=true, every forward of a
-            # wrapped submodule issues an all-gather.  The remote code runs the
-            # vision tower only when pixel_values is non-empty and the audio
-            # encoder only when audio_features is non-empty, so a micro-batch
-            # that happens to carry no image (or no audio) skips that tower --
-            # and skips its all-gathers.  Ranks then disagree on how many
-            # collectives to issue and the group deadlocks with no error on any
-            # rank, which is precisely the observed failure.  A single rank
-            # printing has_image=0 while the others print 1, at the same n=,
-            # is the smoking gun; `slices` alone does not show it because a
-            # rank with no image at all reports slices=0 or -1 ambiguously.
-            print(
-                f"[verl-omni] mm forward rank={_dist_rank()} "
-                f"n={_call_no} seq_len={getattr(input_ids, 'shape', ('?', '?'))[-1]} "
-                f"slices={_slices} audio_frames={_frames} "
-                f"has_image={int(not _is_empty_payload(data.get('pixel_values')))} "
-                f"has_audio={int(not _is_empty_payload(data.get('audio_features')))}",
-                flush=True,
-            )
 
         passthrough = {k: v for k, v in kwargs.items() if k in _PASSTHROUGH_KEYS}
-        logger.warning(
-                    f"Calling MiniCPMO.forward with a repacked `data` dict (keys: {sorted(data)}; "
-                    f"empty-sentinel: {synthesised or '(none)'}; dropped bookkeeping: {dropped or '(none)'}).")
-
-        # Enter/exit markers around the remote-code call.
-        #
-        # The warning above is emitted immediately before original_forward, and
-        # in every hung run so far it is the last thing any head rank ever says
-        # -- which left "wedged inside the remote forward" and "wedged on the
-        # collective after it returned" indistinguishable.  These two beats
-        # separate them: the watchdog dump names whichever one was last.
-        #_hang_probe.beat(f"mm_forward n={_call_no} enter remote MiniCPMO.forward")
 
         # Inject precomputed embeddings if cache is enabled. This sets
         # data["_precomputed_audio_embeds"] (consumed by patched
         # get_audio_embedding) and data["vision_hidden_states"] (consumed by
         # the existing check in get_vision_embedding). On cache miss, raises
         # RuntimeError (no silent fallback — see _inject_precomputed_embeddings).
-        if _precompute_cache_dir:
+        if _precompute_on and _precompute_cache_dir:
             from .precompute import _inject_precomputed_embeddings
-            _inject_precomputed_embeddings(data, _precompute_cache_dir, _call_no)
+            _inject_precomputed_embeddings(data, _precompute_cache_dir)
 
-        try:
-            # Keyword, matching upstream's `vllm_engine(data=batch)`
-            # (train_minicpmv.py:905). Positional would also bind, but only as
-            # long as `data` stays the first parameter.
-            _out = original_forward(data=data, **passthrough)
-        finally:
-            #_hang_probe.beat(f"mm_forward n={_call_no} exit remote MiniCPMO.forward")
-            pass
-        if _call_no <= _MM_TRACE_FIRST_N or _MM_TRACE:
-            print(
-                f"[verl-omni] mm forward rank={_dist_rank()} n={_call_no} returned",
-                flush=True,
-            )
-        return _out
+        # The checkpoint uses the mask for positions but passes only kwargs to
+        # its language model, so forward the mask there as well.
+        return original_forward(data=data, attention_mask=attention_mask, **passthrough)
 
     module.forward = _forward
     setattr(module, _FORWARD_FLAG, True)

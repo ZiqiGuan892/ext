@@ -249,8 +249,7 @@ def idempotent_patch(
                 else:
                     setattr(module, target_attr, replacement)
                 setattr(target, flag_attr, True)
-                # flag 也打在 replacement 上：verify_patches_alive 检查的是
-                # module.target_attr（已被替换为 replacement），不是原始 target。
+
                 setattr(replacement, flag_attr, True)
                 logger.info("Patch %r applied on %s.%s [%s] sig=%s",
                             name, target_module, target_attr, fingerprint, sig_fp)
@@ -416,9 +415,21 @@ def verify_patches_alive() -> dict[str, bool]:
         try:
             # target 形如 "module.attr" 或 "module.attr.method"
             parts = rec.target.split(".")
-            module = importlib.import_module(parts[0])
-            obj = module
-            for p in parts[1:]:
+            # Imported submodules can remain in sys.modules without being
+            # exposed as attributes of a partially initialized parent package.
+            # Resolve the module directly, then traverse only object attributes.
+            for boundary in range(len(parts) - 1, 0, -1):
+                module_name = ".".join(parts[:boundary])
+                try:
+                    obj = importlib.import_module(module_name)
+                    break
+                except ModuleNotFoundError as exc:
+                    if exc.name and (module_name == exc.name or module_name.startswith(exc.name + ".")):
+                        continue
+                    raise
+            else:
+                raise ImportError(f"Cannot resolve patch target {rec.target}")
+            for p in parts[boundary:]:
                 obj = getattr(obj, p)
             flag = getattr(obj, f"_verl_omni_ext_patched_{name}", False)
             results[name] = bool(flag)

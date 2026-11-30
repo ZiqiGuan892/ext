@@ -6,6 +6,7 @@
 组件：
   trainer.py       — @register_trainer("omni_fullduplex")，训练和推理并发
   async_worker.py  — 异步推理 worker，权重定期同步
+  rollout/         — 原生 duplex rollout（引擎侧 session 直驱 + 运行时注入）
 
 配置方式（config.yaml）：
   trainer:
@@ -20,4 +21,4 @@
 
 详见 docs/feature_fullduplex.md
 """
-from . import trainer, async_worker  # noqa: F401
+from . import rollout, trainer, async_worker, streaming_agent_loop  # noqa: F401

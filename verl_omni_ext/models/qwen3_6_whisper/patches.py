@@ -151,4 +151,3 @@ def apply_minicpmo_automodel_fallback(original_from_pretrained, __patch_signatur
             raise
 
     return _from_pretrained
-

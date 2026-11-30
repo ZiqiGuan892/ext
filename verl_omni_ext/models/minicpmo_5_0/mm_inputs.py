@@ -341,6 +341,25 @@ def build_minicpmo_multi_modal_inputs(processor, input_ids, multi_modal_data, mm
     bounds = _scan_bounds(ids, processor)
     if images is not None:
         inputs["image_bound"] = bounds["image_bound"]
+    else:
+        # 始终产出 image_bound（无图时用空 (0,2) 张量），不要只在有图时才写。
+        #
+        # verl 的 extract_multi_modal_inputs 用「batch 内是否出现过 image_bound 键」
+        # 决定两条路径（verl/utils/model.py:789）：
+        #   有 → 每个 key 原样保留成 per-sample list，交给模型自己按 [i] 取；
+        #   无 → 落进 torch.cat(dim=0)/_pad_last_dim_and_cat。
+        # 纯音频 micro-batch 里原本没有任何样本带 image_bound，于是 has_image_bound
+        # 为 False，audio_features (1,80,T) 直接 cat —— 样本 mel 长度不等就抛
+        # "Sizes of tensors must match except in dimension 0"（2026-10-29 OPD 第 8 步
+        # 实测：(1,80,604)/(1,80,648)/(1,80,432)/(1,80,460)）。audio_bounds 是 per-sample
+        # list，同一处也会炸。
+        #
+        # 空 image_bound 让纯音频 micro-batch 也走 list 分支，再由 forward 适配器的
+        # _pad_and_concat_audio_features 按 batch 内最大 mel 长度补齐 —— 那才是唯一
+        # 知道 audio_feature_lens 与 padding 对应关系的地方。
+        # qwen3_6_whisper 的同名 builder 早已这么修，本文件漏搬。
+        import torch
+        inputs["image_bound"] = torch.zeros((0, 2), dtype=torch.long)
     if audios is not None:
         inputs["audio_bounds"] = bounds["audio_bounds"]
 

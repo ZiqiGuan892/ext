@@ -33,6 +33,10 @@ import logging
 import os
 from importlib.metadata import entry_points
 
+# 必须在任何 vllm / vllm_omni import 之前执行：本环境 OpenAI SDK 太旧，
+# vllm.tool_parsers.utils 导入 NamespaceTool 会失败（见模块 docstring）。
+from . import openai_compat as _openai_compat  # noqa: E402,F401
+
 logger = logging.getLogger(__name__)
 
 __version__ = "0.1.0"
@@ -86,6 +90,34 @@ def _load_all() -> None:
                 )
 
 
+class _TaggedFormatter(logging.Formatter):
+    FMT = "%(levelname)s:%(asctime)s:[%(src_tag)s]:%(message)s"
+ 
+    def __init__(self):
+        super().__init__(fmt=self.FMT)
+ 
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name.startswith("verl_omni_ext"):
+            record.src_tag = "verl_omni_ext"
+        elif record.name.startswith("verl_omni"):
+            record.src_tag = "verl_omni"
+        else:
+            record.src_tag = record.name
+        return super().format(record)
+ 
+ 
+def configure_omni_ext_logging() -> None:
+    level_name = os.getenv("VERL_LOGGING_LEVEL", "INFO")
+    for name in ("verl_omni_ext", "verl_omni"):
+        lg = logging.getLogger(name)
+        lg.setLevel(level_name)
+        if not any(isinstance(h, logging.StreamHandler) for h in lg.handlers):
+            handler = logging.StreamHandler()  # 默认 sys.stderr
+            handler.setFormatter(_TaggedFormatter())
+            lg.addHandler(handler)
+        lg.propagate = False
+
+
 _ACTIVATED = False
 
 
@@ -104,7 +136,9 @@ def activate() -> None:
     global _ACTIVATED
     if _ACTIVATED:
         return
+
     _ACTIVATED = True
+    configure_omni_ext_logging()
     _load_all()
     # algos 通过 import 触发 @register_adv_est / @register_policy_loss。
     # features 下放跨域特性（如全双工 = trainer + worker 协同）。
@@ -112,24 +146,6 @@ def activate() -> None:
     from . import algos    # noqa: F401
     from . import features  # noqa: F401
     from . import trainer  # noqa: F401
-
-    # Diagnostic hooks belong to this test copy of ext; shared dependencies on
-    # disk remain unchanged. Disabled by default and never required for training.
-    if os.environ.get("MINICPMO_ROLLOUT_DIAG") == "1":
-        try:
-            from .probes.diagnostic_io import startup
-            from .probes.rollout_trace import install
-
-            startup()
-            install()
-        except Exception as exc:
-            # Observability must not add noise to the trainer's tee/log stream.
-            try:
-                from .probes.diagnostic_io import emit
-
-                emit("diagnostic_install_error", error_type=type(exc).__name__, error=str(exc))
-            except Exception:
-                pass
 
 
 # 仅在 VERL_USE_EXTERNAL_MODULES 显式包含 verl_omni_ext 时自动激活（生产路径）；

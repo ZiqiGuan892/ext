@@ -50,126 +50,13 @@ from verl_omni.pipelines.model_base import OmniModelBase
 logger = logging.getLogger(__name__)
 
 
-def _report_mtp(module):
-    """Log whether the backbone carries an unused MTP head, and optionally freeze it.
-
-    The checkpoint's backbone config declares ``mtp_num_hidden_layers: 1`` and
-    the hf2mcore converter's parameter tree lists ``llm.mtp.*`` -- i.e. a
-    multi-token-prediction head that a plain causal-LM forward never touches.
-    verl reads ``output.logits``, the main head, so MTP contributes nothing to
-    the loss.
-
-    This is deliberately a **report, not a fix**.  Three things are true and
-    they point in different directions:
-
-    * It is not a correctness problem.  FSDP2 tolerates unused parameters (no
-      DDP-style ``find_unused_parameters``), and ``torch.optim`` skips any
-      parameter whose ``.grad`` is None, so no optimizer state is allocated for
-      them and ``fsdp2_clip_grad_norm_`` skips them too.  Uniformly unused
-      across every rank means no collective can go asymmetric.
-    * It is not free either.  ``build_optimizer`` is handed
-      ``module.parameters()`` with no ``requires_grad`` filter
-      (``transformer_impl.py:480``), the weights are still sharded, still
-      offloaded, and still pushed through every rollout weight sync.
-    * Freezing is cheap and reversible -- ``requires_grad_(False)`` leaves the
-      state dict byte-identical, which is the same property
-      ``get_strip_modules`` is protecting -- but it would be a blind change
-      until V0-11 section (3) confirms ``llm.mtp`` exists on *this* checkpoint
-      and that ``forward`` really ignores it.
-
-    So: always log, freeze only when asked.  ``MINICPMO_FREEZE_MTP=1``.
-
-    **Answered on hardware: this checkpoint has no ``llm.mtp`` at all.**  The
-    run that first printed this line took the ``mtp is None`` branch on all 16
-    ranks.  The backbone config's ``mtp_num_hidden_layers: 1`` and the hf2mcore
-    converter's parameter tree both pointed at a head that the released weights
-    do not contain, so ``MINICPMO_FREEZE_MTP`` is a dead switch.  Kept anyway:
-    it costs one ``getattr`` and it is the only thing that would notice if a
-    future checkpoint started shipping the head.
-
-    Uses ``print(..., flush=True)``, not ``logger.info``.  The logger version of
-    these lines produced **nothing** in the runs that mattered -- ``logger.info``
-    from inside a Ray worker does not reach the driver's captured output on this
-    stack, which is how the MTP question stayed open across three 16-card
-    launches while this function was running correctly every time.
-    """
+def _configure_mtp(module):
+    """Optionally freeze an MTP head without changing weight synchronization."""
     llm = getattr(module, "llm", None)
     mtp = getattr(llm, "mtp", None) if llm is not None else None
-    if mtp is None:
-        print("[verl-omni] MiniCPM-o MTP check: no `llm.mtp` on this checkpoint, nothing to do.", flush=True)
-        return module
-
-    try:
-        params = list(mtp.parameters())
-        n_elem = sum(p.numel() for p in params)
-    except Exception:  # a stub, a meta module, anything unexpected
-        params, n_elem = [], 0
-
-    if os.environ.get("MINICPMO_FREEZE_MTP", "0") == "1":
-        for p in params:
-            p.requires_grad_(False)
-        print(
-            f"[verl-omni] MiniCPM-o MTP check: froze llm.mtp ({len(params)} tensors, "
-            f"{n_elem / 1e6:.1f}M elements). State dict is unchanged, so rollout weight sync "
-            f"still sees them; only optimizer state is saved (~{n_elem * 8 / 2**30:.2f} GiB "
-            "fp32 Adam moments, before sharding).",
-            flush=True,
-        )
-    else:
-        print(
-            f"[verl-omni] MiniCPM-o MTP check: llm.mtp present ({len(params)} tensors, "
-            f"{n_elem / 1e6:.1f}M elements) and NOT used by the training forward -- verl reads "
-            f"output.logits, the main head. Harmless but not free: ~{n_elem * 8 / 2**30:.2f} GiB "
-            "of fp32 Adam moments and one extra slice of every weight sync. "
-            "Set MINICPMO_FREEZE_MTP=1 to freeze it (state dict stays identical).",
-            flush=True,
-        )
-    return module
-
-
-def _report_param_census(module):
-    """Print a per-prefix parameter census, plus the node's host-memory counters.
-
-    Why this is worth a few lines of output.  Under FSDP2 ``CPUOffloadPolicy``
-    every parameter shard is materialised on the host, and (until the patch in
-    ``verl_omni.utils.fsdp_cpu_offload_pin``) page-locked there.  The host-side
-    cost is therefore driven by *total* parameters, not by the ones the
-    thinker-only forward actually touches -- and this checkpoint carries six
-    towers that a text-only step never enters: ``vpm. / resampler. /
-    vit_merger. / apm. / audio_projection_layer. / tts.``
-
-    Freezing them would not reclaim that host memory (pinning happens per
-    parameter at FSDP init, regardless of ``requires_grad``), which is exactly
-    why it is worth printing rather than silently "optimising": the number tells
-    you whether a tower is worth stripping at load time, and stripping is a
-    different and much bigger change than freezing.
-
-    **Measured, so nobody has to guess again**::
-
-        total=35.95B  llm=34.66B  tts=0.42B  vpm=0.42B  apm=0.31B
-                      vit_merger=0.11B  resampler=0.03B  audio_projection_layer=0.01B
-
-    The six towers a text-only step never enters come to 1.30B -- 3.6% of the
-    model.  That settles it: neither freezing nor stripping them is worth the
-    risk to the rollout weight sync, and the host-memory pressure this census
-    was written to investigate is essentially all ``llm.``
-    """
-    from verl_omni_ext.models.minicpmo_5_0.fsdp_cpu_offload_pin import report_host_memory
-
-    buckets = {}
-    for name, p in module.named_parameters():
-        prefix = name.split(".", 1)[0]
-        total, trainable = buckets.get(prefix, (0, 0))
-        buckets[prefix] = (total + p.numel(), trainable + (p.numel() if p.requires_grad else 0))
-
-    rendered = " ".join(
-        f"{prefix}={total / 1e9:.2f}B{'' if total == trainable else f'(trainable {trainable / 1e9:.2f}B)'}"
-        for prefix, (total, trainable) in sorted(buckets.items(), key=lambda kv: -kv[1][0])
-    )
-    grand = sum(t for t, _ in buckets.values())
-    print(f"[verl-omni] MiniCPM-o param census: total={grand / 1e9:.2f}B  {rendered}", flush=True)
-    report_host_memory("after configure_model")
-    return module
+    if mtp is not None and os.environ.get("MINICPMO_FREEZE_MTP", "0") == "1":
+        for parameter in mtp.parameters():
+            parameter.requires_grad_(False)
 
 
 @OmniModelBase.register("MiniCPMO", stage="thinker")
@@ -257,11 +144,39 @@ class MiniCPMO50ThinkerAdapter(OmniModelBase):
         """
         from verl_omni_ext.models.minicpmo_5_0.forward import build_minicpmo_forward_adapter
 
+        from .entropy import install_inference_entropy_chunking
+        from .mm_batch import install_aligned_multimodal_rows
+
+        install_inference_entropy_chunking()
+        install_aligned_multimodal_rows()
         module = super().configure_model(module, model_config)
+        if getattr(getattr(module, "config", None), "mrope_mode", None) == "canvas":
+            get_special_ids = getattr(module, "_get_special_token_ids", None)
+            if callable(get_special_ids):
+                tokenizer = getattr(model_config, "tokenizer", None)
+                if tokenizer is None:
+                    from transformers import AutoTokenizer
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        model_config.local_path,
+                        trust_remote_code=getattr(model_config, "trust_remote_code", False),
+                    )
+                special_ids = get_special_ids(tokenizer)
+                required = ("im_start_id", "im_end_id", "slice_start_id", "slice_end_id")
+                if any(name not in special_ids for name in required):
+                    raise RuntimeError(f"MiniCPM-O canvas M-RoPE missing special token IDs: {special_ids}")
+                from .canvas_position import install_per_sample_canvas_positions
+                install_per_sample_canvas_positions(module)
         cls._configure_multimodal_encoders(module)
+        from .vision_attention import install_segmented_vision_attention
+        vision_layers = install_segmented_vision_attention(module.vpm)
+        merger = getattr(module, "vit_merger", None)
+        merger_layers = install_segmented_vision_attention(merger) if merger is not None else 0
+        logger.info("MiniCPM-O segmented vision attention: %d vision, %d merger layers", vision_layers, merger_layers)
+        from .training_gdn import install_fp32_torch_gdn
+        guarded = install_fp32_torch_gdn(module.llm)
+        logger.info("MiniCPM-O FP32 GDN guards installed on %d layers", guarded)
         module = build_minicpmo_forward_adapter(module)
-        _report_mtp(module)
-        _report_param_census(module)
+        _configure_mtp(module)
         return module
 
     @classmethod

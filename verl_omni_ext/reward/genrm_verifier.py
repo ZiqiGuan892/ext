@@ -15,11 +15,10 @@
 """Verification-style generative reward model (GenRM) scorer for text RL.
 
 An instruct model (e.g. Qwen3.5-35B-A3B) is served behind the reward router and
-asked one closed question: *is the policy's final answer equivalent to the
-reference answer?* It does not re-solve the problem and it does not score style
--- with a ground truth in hand, an open-ended 0-10 judge only adds variance.
-The verdict maps to a binary reward, so the signal stays on the same scale the
-rule-based scorer produced and GSPO's clip ratios keep their meaning.
+asked to compare the policy's final answer with the reference answer. The default
+coverage mode returns ``Score: k/N`` and maps it to a reward in [0, 1]. The legacy
+verdict mode returns a binary correctness reward. Neither mode asks the judge to
+re-solve the problem or score writing style.
 
 Why a GenRM instead of ``verl.utils.reward_score.gsm8k``: the rule-based scorer
 does a literal string match on the text after ``####``. Answers that are right
@@ -28,7 +27,7 @@ false negative is indistinguishable from a real mistake in the gradient.
 
 Wiring (see ``examples/gspo_trainer/minicpmo_5_0/run_minicpmo_5_0_thinker_gspo_npu.sh``)::
 
-    reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.genrm_verifier
+    reward.custom_reward_function.path=pkg://verl_omni_ext.reward.genrm_verifier
     reward.custom_reward_function.name=compute_score
     reward.reward_model.enable=True
     reward.reward_model.model_path=<judge checkpoint>
@@ -69,10 +68,8 @@ Environment overrides (all optional):
                              ``verdict``: legacy binary Verdict grading
 ===========================  ==========================================================
 
-Three diagnostic messages carry the hallucination/truncation evidence that the
-reward value alone cannot express. With ``MINICPMO_ROLLOUT_DIAG=1`` they go only
-to JSONL files in ``MINICPMO_ROLLOUT_DIAG_DIR``; otherwise their historical console
-output is retained:
+Three prints carry the hallucination/truncation evidence that the reward value alone
+cannot express:
 
 ``[answer-diag]``
     Per degraded sample: response length, whether ``</think>`` ever arrived (an
@@ -95,15 +92,13 @@ import json
 import logging
 import os
 import re
-from contextvars import ContextVar
 from typing import Any, Optional
-from uuid import uuid4
 
 import aiohttp
 
-from verl_omni_ext.probes import diagnostic_io as _rollout_diag
 
-_JUDGE_TRACE_ID = ContextVar("genrm_diagnostic_trace_id", default=None)
+logger = logging.getLogger(__name__)
+
 
 # ── repetition_penalty：以「每个 server 自己模型的 generation_config.json」为准 ──
 # 背景：verl 的 vllm_async_server.py `_get_override_generation_config()` 把
@@ -189,26 +184,23 @@ try:
             # verl_omni_ext/trainer/__init__.py 就干过这事，把 1.1 写死盖回来），
             # 这里的返回值仍然会被外层改掉。发现被覆盖就大声报，别再静默失效。
             if _vLLMHttpServer._get_override_generation_config is not _patched_override:
-                _rollout_diag.console_or_file(
-                    "genrm_repetition_penalty_override_warning",
+                print(
                     "[genrm_verifier][WARN] repetition_penalty 补丁已被后续补丁覆盖："
                     f"我算出 {value}，但最终生效值可能被外层改写（查其它 patch "
                     "_get_override_generation_config 的地方）",
                     flush=True,
                 )
-            _rollout_diag.console_or_file("genrm_repetition_penalty", f"[genrm_verifier] repetition_penalty: {why}")
+            print(f"[genrm_verifier] repetition_penalty: {why}", flush=True)
             return config
 
         _patched_override._rp_patched = True
         _vLLMHttpServer._get_override_generation_config = _patched_override
-        _rollout_diag.console_or_file("genrm_repetition_penalty_patch", "[genrm_verifier] patched vLLMHttpServer._get_override_generation_config "
+        print("[genrm_verifier] patched vLLMHttpServer._get_override_generation_config "
               "(repetition_penalty 改为逐 server 读各自 checkpoint 的 generation_config.json)",
               flush=True)
 except Exception as _e:
-    _rollout_diag.console_or_file("genrm_repetition_penalty_patch_error", f"[genrm_verifier] failed to patch repetition_penalty: {_e}")
+    print(f"[genrm_verifier] failed to patch repetition_penalty: {_e}", flush=True)
 
-logger = logging.getLogger(__file__)
-logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 __all__ = ["compute_score", "extract_final_answer"]
 
@@ -757,10 +749,6 @@ async def _chat_complete(session: aiohttp.ClientSession, router_address: str, pa
 
     for attempt in range(max_retries):
         try:
-            _trace_http = _rollout_diag.limited("genrm_http")
-            if _trace_http:
-                _rollout_diag.emit("genrm_http_request", trace_id=_JUDGE_TRACE_ID.get(),
-                                   endpoint="chat", attempt=attempt, payload=payload)
             async with session.post(url, json=payload) as resp:
                 if resp.status == 400:
                     body = await resp.text()
@@ -786,12 +774,14 @@ async def _chat_complete(session: aiohttp.ClientSession, router_address: str, pa
                         )
                         payload.pop("include_stop_str_in_output")
                         continue
-                resp.raise_for_status()
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise aiohttp.ClientResponseError(
+                        resp.request_info, resp.history, status=resp.status,
+                        message=body[:2000], headers=resp.headers,
+                    )
                 output = json.loads(await resp.text())
             choice = output["choices"][0]
-            if _trace_http:
-                _rollout_diag.emit("genrm_http_response", trace_id=_JUDGE_TRACE_ID.get(), endpoint="chat", attempt=attempt,
-                                   response_id=output.get("id"), choice=choice, usage=output.get("usage"))
             return (choice["message"]["content"] or ""), str(choice.get("finish_reason") or "")
         except aiohttp.ClientResponseError as e:
             if 400 <= e.status < 500:
@@ -845,10 +835,6 @@ async def _text_complete(
 
     for attempt in range(max_retries):
         try:
-            _trace_http = _rollout_diag.limited("genrm_http")
-            if _trace_http:
-                _rollout_diag.emit("genrm_http_request", trace_id=_JUDGE_TRACE_ID.get(),
-                                   endpoint="completions", attempt=attempt, payload=payload)
             async with session.post(url, json=payload) as resp:
                 if resp.status == 400 and "include_stop_str_in_output" in payload:
                     body = await resp.text()
@@ -861,12 +847,14 @@ async def _text_complete(
                         )
                         payload.pop("include_stop_str_in_output")
                         continue
-                resp.raise_for_status()
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise aiohttp.ClientResponseError(
+                        resp.request_info, resp.history, status=resp.status,
+                        message=body[:2000], headers=resp.headers,
+                    )
                 output = json.loads(await resp.text())
             choice = output["choices"][0]
-            if _trace_http:
-                _rollout_diag.emit("genrm_http_response", trace_id=_JUDGE_TRACE_ID.get(), endpoint="completions", attempt=attempt,
-                                   response_id=output.get("id"), choice=choice, usage=output.get("usage"))
             return (choice["text"] or ""), str(choice.get("finish_reason") or "")
         except aiohttp.ClientResponseError as e:
             if 400 <= e.status < 500:
@@ -1033,9 +1021,8 @@ def _reward_health_check(data_source: str, min_samples: int = 0) -> Optional[str
         f"这一步的梯度会被丢掉（训练看着照跑，其实没在学）。"
         f"先查 judge（[judge-diag] 的 finish / 复读指纹）与 fallback_reason。"
     )
-    _rollout_diag.console_or_file("genrm_reward_suspect", line)
-    if not _rollout_diag.enabled():
-        logger.warning(line)
+    print(line, flush=True)
+    logger.warning(line)
     return line
 
 
@@ -1107,7 +1094,7 @@ def _answer_diag(solution_str: str, answer: str, tag: str) -> str:
     if hint:
         parts.append(hint)
     line = " ".join(parts)
-    _rollout_diag.console_or_file("genrm_answer_diagnostic", line)
+    print(line, flush=True)
     return line
 
 
@@ -1136,7 +1123,7 @@ def _judge_diag(judge_text: str, judge_error: str, judge_finish: str = "") -> st
         # judge 复读是「没有 Verdict」的直接原因，标出来省一次人工翻 dump。
         parts.append("!! " + hint)
     line = " ".join(parts)
-    _rollout_diag.console_or_file("genrm_judge_diagnostic", line)
+    print(line, flush=True)
     return line
 
 
@@ -1211,8 +1198,7 @@ def _fallback_score(
     _mode = os.environ.get("GENRM_FALLBACK_ON_ERROR", "rule").strip().lower()
     if _mode == "zero":
         n = _bump("env_zero")
-        _rollout_diag.console_or_file(
-            "genrm_reward_degraded",
+        print(
             f"[genrm_verifier] REWARD-DEGRADED #{n} (GENRM_FALLBACK_ON_ERROR=zero) "
             f"data_source={data_source} score=0.0 {_stats_line()}",
             flush=True,
@@ -1224,8 +1210,7 @@ def _fallback_score(
         answer = extract_final_answer(solution_str, strip_think=_env_flag("GENRM_STRIP_THINK", True))
         score = round(_lexical_similarity(ground_truth, answer), 4)
         n = _bump("similarity")
-        _rollout_diag.console_or_file(
-            "genrm_reward_degraded",
+        print(
             f"[genrm_verifier] REWARD-DEGRADED #{n} (similarity) data_source={data_source} "
             f"score={score} gt_chars={len(ground_truth or '')} ans_chars={len(answer or '')} "
             f"{_stats_line()}",
@@ -1248,14 +1233,12 @@ def _fallback_score(
         # 那是每一步、每个样本都必然发生的确定性 0，不是偶发。计数 + 打出原因。
         reason = f"rule_failed:{type(e).__name__}"
         n = _bump(reason)
-        _rollout_diag.console_or_file(
-            "genrm_reward_degraded",
+        print(
             f"[genrm_verifier] REWARD-DEGRADED #{n} ({reason}) data_source={data_source} "
             f"score=0.0 ex={e} {_stats_line()}",
             flush=True,
         )
-        if not _rollout_diag.enabled():
-            logger.warning("[genrm_verifier] rule-based fallback failed for %s: %s", data_source, e)
+        logger.warning("[genrm_verifier] rule-based fallback failed for %s: %s", data_source, e)
         return 0.0, reason
 
 
@@ -1415,8 +1398,7 @@ async def compute_score(
     gt_txt, g_drop = _sanitize_for_judge(ground_truth_str)
     dropped = q_drop + a_drop + g_drop
     if dropped:
-        _rollout_diag.console_or_file(
-            "genrm_prompt_sanitized",
+        print(
             f"[genrm_verifier] judge prompt 剔除了 {dropped} 个不可编码字符"
             "（未配对代理，来自 rollout 的字节级垃圾 token —— 不剔除则判官 400、"
             "重试 5 次全废、奖励落 fallback）",
@@ -1495,7 +1477,7 @@ async def compute_score(
     # （rp 只问「token 出现过没有」，非累计，`' an'x477` 在 rp=1.1 下照样转），
     # 少打一个字段，驱动脚本就没法证明某一档真的把它设进去了。
     _sp = _sampling_params()
-    _rollout_diag.console_or_file("genrm_sampling_parameters", f"[genrm_verifier] payload sampling params: scoring={_scoring_mode()}, "
+    print(f"[genrm_verifier] payload sampling params: scoring={_scoring_mode()}, "
           f"temperature={_sp.get('temperature')}, "
           f"repetition_penalty={_sp.get('repetition_penalty')}, "
           f"frequency_penalty={_sp.get('frequency_penalty')}, "
@@ -1511,26 +1493,15 @@ async def compute_score(
     if not _PROMPT_LOGGED and _env_flag("GENRM_LOG_PROMPT", True):
         _PROMPT_LOGGED = True
         limit = _env_int("GENRM_PROMPT_LOG_CHARS", 1200)
-        _rollout_diag.console_or_file("genrm_first_prompt", f"[genrm_verifier] judge prompt (first sample of this worker):\n{prompt[:limit]}")
+        print(f"[genrm_verifier] judge prompt (first sample of this worker):\n{prompt[:limit]}", flush=True)
 
     judge_text = ""
     judge_finish = ""
     judge_error = ""
     timeout = aiohttp.ClientTimeout(total=_env_float("GENRM_TIMEOUT", 600.0))
-    _trace_judge = _rollout_diag.limited("genrm_sample")
-    _judge_trace_id = uuid4().hex if _trace_judge else None
-    _trace_token = _JUDGE_TRACE_ID.set(_judge_trace_id) if _trace_judge else None
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             payload["model"] = await _resolve_model_name(session, reward_router_address)
-            if _trace_judge:
-                _rollout_diag.emit(
-                    "genrm_request", trace_id=_judge_trace_id, role="reward_model", data_source=data_source,
-                    sample_metadata={key: extra_info.get(key) for key in ("index", "problem_id", "uid")}
-                    if isinstance(extra_info, dict) else None,
-                    actor_response=_rollout_diag.text_info(solution_str),
-                    payload=_rollout_diag.summarize(payload),
-                )
             judge_text, judge_finish = await _judge(
                 session, reward_router_address, payload, reward_model_tokenizer
             )
@@ -1539,9 +1510,6 @@ async def compute_score(
         logger.warning("[genrm_verifier] judge call failed (%s: %s); using fallback", type(e).__name__, e)
         judge_error = f"{type(e).__name__}: {e}"[:200]
         verdict = None
-    finally:
-        if _trace_token is not None:
-            _JUDGE_TRACE_ID.reset(_trace_token)
 
     # finish_reason 计数：塌缩率（length 占比）的进程级观测点，见 _JUDGE_FINISH_STATS。
     _finish_key = judge_finish or ("error" if judge_error else "unknown")
@@ -1584,14 +1552,6 @@ async def compute_score(
         data_source, solution_str, ground_truth_str, extra_info, answer, judge_text, result,
         fallback_reason=fb_reason, judge_finish=judge_finish,
     )
-
-    if _trace_judge:
-        _rollout_diag.emit(
-            "genrm_result", trace_id=_judge_trace_id, role="reward_model", data_source=data_source,
-            actor_response=_rollout_diag.text_info(solution_str),
-            judge_text=_rollout_diag.text_info(judge_text), finish_reason=judge_finish,
-            judge_error=judge_error, result=result, fallback_reason=fb_reason,
-        )
 
     return result
 
@@ -1644,6 +1604,8 @@ def _dump_sample(
     full_limit = _env_int("GENRM_DUMP_FULL_CHARS", 4000)
     os.makedirs(dump_dir, exist_ok=True)
     _dump_id = f"{_dump_counter:04d}"
+    if _env_flag("GENRM_DUMP_PER_WORKER", False):
+        _dump_id = f"{os.getpid()}_{_dump_id}"
     _path = os.path.join(dump_dir, f"sample_{_dump_id}.json")
     try:
         with open(_path, "w", encoding="utf-8") as f:

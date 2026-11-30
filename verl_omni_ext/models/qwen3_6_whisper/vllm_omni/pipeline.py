@@ -8,9 +8,8 @@ Qwen3.6-35B-A3B-whisper vllm-omni thinker-only pipeline 拓扑定义（frozen）
   - 同一 stage 拓扑（单 stage 0，thinker-only）
 
 差异：
-  - ``model_type="qwen3_6_whisper_thinker_only"``（独立 id，避免与 MiniCPM-o 5.0
-    注册键冲突，但实际复用 vllm-omni-xy 已 ready 的 ``minicpmo_5_0_thinker_only``
-    pipeline，见方案 A）
+  - ``model_type="qwen3_6_whisper_thinker_only"`` 使用独立 id，避免与
+    MiniCPM-o 5.0 的 pipeline 注册键冲突。
 """
 from vllm_omni.config.stage_config import (
     PipelineConfig,

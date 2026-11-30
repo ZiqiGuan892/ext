@@ -12,6 +12,22 @@ GP-004 外置：本模块 import 时把 ``MINICPMO_5_0_THINKER_ONLY_PIPELINE`` �
 ``minicpmo_5_0_thinker_only``；driver 侧的 ensure_pipeline_registered 走同一入口，
 幂等。
 """
+import os
+import sys
+
+_native_model_dir = os.environ.get("MINICPMO_NATIVE_MODEL_DIR", "")
+if _native_model_dir:
+    import vllm_omni.model_executor.models.minicpmo_5_0 as _model_package
+
+    if not os.path.isdir(_native_model_dir):
+        raise RuntimeError(f"MiniCPM-O native model directory does not exist: {_native_model_dir}")
+    _names = ("minicpmo_5_0_omni", "minicpmo_5_0_omni_llm")
+    for _name in _names:
+        if f"{_model_package.__name__}.{_name}" in sys.modules:
+            raise RuntimeError(f"MiniCPM-O native model override is too late: {_name} is already imported")
+    _model_package.__path__.insert(0, _native_model_dir)
+    print(f"[minicpmo-native] model override directory: {_native_model_dir}", flush=True)
+
 from vllm_omni.config.pipeline_registry import register_pipeline
 from .pipeline import MINICPMO_5_0_THINKER_ONLY_PIPELINE
 

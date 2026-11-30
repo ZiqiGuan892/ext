@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from .audio_weights import validate_audio_state_dict
+from .runtime_imports import load_huanyu_native
 
 
 _NATIVE_PACKAGE = "vllm_omni.model_executor.models.minicpmo_5_0"
@@ -21,7 +22,7 @@ _PREFIXES = ("model.audio_encoder.", "model.audio_projection.")
 
 def load_huanyu_runtime():
     """Return the installed native Huanyu module, shared by preprocessing/encoding."""
-    return import_module(f"{_NATIVE_PACKAGE}.huanyu_audio")
+    return load_huanyu_native()
 
 
 def _mapping(value, name):
@@ -181,6 +182,8 @@ def _frozen_bf16_call(part, *args):
     parameters = dict(part.named_parameters())
     if any(value.requires_grad for value in parameters.values()):
         raise ValueError("Huanyu audio runtime currently supports frozen audio only")
+    if any(child.training for child in part.modules()):
+        raise RuntimeError("Frozen Huanyu audio and its descendants must be in eval mode before forward")
     if any(hasattr(value, "placements") for value in parameters.values()):
         raise RuntimeError("Huanyu audio parameters are still sharded; call from an unsharded FSDP forward")
     state = {name: value.to(dtype=torch.bfloat16) if value.is_floating_point() else value
@@ -195,11 +198,29 @@ def _frozen_bf16_call(part, *args):
 
 
 def encode_huanyu_audio(module, features, lengths):
-    """Encode chunk-batched fbank features into valid [tokens, text_hidden] rows.
+    """Encode each chunk independently into valid [tokens, text_hidden] rows.
 
     ``features`` is [number_of_chunks, feature_bins, padded_frames]; ``lengths``
-    contains actual, unpadded frame counts. Chunk order is preserved.
+    contains actual, unpadded frame counts. Per-chunk padding/shape is identical
+    online and offline, independent of other audio lengths in a training batch.
     """
+    if not isinstance(features, torch.Tensor) or features.ndim != 3:
+        raise ValueError("Huanyu features must have shape [chunks, feature_bins, padded_frames]")
+    lengths = torch.as_tensor(lengths, device=features.device)
+    if lengths.ndim != 1 or len(lengths) != len(features) or lengths.is_floating_point() or lengths.dtype == torch.bool:
+        raise ValueError("Huanyu lengths must be one integer per feature chunk")
+    if torch.any(lengths <= 0) or torch.any(lengths > features.shape[2]):
+        raise ValueError("Huanyu lengths must fit the unpadded feature chunks")
+    outputs = []
+    for index, length in enumerate(lengths.tolist()):
+        chunk = features[index:index + 1, :, :length]
+        chunk = torch.nn.functional.pad(chunk, (0, -length % 4))
+        outputs.extend(_encode_huanyu_audio_batch(module, chunk, lengths[index:index + 1]))
+    return outputs
+
+
+def _encode_huanyu_audio_batch(module, features, lengths):
+    """Native encoder/fold invocation; all public calls use one real chunk."""
     model = getattr(module, "model", None)
     runtime = getattr(model, "_huanyu_audio_runtime", None)
     if runtime is None:
@@ -219,6 +240,14 @@ def encode_huanyu_audio(module, features, lengths):
     device = next(encoder.parameters()).device
     encoder.eval()
     projector.eval()
+    if not getattr(model, "_huanyu_frozen_eval_reported", False):
+        # Report actual execution state after an outer model.train() may have
+        # recursively changed the flags; trainability is checked again on call.
+        for name, part in (("audio_encoder", encoder), ("audio_projection", projector)):
+            print(f"[huanyu-audio-eval] component={name} training={part.training} "
+                  f"any_child_training={any(child.training for child in part.modules())} "
+                  f"requires_grad={any(p.requires_grad for p in part.parameters())}", flush=True)
+        model._huanyu_frozen_eval_reported = True
     features = features.to(device=device, dtype=torch.bfloat16)
     lengths = lengths.to(device=device, dtype=torch.int64)
     with torch.no_grad():

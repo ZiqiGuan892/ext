@@ -20,6 +20,10 @@ from .pipeline import QWEN36_WHISPER_THINKER_ONLY_PIPELINE
 
 register_pipeline(QWEN36_WHISPER_THINKER_ONLY_PIPELINE)
 
+from ..ascend_sleep import apply_pageable_sleep_patch
+
+apply_pageable_sleep_patch()
+
 from vllm.model_executor.models import ModelRegistry
 
 if "MiniCPMO50OmniForConditionalGeneration" not in ModelRegistry.get_supported_archs():

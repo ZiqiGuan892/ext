@@ -50,26 +50,12 @@ populated from ``adapter_cls.configure_processor`` at
 ``workers/config/omni/model.py:186``).  Building the processor there keeps the
 blast radius to MiniCPM-o runs instead of every model in the process.
 
-What is deliberately NOT bound: ``get_rope_index``
---------------------------------------------------
-The Qwen-family branches of ``hf_processor`` bind the model's
-``get_rope_index`` onto the processor so verl can precompute 4-channel m-RoPE
-position ids in the dataset.  MiniCPM-o must not get that treatment:
-
-* V0-3 measured ``hasattr(processor, "get_rope_index") == False`` -- there is
-  no method to bind.
-* V0-7 read ``MiniCPMO._compute_position_ids`` and found the model computes its
-  own canvas m-RoPE from ``input_ids`` / ``image_bound`` / ``tgt_sizes``
-  whenever ``config.mrope_mode`` is a canvas mode, **ignoring**
-  ``data["position_ids"]`` entirely on that branch.  Position ids fabricated on
-  the verl side would be dead weight at best.
-* If ``mrope_mode`` is *not* canvas, the model passes ``data["position_ids"]``
-  straight through -- and verl's own 1-D positions are then exactly right.
-
-Either way, binding a Qwen-style ``get_rope_index`` would be wrong.  Leaving it
-unbound makes ``AgentLoopWorker._compute_multi_modal_position_ids`` take its
-``not hasattr(...)`` branch and emit standard ``(1, seq_len)`` positions, which
-is what both cases want.  See implementation plan section 4.7 / V0-8.
+Position ids for Qwen3.6
+-----------------------
+Although the processor class is MiniCPMOProcessor, this checkpoint's model is
+Qwen3.5 and uses grid M-RoPE, not MiniCPM's canvas positions. configure_processor
+binds position_ids.get_rope_index so verl emits [text,T,H,W] positions. Leaving
+it unbound gives images flat 1D training positions while rollout uses T/H/W.
 
 What IS bound, since V3 run 2: the chat template
 ------------------------------------------------
@@ -272,7 +258,17 @@ installed here.  The signal to check on the first real run is
 ``training/rollout_actor_probs_pearson_corr``: the text-only run measured
 0.986, so a materially lower value on the omni run points here first.
 """
-_IMAGE_PLACEHOLDER = "(<image>./</image>)"
+_IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+# 展开成 N 个 pad 的实现（与 token id 表、几何预算同一个模块，见 geometry.py）。
+# 这是「训练序列里 image span 必须与引擎等长」的唯一执行点：文本层展开后，
+# 引擎的 PromptReplacement 目标失配、走恢复路径，回传 ids 与训练 ids 逐 token
+# 相等（audio 现在就是这个形态，真机已验证）。
+from verl_omni_ext.models.qwen3_6_whisper.geometry import (  # noqa: E402
+    _DISABLE_ENV as _EXPAND_DISABLE_ENV,
+    carries_media as _carries_media_text,
+    count_media_markers as _count_media_markers,
+    render_expanded_image_placeholder as _render_expanded_image,
+)
 # Parens, deliberately, even though ModelBest's inference script writes audio
 # WITHOUT them. The paren form is the only one both consumers accept: the HF
 # processor's re.split target is the bare inner literal, so it finds and expands
@@ -282,7 +278,7 @@ _IMAGE_PLACEHOLDER = "(<image>./</image>)"
 # would work in training and silently fail to place audio embeddings in rollout.
 _AUDIO_PLACEHOLDER = "(<audio>./</audio>)"
 
-_VLLM_IMAGE_PATTERN = "(<image>./</image>)"
+_VLLM_IMAGE_PATTERN = "<|vision_start|><|image_pad|><|vision_end|>"
 _VLLM_AUDIO_PATTERN = "(<audio>./</audio>)"
 
 _CALL_SHIM_FLAG = "_verl_minicpmo_call_shim"
@@ -586,39 +582,109 @@ def _bless_processor_for_verl(processor):
     return processor
 
 
-def _flatten_messages(messages):
-    """Collapse verl's structured content lists into MiniCPM-o's plain-string form.
+_WARNED_ONCE = set()
 
-    ``RLHFDataset._build_messages`` rewrites ``"...<image>...<audio>..."`` into
-    ``[{"type": "text", ...}, {"type": "image", "image": PIL}, ...]`` because
-    that is what a Qwen-style ``processor.apply_chat_template`` consumes.
-    MiniCPM-o's chat template does not: ModelBest's own script joins the parts
-    with newlines into one string carrying inline ``(<image>./</image>)`` /
-    ``<audio>./</audio>`` literals, and the processor's
-    ``_convert_omni_to_inputs`` then finds those literals by regex.
+# ``VideoSpec`` -> 每帧的展开占位符列表（不含音频占位符，那一个不在缓存里，
+# 因为 ``use_audio_in_video`` / ``sampling_rate`` 与帧无关）。之所以缓存**文本**
+# 而不是帧：帧只在这一步用一次尺寸，缓存 32 张 PIL 是几十 MB，缓存字符串是几 KB。
+# 上限保守（清空而非 LRU，命中率不是这里的重点，避免无界增长才是）。
+_VIDEO_PARTS_CACHE = {}
+_VIDEO_PARTS_CACHE_MAX = 256
 
-    Returns new message dicts; the input is not mutated.  That matters because
-    the agent loop calls ``process_multi_modal_info(messages)`` and
-    ``apply_chat_template(messages)`` on the *same* list, and rewriting content
-    in place under the first caller would change what the second one sees.
 
-    One placeholder is emitted per media item, in order, which is what keeps
-    ``_convert_omni_to_inputs``'s ``assert len(image_tags) ==
-    len(image_sizes[index])`` true: the dataset's
-    ``_process_multi_modal_info`` walks the same items in the same order.
+def _warn_once(key, message):
+    """每个进程只打一次同类警告。
 
-    Video is the one item type that is not one-to-one.  MiniCPM-o has no video
-    input path -- vLLM-Omni's ``process_videos`` routes frames through the
-    *image* path at ``max_slice_nums=1``, and the HF processor has no ``videos``
-    parameter at all -- so a ``<video>`` item becomes ``N`` image placeholders,
-    one per sampled frame, plus one audio placeholder when the clip's track is
-    being carried.  ``N`` comes from the same sampler the dataset used
-    (``minicpmo_5_0_video.count_frames``, cache-backed), because a count that
-    disagrees with the decoded frames is precisely the assertion above firing.
+    这个函数在 ``doc2len`` 的路径上，会对每一行数据调用；不设闸会让日志被
+    同一个问题刷满，设了闸又怕看不见 —— 所以打在 stdout（和 ``[rollout-patch]``
+    同一路），一行带完整原因。
     """
+    if key in _WARNED_ONCE:
+        return
+    _WARNED_ONCE.add(key)
+    print(f"[qwen36-whisper] {message}", flush=True)
+
+
+def _load_image_for_expansion(item):
+    """取出一张图，复用数据集那份 ``_load_image``。
+
+    不复刻解码逻辑：``{"type": "image"}`` 的载荷有 PIL / bytes / 路径三种形态，
+    数据集已经有一份把三者归一成 RGB PIL 的实现（``minicpmo_5_0/dataset.py``），
+    两份实现迟早在 EXIF / 调色板这些边角上分叉，而分叉的后果是两侧 pixel_values
+    不是同一张图。
+
+    延迟 import：那个模块拉 ``verl.utils.dataset.rl_dataset``，而 processor 在
+    rollout replica 上先于 dataset 构建（见 ``_DEFAULT_SAMPLING_RATE`` 的注释）。
+    调用时（agent loop / doc2len）dataset 一定已经 import 过了。
+    """
+    from verl_omni_ext.models.minicpmo_5_0.dataset import _load_image
+
+    return _load_image(item)
+
+
+def _image_placeholder_for_item(item):
+    """一个 ``{"type": "image"}`` item -> 展开后的占位符串（见 ``_flatten_messages``）。
+
+    失败时退回**未展开**的三连串并打警告，而不是抛错：本函数在 ``doc2len``
+    路径上（``rl_dataset.py:214`` → ``processor.apply_chat_template``），那里抛
+    异常等于样本被静默丢掉 —— 本仓库最贵的失败形态。退回三连串的样本还有两层
+    保险：训练侧的兜底网（``mm_inputs._expand_output_prompt_ids``，命中时会打
+    警告，把长度补齐成 N 个 pad），以及 ``_process_multi_modal_info`` 会用同一个
+    ``_load_image`` 对同一个 item 再解一次 —— 真正的数据错误在那里响亮地抛。
+    """
+    try:
+        return _render_expanded_image(_load_image_for_expansion(item))
+    except Exception as e:  # noqa: BLE001
+        _warn_once(
+            f"expand-image:{type(e).__name__}",
+            f"WARNING: could not size one image span ({type(e).__name__}: {e}); that <image> "
+            "keeps the compact placeholder for now and the trainer-side net "
+            "(mm_inputs._expand_output_prompt_ids) has to fix its length later. See "
+            "qwen3_6_whisper/geometry.py.",
+        )
+        return _IMAGE_PLACEHOLDER
+
+
+def _expand_text_images(text):
+    """文本片段里的 ``<image>`` 字面量 -> 紧凑三连串，并警告一次。
+
+    这里**没法**展开成 N 个 pad：一个字符串片段旁边没有可枚举的图片对象，
+    尺寸也就无从谈起。真实数据不会走到这里 —— ``RLHFDataset._build_messages``
+    会把 ``<image>`` 切成独立的 ``{"type": "image"}`` item（那一条路径由
+    ``_image_placeholder_for_item`` 展开）。所以命中即说明 prompt 的组装方式和
+    预期不一样，值得一行警告：这种样本的长度对齐要靠训练侧的兜底网
+    （``mm_inputs._expand_output_prompt_ids``）。``doc2len`` 对纯文本 prompt
+    的调用也会命中，且本来就没有图，所以只警告不抛错。
+    """
+    if "<image>" not in text:
+        return text
+    _warn_once(
+        "compact-image-in-text",
+        "WARNING: a plain-string content part carries a literal '<image>'; it cannot be "
+        "sized here, so it stays a compact placeholder until the trainer-side net expands it. "
+        "If the engine already expanded it natively, see geometry._DROP_SENTINELS_ENV.",
+    )
+    return text.replace("<image>", _IMAGE_PLACEHOLDER)
+
+
+def _flatten_messages(messages):
+    """Render structured media content with the checkpoint template spacing.
+
+    Concatenate parts without adding newlines. Image spans are pre-expanded to
+    the native final tokens; audio keeps the Processor-recognized compact
+    placeholder. URL item types are normalized without stringifying dictionaries.
+    Video currently uses the shared deterministic frames-as-images pipeline.
+    Return new messages because media decoding consumes the same input messages."""
     flattened = []
     for message in messages:
         content = message.get("content")
+        if isinstance(content, str):
+            new_content = _expand_text_images(content)
+            if "<audio>" in new_content and not new_content.startswith("(<audio>"):
+                new_content = new_content.replace("<audio>", _AUDIO_PLACEHOLDER)
+            flattened.append({**message, "content": new_content})
+            continue
+
         if not isinstance(content, list):
             flattened.append(message)
             continue
@@ -626,23 +692,28 @@ def _flatten_messages(messages):
         parts = []
         for item in content:
             if not isinstance(item, dict):
-                parts.append(str(item))
+                parts.append(_expand_text_images(str(item)))
                 continue
             kind = item.get("type")
             if kind == "text":
-                parts.append(item.get("text", ""))
-            elif kind == "image":
-                parts.append(_IMAGE_PLACEHOLDER)
-            elif kind == "audio":
+                parts.append(_expand_text_images(item.get("text", "")))
+            elif kind in ("image", "image_url") or "image" in item or "image_url" in item:
+                payload = item
+                if "image_url" in item and "image" not in item:
+                    url = item["image_url"]
+                    payload = {**item, "image": url.get("url") if isinstance(url, dict) else url}
+                parts.append(_image_placeholder_for_item(payload))
+            elif kind in ("audio", "audio_url") or "audio" in item or "audio_url" in item:
                 parts.append(_AUDIO_PLACEHOLDER)
-            elif kind == "video":
-                parts.append(_video_placeholders(item))
+            elif kind in ("video", "video_url") or "video" in item or "video_url" in item:
+                payload = item
+                if "video_url" in item and "video" not in item:
+                    url = item["video_url"]
+                    payload = {**item, "video": url.get("url") if isinstance(url, dict) else url}
+                parts.append(_video_placeholders(payload))
             else:
-                raise NotImplementedError(
-                    f"MiniCPM-o message flattening met content type {kind!r}, which has no "
-                    "placeholder literal on this checkpoint. Supported: text, image, video, audio."
-                )
-        flattened.append({**message, "content": "\n".join(parts)})
+                parts.append(str(item))
+        flattened.append({**message, "content": "".join(parts)})
     return flattened
 
 
@@ -656,6 +727,21 @@ def _video_placeholders(item):
     the paren-wrapped literal, and neither includes surrounding whitespace -- so
     it changes the token count by one per frame boundary and nothing else.
 
+    Each frame gets an **expanded** placeholder (``_image_placeholder_for_item``'s
+    sibling for a frame that has no item dict), for the same reason images do:
+    the engine expands each frame's placeholder to that frame's own N, so the
+    trainer has to send it already expanded or the two sequences differ by N-1
+    per frame.  Frames are per-frame sized, not per-clip: ``_bound_pixels``
+    only shrinks frames above 448², and the processor's ``smart_resize`` then
+    rounds each frame to its own grid, which for a non-uniform clip need not be
+    the same N twice.
+
+    That costs one decode here.  The rendered text is cached per ``VideoSpec``
+    (frozen/hashable, the module's own cache key) together with the two env
+    switches that shape it, so the decode happens once per clip per process
+    instead of once per ``apply_chat_template`` call -- ``doc2len`` and the
+    agent loop both call through here.
+
     The audio placeholder is emitted only when the clip actually yielded a
     waveform.  ``extract_video_audio`` returns None for a silent or
     undecodable track and the dataset drops the entry, so asking it here (the
@@ -663,14 +749,42 @@ def _video_placeholders(item):
     equal for a partly-silent corpus.
     """
     from verl_omni_ext.models.qwen3_6_whisper.minicpmo_5_0_video import (
-        count_frames,
         extract_video_audio,
         use_audio_in_video,
         video_spec_from_item,
     )
 
     spec = video_spec_from_item(item)
-    parts = [_IMAGE_PLACEHOLDER] * count_frames(spec)
+    key = (
+        spec,
+        os.environ.get(_EXPAND_DISABLE_ENV, "0"),
+        os.environ.get("MINICPMO_IMAGE_SPAN_DROP_SENTINELS", "1"),
+    )
+    cached = _VIDEO_PARTS_CACHE.get(key)
+    if cached is None:
+        from verl_omni_ext.models.qwen3_6_whisper.minicpmo_5_0_video import (
+            count_frames,
+            sample_frames,
+        )
+
+        try:
+            parts = [_render_expanded_image(frame) for frame in sample_frames(spec)]
+        except Exception as e:  # noqa: BLE001
+            # 解码失败：退回修复前的紧凑形态（长度已由 mm_inputs 的兜底网负责）。
+            # 这里不吞「视频读不了」这件事本身：count_frames 走同一个 _probe，
+            # 大概率同样抛出来，那才是应该响的地方。
+            _warn_once(
+                f"expand-video:{type(e).__name__}",
+                f"WARNING: could not decode a video's frames to size their spans "
+                f"({type(e).__name__}: {e}); falling back to compact placeholders for this clip.",
+            )
+            parts = [_IMAGE_PLACEHOLDER] * count_frames(spec)
+        if len(_VIDEO_PARTS_CACHE) >= _VIDEO_PARTS_CACHE_MAX:
+            _VIDEO_PARTS_CACHE.clear()
+        _VIDEO_PARTS_CACHE[key] = parts
+        cached = parts
+
+    parts = list(cached)
     if use_audio_in_video():
         sampling_rate = int(item.get("sampling_rate") or _DEFAULT_SAMPLING_RATE)
         if extract_video_audio(spec, sampling_rate) is not None:
@@ -697,14 +811,85 @@ def _bind_chat_template(processor):
     import types
 
     def apply_chat_template(self, messages, **kwargs):
-        return self.tokenizer.apply_chat_template(_flatten_messages(messages), **kwargs)
+        flat = _flatten_messages(messages)
+        rendered = self.tokenizer.apply_chat_template(flat, **kwargs)
+        # 把渲染结果也递给 diag：**只有渲染出来的文本里的 pad 数才是真凭据**
+        # （``tokenize=False`` 时 rendered 就是最终 prompt 字符串）。
+        _template_diag_once(messages, flat, rendered, kwargs)
+        return rendered
 
     processor.apply_chat_template = types.MethodType(apply_chat_template, processor)
     return processor
 
 
+# 一次性物证（每进程一条）：这条 shim 到底有没有被调用、被喂进来的 messages 是什么
+# 形态、**渲染出来的 prompt 文本里有几个 pad**。**「装了却不知道有没有跑到」是本仓库
+# 最贵的失效形态**（见 CLAUDE.md「L2 的敌人是静默失效」）——尤其是这一条：如果图像
+# 在文本层没有展开成 N 个 pad，训练序列就只有 1 个 pad，而引擎按自己的几何展开成 N 个，
+# 两侧长度差 N-1，结果就是 `_assert_bounds_agree` 的 bound mismatch 或者 GSPO ratio
+# 变噪声。一条 diag 就能把这三种形态（shim 没跑到 / 紧凑三连串 / 展开成功）分开。
+#
+# 2026-10-10 21:5x 修过一次，原因是它**等于没装**：原来取「本进程的第一次调用」，
+# 而每个进程的第一次调用其实是 ``doc2len`` 的冒烟测试 —— 那是一段 4 个字符的纯文本，
+# 既没有图也没有音（真机日志里 25 个进程打印的全是同一句
+# ``shapes=['str(len=4,<image>=0)'] pads_in_flat_text=0``）。真正想问的问题（图像到
+# 底展开了没有）一次都没被回答，却占满了 grep 结果。现在改成「第一次**带媒体**的
+# 调用」，并把渲染结果里的 pad 数、以及此刻展开开关的取值一起打出来 —— 后者是判断
+# 泄漏（raylet 里还留着 MINICPMO_DISABLE_IMAGE_EXPAND=1）还是代码路径问题的唯一凭据。
+_TEMPLATE_DIAG = []
+# 「这次调用带媒体吗」的判据取**扁平化之后的文本**，不取 messages 形态：doc2len 的
+# 冒烟测试也是一段 str，形态分不开这两者，文本里的占位符才分得开。判据本身在
+# geometry（纯 stdlib）里，测试在 tests/qwen3_6_whisper/test_diagnostics.py。
+
+
+def _shape_of_content(content):
+    """把一段 content 描述成可 grep 的短标签（不打印正文，避免刷屏）。"""
+    if isinstance(content, str):
+        return f"str(len={len(content)},<image>={content.count('<image>')})"
+    if isinstance(content, list):
+        kinds = []
+        for item in content:
+            if not isinstance(item, dict):
+                kinds.append(type(item).__name__)
+                continue
+            payload = item.get("image", item.get("audio", item.get("video")))
+            kinds.append(f"{item.get('type')}:{type(payload).__name__}")
+        return "list[" + ",".join(kinds) + "]"
+    return type(content).__name__
+
+
+def _media_counts(text):
+    """一段文本里的媒体占位符计数。``n/a`` = 这次调用没渲染成文本（tokenize=True）。"""
+    counts = _count_media_markers(text)
+    if counts is None:
+        return "n/a"
+    return " ".join(f"{k}={v}" for k, v in counts.items())
+
+
+def _template_diag_once(messages, flat, rendered, kwargs):
+    if _TEMPLATE_DIAG:
+        return
+    flat_text = "\n".join(m.get("content") for m in flat if isinstance(m.get("content"), str))
+    if not _carries_media_text(flat_text):
+        return  # 纯文本调用（doc2len 冒烟测试就在这一类），不占这条一次性物证
+    _TEMPLATE_DIAG.append(1)
+    shapes = [_shape_of_content(m.get("content")) for m in messages if isinstance(m, dict)]
+    print(
+        f"[qwen36-whisper] template-diag (first media call in pid={os.getpid()}): "
+        f"tokenize={kwargs.get('tokenize')} msgs={len(messages)} shapes={shapes} "
+        f"flat[{_media_counts(flat_text)}] rendered[{_media_counts(rendered)}] "
+        f"expand_disable_env={os.environ.get(_EXPAND_DISABLE_ENV, '<unset>')!r} "
+        f"→ rendered.image_pad>1 就是文本层展开生效；==1 且 flat.image_pad>=1 就是紧凑形态"
+        f"（这一路训练序列只有 1 个 pad，对齐只能靠引擎原生展开或训练侧兜底展开；"
+        f"expand_disable_env=='1' 时先查 worker_env 的撤销有没有跑）",
+        flush=True,
+    )
+
+
 def _bind_dedup_pad_tokens(processor):
     """Contract expanded media spans back to their placeholder literals.
+
+    **Whisper 现在不再用这条桥**（除非显式打开）——见下面的 "Now obsolete" 一节。
 
     The mismatch this bridges
     ------------------------
@@ -742,6 +927,24 @@ def _bind_dedup_pad_tokens(processor):
     thing off.  If rollout logprobs and training logprobs disagree on the omni
     run -- watch ``training/rollout_actor_probs_pearson_corr``, which the
     text-only run measured at 0.986 -- this function is the first suspect.
+
+    Now obsolete for whisper (and actively harmful)
+    -----------------------------------------------
+    The premise above -- "vLLM needs the placeholder literal, training needs the
+    expansion" -- was what forced the two sides apart: the engine then owned the
+    expansion, and the trainer could only copy its *shape* by guessing.  Since
+    the text-layer expansion (`_flatten_messages` →
+    ``geometry.render_expanded_image_placeholder``) both sides send and receive
+    the same ids, and the engine's ``PromptReplacement`` target is deliberately
+    left unmatched so that the ext's recovery path builds the placeholder
+    ranges instead.
+
+    Contracting here would undo exactly that: the literal would match again, the
+    engine would expand it its own way, and the returned ids would once more
+    depend on whether the engine eats the sentinels.  So the contraction is
+    skipped (with a warning) while the text-layer expansion is on -- the only
+    case where enabling both could look reasonable is precisely the case where
+    ``MINICPMO_DISABLE_IMAGE_EXPAND=1`` has reverted to the old design.
     """
     import types
 
@@ -749,6 +952,22 @@ def _bind_dedup_pad_tokens(processor):
 
     def dedup_pad_tokens(self, prompt_ids):
         if os.environ.get(_DEDUP_DISABLE_ENV, "0") == "1":
+            return prompt_ids
+
+        if os.environ.get(_EXPAND_DISABLE_ENV, "0") != "1":
+            if "obsolete" not in reported:
+                reported.append("obsolete")
+                print(
+                    f"[qwen36-whisper] dedup_pad_tokens is now a no-op: the **image** spans "
+                    "(and video frames, which are images) are expanded on purpose (text-layer "
+                    "expansion in _flatten_messages, see geometry.py), and contracting them "
+                    "would hand the expansion back to the engine. Audio is NOT expanded here "
+                    "-- it keeps the compact '(<audio>./</audio>)' so the engine's own "
+                    "PromptReplacement matches and expands it. Set MINICPMO_DISABLE_IMAGE_EXPAND=1 "
+                    "to restore the old design, or "
+                    f"{_DEDUP_DISABLE_ENV}=1 to silence this.",
+                    flush=True,
+                )
             return prompt_ids
 
         tokenizer = getattr(self, "tokenizer", None)
@@ -1013,8 +1232,8 @@ def build_minicpmo_processor(model_path: str, trust_remote_code: bool = True):
     logger.info(
         "Built MiniCPM-o processor (%s) directly and verified it renders: verl's hf_processor "
         "rejects this class (`case _: raise ValueError` in verl/utils/tokenizer/tokenizer.py) "
-        "and returns None. chat_template source=%s; get_rope_index is intentionally left "
-        "unbound -- the model computes its own canvas m-RoPE (V0-7/V0-8). Running from %s.",
+        "and returns None. chat_template source=%s; the Qwen3.6 adapter binds grid "
+        "M-RoPE after constructing this processor. Running from %s.",
         actual,
         template_source,
         _provenance(),

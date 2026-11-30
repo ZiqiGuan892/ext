@@ -11,3 +11,4 @@
   - 一个特性涉及 2+ 注册表 → 放 features/<feature_name>/
 """
 from . import fullduplex  # noqa: F401
+from . import opd  # noqa: F401

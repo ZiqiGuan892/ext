@@ -6,17 +6,22 @@ Qwen vision frontend and tokenizer with the active vLLM-Omni Huanyu frontend.
 """
 
 import importlib
+import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import types
 
 import numpy as np
 import torch
 
+from .audio_chunking import AUDIO_CHUNK_POLICY, prepare_audio_waveform
+
 
 IMAGE_PATTERN = "(<image>./</image>)"
 AUDIO_PATTERN = "(<audio>./</audio>)"
+VIDEO_PATTERN = "(<video>./</video>)"
 
 
 def _get(value, key, default=None):
@@ -41,9 +46,11 @@ def _items(value):
 class HuanyuProcessor:
     """One trajectory at a time, matching AgentLoop's processor contract.
 
-    Images (including video frames) keep Qwen spatial grids. Audio placeholders
-    are expanded per 30-second chunk, using real frame lengths, then rescanned
+    Images keep Qwen spatial grids; videos pair adjacent frames before encoding.
+    Audio placeholders
+    are expanded per 30-second chunk, using processed frame lengths, then rescanned
     from the actual token IDs when the training batch is assembled.
+    A nonempty zero-token tail is extended with silence to one full token group.
     """
 
     _huanyu_training_processor = True
@@ -58,6 +65,9 @@ class HuanyuProcessor:
         self.config = config
         self.audio_preprocessor = dict(audio_preprocessor)
         self.chat_template = getattr(tokenizer, "chat_template", None)
+        self.embedding_cache = None
+        # 引擎产出的逐 unit 音频 embedding（rollout 写、训练读）；为空表示关闭。
+        self.engine_embedding_cache = None
         self.sampling_rate = int(audio_preprocessor["sampling_rate"])
         self.feature_size = int(audio_preprocessor["feature_size"])
         self.n_fft = int(audio_preprocessor.get("n_fft", 400))
@@ -71,6 +81,36 @@ class HuanyuProcessor:
         self.image_token_id = _token_id(tokenizer, "<|image_pad|>", _get(config, "image_token_id"))
         self.vision_start_token_id = _token_id(tokenizer, "<|vision_start|>", _get(config, "vision_start_token_id"))
         self.vision_end_token_id = _token_id(tokenizer, "<|vision_end|>", _get(config, "vision_end_token_id"))
+
+    def save_pretrained(self, save_directory, **kwargs):
+        """Save preprocessing artifacts for verl's FSDP checkpoint manager.
+
+        The manager saves the trained model config and weights separately. Do
+        not overwrite them with this processor's original checkpoint config.
+        Reload these artifacts through ``build_huanyu_processor`` with the
+        Huanyu plugin installed, just as for the original checkpoint. Runtime
+        cache readers and bound AgentLoop/RoPE methods are not serialized.
+        """
+        if kwargs.get("push_to_hub", False):
+            raise ValueError("HuanyuProcessor.save_pretrained supports local checkpoint saving only")
+        directory = Path(save_directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        # Preserve the full declarative frontend contract, including optional
+        # FFT/hop and token-rate settings. The native frontend is not an HF
+        # FeatureExtractionMixin and cannot be saved via save_pretrained.
+        audio_json = json.dumps(self.audio_preprocessor, ensure_ascii=False, indent=2) + "\n"
+        saved = list(self.tokenizer.save_pretrained(str(directory), **kwargs) or ())
+        saved.extend(self.image_processor.save_pretrained(str(directory), **kwargs) or ())
+        audio_path = directory / "audio_preprocessor_config.json"
+        audio_path.write_text(audio_json, encoding="utf-8")
+        saved.append(str(audio_path))
+
+        from .training_logging import get_training_logger
+
+        get_training_logger(__name__).info(
+            "[huanyu-processor] saved tokenizer, image processor and audio frontend config to %s", directory
+        )
+        return saved
 
     def apply_chat_template(self, messages, **kwargs):
         flattened = []
@@ -96,21 +136,33 @@ class HuanyuProcessor:
             flattened.append({**message, "content": "\n".join(parts)})
         return self.tokenizer.apply_chat_template(flattened, **kwargs)
 
-    def _audio(self, audios, sampling_rate):
+    def _audio(self, audios, sampling_rate, *, length_only=False):
         if int(sampling_rate) != self.sampling_rate:
             raise ValueError(f"Huanyu expects {self.sampling_rate} Hz waveforms, got {sampling_rate}")
         features, lengths, groups = [], [], []
-        for source in _items(audios):
-            waveform = np.asarray(source, dtype=np.float32)
-            if waveform.ndim != 1 or not np.isfinite(waveform).all():
-                raise ValueError("Huanyu audio must be a finite mono waveform [samples]")
+        for source_index, source in enumerate(_items(audios)):
+            waveform, plan = prepare_audio_waveform(
+                source, sampling_rate=self.sampling_rate, n_fft=self.n_fft, hop_length=self.hop_length,
+                chunk_seconds=self.audio_chunk_seconds, encoder_downsample=self.audio_encoder_downsample,
+                projector_downsample=self.audio_projector_downsample,
+            )
+            padding = sum(part.padding_samples for part in plan)
+            if padding:
+                from .training_logging import get_training_logger
+
+                get_training_logger(__name__).info(
+                    "[huanyu-audio-padding] policy=%s source_index=%d original_samples=%d "
+                    "added_samples=%d tail_frames=%d tail_tokens=%d",
+                    AUDIO_CHUNK_POLICY, source_index, len(waveform) - padding,
+                    padding, plan[-1].frames, plan[-1].tokens,
+                )
             tokens = []
-            for offset in range(0, len(waveform), 30 * self.sampling_rate):
-                chunk = waveform[offset:offset + 30 * self.sampling_rate]
-                frames = (len(chunk) - self.n_fft) // self.hop_length + 1
-                count = ((frames + 3) // 4) // 2
-                if frames < 1 or count < 1:
-                    raise ValueError("Huanyu audio chunk is too short to produce a token; no tail was dropped")
+            for part in plan:
+                chunk = waveform[part.offset:part.offset + part.processed_samples]
+                frames, count = part.frames, part.tokens
+                if length_only:
+                    tokens.append(count)
+                    continue
                 feat, actual_frames = self.audio_frontend.extract_fbank(chunk)
                 if tuple(feat.shape) != (self.feature_size, frames) or int(actual_frames) != frames:
                     raise ValueError(f"Huanyu frontend returned {tuple(feat.shape)}, expected {(self.feature_size, frames)}")
@@ -119,10 +171,12 @@ class HuanyuProcessor:
                 features.append(feat.float().contiguous())
                 lengths.append(frames)
                 tokens.append(count)
-            if not tokens:
-                raise ValueError("Huanyu audio waveform is empty")
             groups.append(tokens)
         return features, torch.tensor(lengths, dtype=torch.long), groups
+
+    def has_short_audio_chunk(self, audios):
+        """Only empty audio is unprocessable; short nonempty tails are padded."""
+        return any(len(source) == 0 for source in _items(audios))
 
     def _vision(self, images):
         images = _items(images)
@@ -135,6 +189,23 @@ class HuanyuProcessor:
             raise ValueError("Qwen vision processor must return pixel_values and one image_grid_thw per image")
         return {"pixel_values": pixels, "image_grid_thw": grids.long()}
 
+    def _video(self, videos):
+        from .video_frontend import preprocess_video_frames
+
+        if not _items(videos):
+            return {}
+        # Resolve only when video is present, so old audio-only exports remain
+        # usable. A video token must never silently become the unknown token.
+        self.video_token_id = _token_id(self.tokenizer, "<|video_pad|>", _get(self.config, "video_token_id"))
+        vision_config = _get(self.config, "vision_config")
+        for field, processor_field in (("patch_size", "patch_size"), ("temporal_patch_size", "temporal_patch_size"),
+                                       ("spatial_merge_size", "merge_size")):
+            expected = _get(vision_config, field)
+            actual = getattr(self.image_processor, processor_field, None)
+            if expected is not None and actual != expected:
+                raise ValueError(f"Huanyu video {field}: processor {actual} != encoder {expected}")
+        return preprocess_video_frames(self.image_processor, videos)
+
     @staticmethod
     def _replace(text, pattern, replacements):
         if text.count(pattern) != len(replacements):
@@ -144,16 +215,14 @@ class HuanyuProcessor:
         return text
 
     def __call__(self, text, images=None, videos=None, audios=None, audio=None,
-                 sampling_rate=16000, return_tensors="pt", **kwargs):
-        if _items(videos):
-            raise ValueError("Huanyu dataset must decode videos to ordered image frames before processor invocation")
+                 sampling_rate=16000, return_tensors="pt", huanyu_length_only=False, **kwargs):
         texts = [text] if isinstance(text, str) else list(text)
         if len(texts) != 1:
             raise ValueError("HuanyuProcessor supports one trajectory per call; AgentLoop handles batching")
         if audios is not None and audio is not None:
             raise ValueError("Supply either audio or audios, not both")
-        audio_features, audio_lengths, groups = self._audio(audios if audios is not None else audio, sampling_rate)
-        vision = self._vision(images)
+        audio_features, audio_lengths, groups = self._audio(audios if audios is not None else audio, sampling_rate, length_only=huanyu_length_only)
+        vision = {**self._vision(images), **self._video(videos)}
         image_spans = []
         for grid in vision.get("image_grid_thw", []):
             patches = int(grid.prod())
@@ -162,12 +231,133 @@ class HuanyuProcessor:
                 raise ValueError("Vision grid is not divisible by the configured spatial merge")
             image_spans.append("<|vision_start|>" + "<|image_pad|>" * (patches // merge) + "<|vision_end|>")
         rendered = self._replace(texts[0], IMAGE_PATTERN, image_spans)
+        from .video_frontend import video_placeholder
+        video_spans = [video_placeholder(grid, self.spatial_merge_size)
+                       for grid in vision.get("video_grid_thw", [])]
+        rendered = self._replace(rendered, VIDEO_PATTERN, video_spans)
         audio_spans = ["".join("<|audio_start|>" + "<unk>" * n + "<|audio_end|>" for n in group) for group in groups]
         rendered = self._replace(rendered, AUDIO_PATTERN, audio_spans)
         encoded = dict(self.tokenizer(rendered, add_special_tokens=False, return_tensors=return_tensors))
+        if huanyu_length_only:
+            return encoded
         encoded.update(vision)
         encoded.update(self._bound_inputs(encoded["input_ids"], audio_features, audio_lengths, groups, vision))
+        self._use_embedding_cache(encoded, vision, audio_features, audio_lengths)
         return encoded
+
+    def _use_embedding_cache(self, inputs, vision, features, lengths, groups=None, engine_ctx=None):
+        """Keep grids/token spans, replace only training encoder inputs.
+
+        Raw images and waveforms remain in AgentLoop multi_modal_data for rollout.
+        Missing entries are fatal; never mix cache hits with online fallbacks.
+
+        ``engine_ctx`` 存在时优先使用引擎产出的逐 unit 音频 embedding：这样训练侧
+        的音频特征与 rollout 引擎完全一致，而不是离线前端重算的近似值。
+        """
+        if engine_ctx is not None:
+            self._use_engine_embedding_cache(inputs, vision, features, lengths, groups, engine_ctx)
+            return
+        cache = self.embedding_cache
+        if cache is None:
+            return
+        from .cache import audio_key, vision_key, split_vision_inputs
+
+        hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
+        audio_embeds = [cache.get("audio", audio_key(feat, int(length)),
+                                 expected_tokens=((int(length) + 3) // 4) // 2, hidden_size=hidden)
+                        for feat, length in zip(features, lengths)]
+        image_embeds = []
+        if "image_grid_thw" in vision:
+            for pixels, grid in split_vision_inputs(vision["pixel_values"], vision["image_grid_thw"]):
+                image_embeds.append(cache.get(
+                    "vision", vision_key(pixels, grid),
+                    expected_tokens=int(grid.prod()) // self.spatial_merge_size ** 2, hidden_size=hidden,
+                ))
+        video_embeds = []
+        if "video_grid_thw" in vision:
+            for pixels, grid in split_vision_inputs(vision["pixel_values_videos"], vision["video_grid_thw"]):
+                video_embeds.append(cache.get(
+                    "vision", vision_key(pixels, grid),
+                    expected_tokens=int(grid.prod()) // self.spatial_merge_size ** 2, hidden_size=hidden,
+                ))
+        inputs.pop("huanyu_audio_features", None)
+        inputs.pop("pixel_values", None)
+        inputs.pop("pixel_values_videos", None)
+        inputs.update(
+            huanyu_cached_audio_embeds=audio_embeds,
+            huanyu_cached_vision_embeds=image_embeds,
+            huanyu_cached_image_counts=torch.tensor([len(image_embeds)], dtype=torch.long),
+            huanyu_cached_video_embeds=video_embeds,
+            huanyu_cached_video_counts=torch.tensor([len(video_embeds)], dtype=torch.long),
+            huanyu_cache_enabled=torch.ones(1, dtype=torch.long),
+        )
+
+    def _use_engine_embedding_cache(self, inputs, vision, features, lengths, groups, engine_ctx):
+        """用引擎 rollout 时产出的逐 unit 音频 embedding 替换训练侧编码器输入。
+
+        严格模式：每个 item 必须恰好一个 30 s 以内的 chunk（双工 unit 1 s、ref 通常
+        <30 s），缓存缺失或形状不符直接报错，绝不回退到离线前端。
+        """
+        from . import engine_cache
+
+        root = self.engine_embedding_cache
+        if not root:
+            raise ValueError("engine audio cache is not configured")
+        if vision:
+            raise ValueError("Huanyu engine audio cache supports audio-only samples")
+        if groups is None or len(groups) != len(features) or len(lengths) != len(features):
+            raise ValueError(
+                "Huanyu engine audio cache requires one feature entry per audio item; "
+                f"groups={None if groups is None else len(groups)} features={len(features)} lengths={len(lengths)}"
+            )
+        waveform_sha = engine_ctx.get("waveform_sha256")
+        if not isinstance(waveform_sha, str) or not waveform_sha:
+            raise ValueError("Huanyu engine audio cache requires duplex_waveform_sha256")
+        ref_sha = engine_ctx.get("ref_audio_sha256")
+        ref_sha = ref_sha if isinstance(ref_sha, str) and ref_sha else None
+        hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
+        audio_embeds = []
+        for item_index, chunks in enumerate(groups):
+            if len(chunks) != 1:
+                raise ValueError(
+                    "Huanyu engine audio cache requires exactly one chunk per audio item; "
+                    f"item {item_index} has chunks={chunks}"
+                )
+            tokens = int(chunks[0])
+            frames = int(lengths[item_index])
+            expected_tokens = ((frames + 3) // 4) // 2
+            if expected_tokens != tokens:
+                raise ValueError(
+                    f"Huanyu engine audio cache item {item_index}: span tokens {tokens} != "
+                    f"frame-derived tokens {expected_tokens} (frames={frames})"
+                )
+            if item_index == 0 and ref_sha is not None:
+                key = engine_cache.ref_key(ref_sha)
+            else:
+                unit_index = item_index - (1 if ref_sha is not None else 0)
+                key = engine_cache.unit_key(waveform_sha, unit_index)
+            audio_embeds.append(
+                engine_cache.read_entry(root, key, expected_tokens=tokens, hidden_size=hidden)
+            )
+        if not getattr(self, "_engine_cache_read_reported", False):
+            print(
+                f"[huanyu-engine-cache] training read: items={len(audio_embeds)} "
+                f"ref={'yes' if ref_sha else 'no'} "
+                f"tokens={[int(embedding.shape[0]) for embedding in audio_embeds[:6]]} "
+                f"total_tokens={sum(int(embedding.shape[0]) for embedding in audio_embeds)} "
+                f"waveform={waveform_sha[:12]}",
+                flush=True,
+            )
+            self._engine_cache_read_reported = True
+        inputs.pop("huanyu_audio_features", None)
+        inputs.update(
+            huanyu_cached_audio_embeds=audio_embeds,
+            huanyu_cached_vision_embeds=[],
+            huanyu_cached_image_counts=torch.tensor([0], dtype=torch.long),
+            huanyu_cached_video_embeds=[],
+            huanyu_cached_video_counts=torch.tensor([0], dtype=torch.long),
+            huanyu_cache_enabled=torch.ones(1, dtype=torch.long),
+        )
 
     def _bound_inputs(self, input_ids, features, lengths, groups, vision):
         from .audio_alignment import find_audio_bounds
@@ -190,6 +380,20 @@ class HuanyuProcessor:
         actual = [end - begin for begin, end in image_bounds]
         if actual != expected:
             raise ValueError(f"Huanyu image token lengths {actual} != image grid lengths {expected}")
+        video_bounds, start = [], None
+        video_id = getattr(self, "video_token_id", _get(self.config, "video_token_id"))
+        for index, token in enumerate(ids.tolist()):
+            if token == video_id:
+                start = index if start is None else start
+            elif start is not None:
+                video_bounds.append((start, index))
+                start = None
+        if start is not None:
+            video_bounds.append((start, len(ids)))
+        expected_video = [int(grid[1:].prod()) // self.spatial_merge_size ** 2
+                          for grid in vision.get("video_grid_thw", []) for _ in range(int(grid[0]))]
+        if [end - begin for begin, end in video_bounds] != expected_video:
+            raise ValueError("Huanyu video token lengths do not match temporal-group grid lengths")
         return {
             "huanyu_audio_features": features,
             "huanyu_audio_lengths": lengths,
@@ -198,14 +402,71 @@ class HuanyuProcessor:
             "image_bound": torch.tensor(image_bounds, dtype=torch.long).reshape(-1, 2),
         }
 
+    def _scheme01_cached_inputs(self, input_ids, kwargs):
+        """Bind native encoder outputs to the unmodified B800 placeholder IDs."""
+        from . import engine_cache
+        from .audio_alignment import find_audio_bounds
+
+        root = self.engine_embedding_cache
+        if not root:
+            raise ValueError("B800 replay requires the rollout embedding cache")
+        request_key = kwargs["duplex_waveform_sha256"]
+        spans = kwargs["scheme01_audio_spans"]
+        if not spans:
+            raise ValueError("B800 trajectory has no audio spans")
+        placeholder = kwargs["scheme01_audio_placeholder_id"]
+        counts = [end - begin for begin, end in spans]
+        bounds = find_audio_bounds(torch.as_tensor(input_ids).reshape(-1), counts,
+                                   start_token_id=self.audio_start_token_id, end_token_id=self.audio_end_token_id,
+                                   placeholder_token_id=placeholder)
+        left_pad = bounds[0][0] - spans[0][0]
+        if left_pad < 0 or bounds != [(a + left_pad, b + left_pad) for a, b in spans]:
+            raise ValueError("B800 audio positions changed between rollout and Actor processing")
+        hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
+        embeddings = []
+        for index, (count, digest) in enumerate(zip(counts, kwargs["scheme01_embedding_digests"], strict=True)):
+            chunk = engine_cache.read_entry(root, engine_cache.unit_key(request_key, index),
+                                            expected_tokens=count, hidden_size=hidden)
+            if digest is not None:
+                raw = chunk.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
+                if hashlib.sha256(raw.tobytes()).hexdigest() != digest:
+                    raise ValueError(f"B800 unit {index}: cached embedding differs from native worker receipt")
+            embeddings.append(chunk)
+        return {
+            "huanyu_audio_lengths": torch.empty(0, dtype=torch.long),
+            "huanyu_audio_chunk_counts": torch.tensor([len(embeddings)]),
+            "huanyu_audio_bounds": torch.tensor(bounds, dtype=torch.long),
+            "huanyu_cached_audio_embeds": embeddings,
+            "huanyu_cached_vision_embeds": [],
+            "huanyu_cached_image_counts": torch.tensor([0]),
+            "huanyu_cached_video_embeds": [],
+            "huanyu_cached_video_counts": torch.tensor([0]),
+            "huanyu_scheme01_audio_placeholder_id": torch.tensor([placeholder]),
+            "huanyu_cache_enabled": torch.tensor([2]),  # native B800 cache carries token counts rather than mel frame counts
+        }
+
     def build_multi_modal_inputs(self, input_ids, multi_modal_data, mm_processor_kwargs=None):
         data = multi_modal_data or {}
         kwargs = dict(mm_processor_kwargs or {})
-        if _items(data.get("videos")):
-            raise ValueError("Huanyu training expects dataset videos converted to image frames")
-        vision = self._vision(data.get("images"))
+        if "scheme01_audio_spans" in kwargs:
+            return self._scheme01_cached_inputs(input_ids, kwargs)
+        vision = {**self._vision(data.get("images")), **self._video(data.get("videos"))}
         features, lengths, groups = self._audio(data.get("audios"), kwargs.get("sampling_rate", self.sampling_rate))
-        return {**vision, **self._bound_inputs(input_ids, features, lengths, groups, vision)}
+        inputs = {**vision, **self._bound_inputs(input_ids, features, lengths, groups, vision)}
+        engine_ctx = None
+        if self.engine_embedding_cache:
+            waveform_sha = kwargs.get("duplex_waveform_sha256")
+            if not isinstance(waveform_sha, str) or not waveform_sha:
+                raise ValueError(
+                    "Huanyu engine audio cache is enabled but the sample has no "
+                    "duplex_waveform_sha256 (duplex_meta['audio_fingerprint']['sha256'] missing)"
+                )
+            engine_ctx = {
+                "waveform_sha256": waveform_sha,
+                "ref_audio_sha256": kwargs.get("duplex_ref_audio_sha256"),
+            }
+        self._use_embedding_cache(inputs, vision, features, lengths, groups=groups, engine_ctx=engine_ctx)
+        return inputs
 
     def dedup_pad_tokens(self, prompt_ids):
         """The Huanyu rollout hook contracts spans using actual media metadata.
@@ -221,6 +482,27 @@ class HuanyuProcessor:
                 "contraction; install the Huanyu rollout_inputs hook before starting servers"
             )
         return ids
+
+
+def _rope_token_types(processor, input_ids, attention_mask=None):
+    """Describe the actual padded sequence for the newer Qwen RoPE API.
+
+    Audio slots use ordinary sequential positions (type 0); their embeddings
+    are replaced separately by the Huanyu forward bridge. Paired video groups
+    use video_pad and video grids/type 2; still images retain type 1.
+    """
+    if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2:
+        raise ValueError("Huanyu RoPE requires input_ids with shape [batch, sequence]")
+    token_types = torch.zeros_like(input_ids, dtype=torch.long)
+    token_types.masked_fill_(input_ids == processor.image_token_id, 1)
+    video_token_id = _get(processor.config, "video_token_id")
+    if video_token_id is not None:
+        token_types.masked_fill_(input_ids == int(video_token_id), 2)
+    if attention_mask is not None:
+        if attention_mask.shape != input_ids.shape:
+            raise ValueError("Huanyu RoPE attention_mask must match input_ids [batch, sequence]")
+        token_types.masked_fill_(~attention_mask.to(device=input_ids.device, dtype=torch.bool), 0)
+    return token_types
 
 
 def _bind_qwen_rope(processor):
@@ -239,17 +521,25 @@ def _bind_qwen_rope(processor):
             bound = method if isinstance(descriptor, (staticmethod, classmethod)) else types.MethodType(method, processor)
             setattr(processor, name, bound)
     native = owner.get_rope_index
-    parameters = inspect.signature(native).parameters
+    signature = inspect.signature(native)
+    parameters = signature.parameters
 
     def get_rope_index(self, *args, **kwargs):
         supported = {key: value for key, value in kwargs.items() if key in parameters}
-        positions, deltas = native(self, *args, **supported)
+        bound = signature.bind_partial(self, *args, **supported)
+        if "mm_token_type_ids" in parameters and bound.arguments.get("mm_token_type_ids") is None:
+            bound.arguments["mm_token_type_ids"] = _rope_token_types(
+                self, bound.arguments.get("input_ids"), bound.arguments.get("attention_mask")
+            )
+        positions, deltas = native(*bound.args, **bound.kwargs)
         return positions.long(), deltas
 
     processor.get_rope_index = types.MethodType(get_rope_index, processor)
 
 
-def build_huanyu_processor(model_path, model_config):
+def build_huanyu_processor(model_path, model_config, *, install_bridge=True, use_cache=None):
+    from .runtime_imports import load_huanyu_native
+
     from transformers import AutoConfig, AutoTokenizer
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
@@ -270,7 +560,7 @@ def build_huanyu_processor(model_path, model_config):
         raise ValueError("This training bridge supports the verified 40-bin declarative Huanyu checkpoint only")
     if int(_get(audio_config, "projector_downsample_rate", 0)) != 2:
         raise ValueError("Huanyu processor requires verified VGG /4 and projector fold /2")
-    runtime = importlib.import_module("vllm_omni.model_executor.models.minicpmo_5_0.huanyu_audio")
+    runtime = load_huanyu_native()
     frontend = runtime.HuanyuFbankFeatureExtractor(
         feature_size=int(pre["feature_size"]), sampling_rate=int(pre["sampling_rate"]),
         n_fft=int(pre.get("n_fft", 400)), hop_length=int(pre.get("hop_length", 160)),
@@ -279,7 +569,30 @@ def build_huanyu_processor(model_path, model_config):
     image_processor = Qwen2VLImageProcessor.from_pretrained(model_path)
     processor = HuanyuProcessor(tokenizer, image_processor, frontend, config, pre)
     _bind_qwen_rope(processor)
-    install_agent_loop_bridge()
+    engine_cache_dir = os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
+    if engine_cache_dir:
+        processor.engine_embedding_cache = engine_cache_dir
+        print(f"[huanyu-engine-cache] engine audio embedding reader: {engine_cache_dir}", flush=True)
+    if use_cache is None:
+        use_cache = os.environ.get("HUANYU_USE_PRECOMPUTE", "0") == "1"
+    if use_cache:
+        cache_dir = os.environ.get("HUANYU_EMBED_CACHE_DIR", "")
+        if not cache_dir:
+            if not engine_cache_dir:
+                raise ValueError(
+                    "HUANYU_USE_PRECOMPUTE=1 requires HUANYU_EMBED_CACHE_DIR "
+                    "or HUANYU_ENGINE_EMBED_CACHE_DIR"
+                )
+            # 引擎缓存模式：音频 embedding 来自 rollout，不需要预计算缓存对象。
+        else:
+            from .cache import HuanyuEmbeddingCache, make_cache_contract
+
+            if os.environ.get("MINICPMO_TUNE_VISION", "0") == "1" or os.environ.get("MINICPMO_TUNE_AUDIO", "0") == "1":
+                raise ValueError("Huanyu precompute requires frozen vision and audio")
+            processor.embedding_cache = HuanyuEmbeddingCache(cache_dir, make_cache_contract(model_path, processor))
+            print(f"[huanyu-cache] strict audio+vision cache reader: {cache_dir}", flush=True)
+    if install_bridge:
+        install_agent_loop_bridge()
     return processor
 
 

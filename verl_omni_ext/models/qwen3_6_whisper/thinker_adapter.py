@@ -60,6 +60,19 @@ from typing import Any
 
 from verl_omni.pipelines.model_base import OmniModelBase
 
+from .tune_policy import (
+    MERGER_GROUP,
+    VISUAL_PREFIX,
+    VISION_ALL,
+    VISION_MERGER,
+    VISION_OFF,
+    VISION_TUNE_ENV,
+    audio_tune_enabled,
+    apply_vision_policy,
+    describe_vision_mode,
+    vision_tune_mode,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -179,6 +192,10 @@ def _report_param_census(module):
     与旧模型（``vpm.`` / ``apm.`` / ``llm.`` / ``tts.`` / ``resampler.`` /
     ``vit_merger.`` / ``audio_projection_layer.``）的命名差异会影响 census 输出
     的前缀分组，但不影响逻辑本身。
+
+    前缀分组只到第一层（``model`` 一个桶 34.9B），看不出「视觉那一路到底是冻的
+    还是开的」—— 而这正是 ckpt README 点名要求解冻的东西。所以后面再补一段
+    按名字展开的报告（``_report_frozen_multimodal``）。
     """
     from verl_omni_ext.models.qwen3_6_whisper.fsdp_cpu_offload_pin import report_host_memory
 
@@ -194,7 +211,94 @@ def _report_param_census(module):
     )
     grand = sum(t for t, _ in buckets.values())
     print(f"[verl-omni] Qwen3.6-whisper param census: total={grand / 1e9:.2f}B  {rendered}", flush=True)
+    _report_frozen_multimodal(module)
     report_host_memory("after configure_model")
+    return module
+
+
+# =============================================================================
+# 冻结的多模态子模块：按名字报出来，该响亮的地方响亮
+# =============================================================================
+# 为什么需要这一段：ckpt README（Qwen3.6-35B-A3B-whisper-0814-rl）把要求写死了 ——
+#   「视觉侧未对齐 … Qwen 的 visual.merger … MiniCPM 的 LLM 没见过它的输出空间 …
+#     **训练时 model.visual.merger 必须解冻**，否则视觉那一路永远是错的而 loss 看不出来」
+# 而现实有三层遮蔽，全都不报错：
+#   1. ``_configure_multimodal_encoders`` 的两个开关默认 **0（冻结）**；
+#   2. 训练脚本里的 ``actor_rollout_ref.actor.freeze_vision_tower=true`` 在本仓库和
+#      上游都**没有实现**（它只是个不存在的字段）——「以为冻结了」不成立；
+#   3. census 只按第一层前缀分组，``model=34.91B(trainable 34.15B)`` 这个数字里
+#      看不出冻结的是哪 446M，所以「以为解冻了」也不成立。
+# 唯一的事实来源是这一段打印。**静默失败比崩溃贵**：图像样本占比 3/4，视觉那一路
+# 是错的（或根本没在学）的时候，loss 照降、指标照动。
+_MULTIMODAL_PREFIXES = (
+    ("model.visual", "视觉（含 merger）"),
+    ("model.audio_encoder", "音频编码器"),
+    ("model.audio_projection", "音频投影"),
+)
+_README_MERGER_BLOCK = "训练时 `model.visual.merger` 必须解冻"
+
+
+def _groups_under(module, prefix):
+    """``prefix.*`` 下按**下一层名字**分组的 (total, trainable)，单位 element。"""
+    out = {}
+    head = prefix + "."
+    for name, p in module.named_parameters():
+        if not name.startswith(head):
+            continue
+        key = name[len(head):].split(".", 1)[0]
+        total, trainable = out.get(key, (0, 0))
+        out[key] = (total + p.numel(), trainable + (p.numel() if p.requires_grad else 0))
+    return out
+
+
+def _report_frozen_multimodal(module):
+    """按名字展开多模态各子模块的冻结情况；视觉那一路整段冻结时响亮警告。"""
+    for prefix, label in _MULTIMODAL_PREFIXES:
+        groups = _groups_under(module, prefix)
+        if not groups:
+            continue
+        total = sum(t for t, _ in groups.values())
+        trainable = sum(tr for _, tr in groups.values())
+        detail = " ".join(
+            f"{k}={t / 1e6:.1f}M{'' if t == tr else ' (frozen)'}"
+            for k, (t, tr) in sorted(groups.items(), key=lambda kv: -kv[1][0])
+        )
+        print(
+            f"[verl-omni] Qwen3.6-whisper {label} {prefix}: "
+            f"total={total / 1e6:.1f}M trainable={trainable / 1e6:.1f}M  {detail}",
+            flush=True,
+        )
+
+        if prefix == "model.visual" and trainable == 0:
+            # 只对视觉整段冻结报警（这是 README 点名的那一条）。音频编码器/投影
+            # 默认也是冻的，但它们是**从 ckpt 加载的已对齐权重**（见
+            # `_load_audio_encoder` 的注释），没有「LLM 没见过它输出空间」的问题，
+            # 给它们也报警会把这条真正的告警淹掉。
+            #
+            # 2026-10-10 修正一处**错误的**排查指引：这里曾经写着「Ray worker 的
+            # env 继承自 raylet，在 run 脚本里 export 到不了，必须进 env_export.sh」。
+            # 那是错的 —— 本包有一条 L2 patch `inject_omni_env_vars`，把 driver
+            # `os.environ` 里 `MINICPMO_*` 前缀的变量注入 `runtime_env["env_vars"]`
+            # （run_008 日志：`env injection: 17 vars added`，其中就有
+            # `MINICPMO_EMBED_CACHE_DIR`）。照那句错指引去做，就会去改
+            # env_export.sh 并重启 ray —— 而这恰恰是操作者明令禁止的动作，
+            # 且与「集群已经 ready」的现实冲突。
+            mode = vision_tune_mode()
+            print(
+                f"[verl-omni] WARNING: {prefix} 整段冻结（含 merger，{total / 1e6:.1f}M）。"
+                f"ckpt README 写的是「{_README_MERGER_BLOCK}」——merger 的输出空间是 "
+                f"MiniCPM-o 的 LLM 从未见过的，冻着它等于图像那一路永远学不到东西，而 loss 看不出来。"
+                f" 当前生效取值：{VISION_TUNE_ENV}={mode}（{describe_vision_mode(mode)}）；"
+                f"要解冻就把它设成 merger（只解冻 README 点名的那 30.7M，推荐）或 1/all（整塔 446.6M）。"
+                f" 注意两个「解冻不生效」的坑："
+                f"① 这个开关由 Ray worker 读，而 worker env 有三条来源 —— 写进 run 脚本的 "
+                f"`MINICPMO_*` 能到 worker（本包 L2 patch `inject_omni_env_vars` 注入 runtime_env），"
+                f"判断到底生效没有请看 /proc/<pid>/environ，不要看脚本；"
+                f"② 只要 MINICPMO_EMBED_CACHE_DIR 非空，precompute 会**无条件**把整塔再冻一遍"
+                f"（跑在本函数之后，所以它才是最后说了算的那个）—— 该处已按同一 policy 放行，"
+                f"若日志里出现「precompute 拒绝冻结」就说明开关真的通了。",
+                flush=True,
+            )
     return module
 
 
@@ -207,21 +311,20 @@ def _load_audio_encoder(module, model_config):
     weights but they are silently dropped as "UNEXPECTED" during ``from_pretrained``.
 
     This function:
-      1. Creates a ``WhisperEncoder`` from ``config.audio_config``
-      2. Creates an ``AudioProjection`` (2-layer MLP) from ``audio_config.d_model``
+      1. Creates the rollout's variable-length ``MiniCPMWhisperEncoder``
+      2. Creates the rollout's ReLU ``MultiModalProjector`` from ``audio_config.d_model``
          to ``text_config.hidden_size``
       3. Loads weights from the checkpoint safetensors files
       4. Attaches to ``module.model.audio_encoder`` and ``module.model.audio_projection``
       5. Freezes all parameters
 
-    Without this, the audio modality is silently lost — the model trains without
-    audio, and the precompute cache cannot generate audio embeddings.
+    ``configure_model`` subsequently connects these modules to the LM using
+    ``install_audio_forward``; merely attaching their weights is insufficient.
     """
     import json
     import os
 
     import torch
-    import torch.nn as nn
 
     model_sub = getattr(module, "model", None)
     if model_sub is None:
@@ -252,11 +355,10 @@ def _load_audio_encoder(module, model_config):
     # --- 1. Create WhisperEncoder from audio_config ---
     try:
         from transformers import WhisperConfig
-        from transformers.models.whisper.modeling_whisper import WhisperEncoder
+        from .audio import native_audio_classes
+        WhisperEncoder, _, AudioProjection = native_audio_classes()
     except ImportError as e:
-        print(f"[verl-omni] Qwen3.6-whisper: cannot import WhisperEncoder: {e}. "
-              "Audio encoder will not be loaded.", flush=True)
-        return
+        raise RuntimeError("Qwen3.6 Whisper requires the rollout-compatible audio encoder") from e
 
     # Convert to plain dict for WhisperConfig construction
     if hasattr(audio_cfg, "to_dict"):
@@ -277,6 +379,8 @@ def _load_audio_encoder(module, model_config):
         filtered = {k: v for k, v in audio_cfg_dict.items() if k in valid}
         whisper_cfg = WhisperConfig(**filtered)
 
+    if getattr(whisper_cfg, "_attn_implementation", None) in (None, "eager"):
+        whisper_cfg._attn_implementation = "sdpa"
     audio_encoder = WhisperEncoder(whisper_cfg)
 
     # --- 2. Create AudioProjection (2-layer MLP) ---
@@ -288,16 +392,7 @@ def _load_audio_encoder(module, model_config):
             text_cfg.get("hidden_size", 2048) if isinstance(text_cfg, dict) else 2048
         )
 
-    class AudioProjection(nn.Module):
-        """2-layer MLP: d_model → hidden_size → hidden_size."""
-        def __init__(self, in_dim, out_dim):
-            super().__init__()
-            self.linear1 = nn.Linear(in_dim, out_dim)
-            self.linear2 = nn.Linear(out_dim, out_dim)
-        def forward(self, x):
-            return self.linear2(torch.nn.functional.gelu(self.linear1(x)))
-
-    audio_projection = AudioProjection(d_model, text_hidden)
+    audio_projection = AudioProjection(in_dim=d_model, out_dim=text_hidden)
 
     # --- 3. Load weights from checkpoint safetensors ---
     from safetensors.torch import load_file as load_safetensors
@@ -400,8 +495,9 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
         1. **FSDP unshard hooks**：``model.visual`` 与 ``model.audio_encoder`` 的
            ``nn.Embedding`` 子模块被 verl FSDP2 单独 wrap，forward 直接读
            ``.weight`` 时 DTensor 不解。与旧模型同症同方，仅目标改名。
-        2. **预计算缓存**（可选）：``MINICPMO_EMBED_CACHE_DIR`` 启用时冻结 encoder
-           并 patch ``get_audio_embedding``/``get_vision_embedding``。
+        2. **预计算缓存**（可选，默认关）：``MINICPMO_USE_PRECOMPUTE=1`` 且
+           ``MINICPMO_EMBED_CACHE_DIR`` 存在时才冻结 encoder 并 patch
+           ``get_audio_embedding``/``get_vision_embedding``。
         3. **RoPE 修复**：LM 骨架相同，NPU ``aclnnRotaryPositionEmbeddingGrad``
            broadcast bug 仍存在，需替换为标准 PyTorch RoPE。
 
@@ -409,12 +505,40 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
                     feedback_fsdp2_npu_model_cpu_nondeterministic.md
         """
         from verl_omni_ext.models.qwen3_6_whisper.forward import build_qwen36_forward_adapter
+        from verl_omni_ext.models.qwen3_6_whisper.position_ids import install_tq_position_ids_patch
 
+        install_tq_position_ids_patch()
         module = super().configure_model(module, model_config)
         _flatten_text_config(module)
+        # New Transformers names this field block_type; verl's Qwen3.5
+        # decoder adapter still reads layer_type when it installs its forward.
+        for layer in module.model.language_model.layers:
+            if not hasattr(layer, "layer_type") and hasattr(layer, "block_type"):
+                layer.layer_type = layer.block_type
         _load_audio_encoder(module, model_config)
         cls._configure_multimodal_encoders(module)
+        # OmniFSDPEngine._build_module overrides the generic HF loader, so it
+        # skips the normal verl Qwen packed-forward installation. Install it
+        # before FSDP inspects the signature to decide whether to pass cu_seqlens.
+        from .packed import install_packed_forward
+        install_packed_forward(module, model_config)
+        from .vision_position_precision import install_actor as install_vision_positions
+        install_vision_positions(module)
+        from .packed_attention import install_actor as install_packed_attention
+        install_packed_attention(module)
+        from .linear_precision import install_actor as install_stable_linear
+        install_stable_linear(module)
+        from .moe_precision import install_actor as install_moe_precision
+        install_moe_precision(module)
+        from .moe_tp_reference import install_actor as install_moe_tp_reference
+        install_moe_tp_reference(module)
+        from .row_tp_reference import install_actor as install_row_tp_reference
+        install_row_tp_reference(module)
         module = build_qwen36_forward_adapter(module)
+        from .media_precision import install_actor
+        install_actor(module)
+        from .audio import install_audio_forward
+        install_audio_forward(module)
         _report_mtp(module)
         _report_param_census(module)
         return module
@@ -432,27 +556,52 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
             新 ``module.model.visual``（merger 内嵌，无独立 resampler）
           - 旧 ``module.apm`` / ``module.audio_projection_layer`` →
             新 ``module.model.audio_encoder`` / ``module.model.audio_projection``
+
+        取值判据全在 ``tune_policy`` 里（含 ``merger`` 这一档，只解冻 README
+        点名的那个 30.7M 合并层）。本函数不再自己解析字符串：两个调用点
+        （本函数与 ``precompute.patch_precomputed_embeddings``）必须问同一个
+        函数，否则「设了开关却还是冻着」又会变成查不出来的静默失败。
         """
-        tune_vision = os.environ.get("MINICPMO_TUNE_VISION", "0") == "1"
-        tune_audio = os.environ.get("MINICPMO_TUNE_AUDIO", "0") == "1"
+        vision_mode = vision_tune_mode()
+        tune_audio = audio_tune_enabled()
 
         # 视觉塔在新模型下嵌套在 model.visual
-        visual_sub = getattr(module, "model", None)
-        if visual_sub is not None:
-            visual_sub = getattr(visual_sub, "visual", None)
+        model_sub = getattr(module, "model", None)
+        visual_sub = getattr(model_sub, "visual", None) if model_sub is not None else None
+        visual_prefix = VISUAL_PREFIX
         if visual_sub is None:
             # 兼容性 fallback
             for name in ("vpm", "visual", "vision_model"):
                 visual_sub = getattr(module, name, None)
                 if visual_sub is not None:
+                    visual_prefix = name
                     break
         if visual_sub is not None:
-            visual_sub.train() if tune_vision else visual_sub.eval()
-            for p in visual_sub.parameters():
-                p.requires_grad_(tune_vision)
+            # 塔体整体 eval/train：整段解冻时 train()，merger 模式下塔体仍是 eval(),
+            # 只有 merger 子模块 train()（它可能含 dropout/norm，状态要与 requires_grad 一致）。
+            visual_sub.train() if vision_mode == VISION_ALL else visual_sub.eval()
+            if vision_mode == VISION_MERGER:
+                merger_sub = getattr(visual_sub, MERGER_GROUP, None)
+                if merger_sub is None:
+                    print(
+                        f"[verl-omni] WARNING: {VISION_TUNE_ENV}=merger 要求只解冻 "
+                        f"{visual_prefix}.{MERGER_GROUP}，但该子模块在 "
+                        f"{visual_prefix}（{type(visual_sub).__name__}）下不存在 —— 本模式解冻不到任何参数。"
+                        f"改用 {VISION_TUNE_ENV}=1 可整塔解冻。",
+                        flush=True,
+                    )
+                else:
+                    merger_sub.train()
+            # 逐参数决定（按完整点号名前缀匹配，不做子串匹配；实现与 precompute 共用）
+            trainable, frozen = apply_vision_policy(visual_sub, vision_mode, visual_prefix=visual_prefix)
+            print(
+                f"[verl-omni] Qwen3.6-whisper 视觉塔冻解策略: mode={vision_mode} "
+                f"({describe_vision_mode(vision_mode)}) → {visual_prefix} "
+                f"trainable={trainable / 1e6:.1f}M frozen={frozen / 1e6:.1f}M",
+                flush=True,
+            )
 
         # 音频塔在新模型下嵌套在 model.audio_encoder / model.audio_projection
-        model_sub = getattr(module, "model", None)
         audio_sub = getattr(model_sub, "audio_encoder", None) if model_sub else None
         audio_proj = getattr(model_sub, "audio_projection", None) if model_sub else None
         if audio_sub is None:
@@ -475,7 +624,7 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
 
         print(
             f"[verl-omni] Qwen3.6-whisper multimodal encoder status: "
-            f"Visual={'TUNE' if tune_vision else 'FREEZE'}, "
+            f"Visual={'TUNE:' + vision_mode if vision_mode != VISION_OFF else 'FREEZE'}, "
             f"Audio={'TUNE' if tune_audio else 'FREEZE'}",
             flush=True,
         )
@@ -511,10 +660,12 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
 
         from verl_omni_ext.models.qwen3_6_whisper.mm_inputs import apply_minicpmo_mm_inputs_patch
         from verl_omni_ext.models.qwen3_6_whisper.processor import build_minicpmo_processor
+        from verl_omni_ext.models.qwen3_6_whisper.position_ids import bind_qwen36_rope
 
         trust_remote_code = getattr(model_config, "trust_remote_code", False)
         processor = hf_processor(model_path, trust_remote_code=trust_remote_code)
         if processor is not None:
+            bind_qwen36_rope(processor)
             apply_minicpmo_mm_inputs_patch(processor)
             return processor
 
@@ -536,5 +687,6 @@ class Qwen36WhisperThinkerAdapter(OmniModelBase):
                 model_path,
             )
         else:
+            bind_qwen36_rope(processor)
             apply_minicpmo_mm_inputs_patch(processor)
         return processor

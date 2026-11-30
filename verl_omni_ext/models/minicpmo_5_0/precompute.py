@@ -1,6 +1,7 @@
 """预计算 embedding 注入（Whisper + ViT cache）。
 
-当 ``MINICPMO_EMBED_CACHE_DIR`` 非空时，``build_minicpmo_forward_adapter`` 会调用
+当 ``MINICPMO_USE_PRECOMPUTE=1`` **且** ``MINICPMO_EMBED_CACHE_DIR`` 指向一个存在的
+目录时，``build_minicpmo_forward_adapter`` 才会调用
 ``patch_precomputed_embeddings`` 冻结 encoder 并 patch ``get_audio_embedding``；
 ``_inject_precomputed_embeddings`` 在每次 forward 前从 dataloader 注入的
 ``_precomputed_*_embeds`` 字段中 unwrap NonTensorData，按 batch 对齐后写回
@@ -38,7 +39,7 @@ def _path_hash(path: str) -> str:
     return hashlib.sha256(path.encode("utf-8")).hexdigest()
 
 
-def _inject_precomputed_embeddings(data: dict, cache_dir: str, call_no: int):
+def _inject_precomputed_embeddings(data: dict, cache_dir: str):
     """Inject precomputed Whisper + ViT embeddings into the data dict.
 
     Called from ``_forward`` before ``original_forward``. Reads precomputed
@@ -99,38 +100,11 @@ def _inject_precomputed_embeddings(data: dict, cache_dir: str, call_no: int):
 
     # ----- Vision: read precomputed embeds injected by dataloader -----
     vision_embeds_raw = data.get("_precomputed_vision_embeds")
-    if call_no <= 1:
-        print(
-            f"[verl-omni] INJECT DIAG: vision_embeds_raw type={type(vision_embeds_raw).__name__} "
-            f"is_none={vision_embeds_raw is None} data_keys={sorted(data.keys())}",
-            flush=True,
-        )
-        if vision_embeds_raw is not None:
-            print(
-                f"[verl-omni] INJECT DIAG2: raw is list={isinstance(vision_embeds_raw, list)} "
-                f"len={len(vision_embeds_raw) if hasattr(vision_embeds_raw, '__len__') else '?'} "
-                f"[0] type={type(vision_embeds_raw[0]).__name__ if len(vision_embeds_raw) > 0 else 'empty'}",
-                flush=True,
-            )
     if vision_embeds_raw is not None:
         if isinstance(vision_embeds_raw, list):
             vision_embeds_raw = [_unwrap_ntd(v) for v in vision_embeds_raw]
         else:
             vision_embeds_raw = _unwrap_ntd(vision_embeds_raw)
-        if call_no <= 1:
-            for i, v in enumerate(vision_embeds_raw):
-                print(f"[verl-omni] INJECT DIAG3: [{i}] type={type(v).__name__}", flush=True)
-                if isinstance(v, dict):
-                    print(f"[verl-omni] INJECT DIAG3: [{i}] dict keys={list(v.keys())}", flush=True)
-                    for k2, v2 in v.items():
-                        print(
-                            f"[verl-omni] INJECT DIAG3: [{i}] dict[{k2}] type={type(v2).__name__} val={str(v2)[:200]}",
-                            flush=True,
-                        )
-                elif isinstance(v, list):
-                    print(f"[verl-omni] INJECT DIAG3: [{i}] list len={len(v)}", flush=True)
-                    if v:
-                        print(f"[verl-omni] INJECT DIAG3: [{i}] list[0] type={type(v[0]).__name__}", flush=True)
         # vision_embeds_raw is a per-sample list (from extract_multi_modal_inputs).
         # Each entry is precomputed_vision for that sample: a list of per-file
         # slice embed lists, e.g. [[tensor1, tensor2]] (1 file, 2 slices).
@@ -234,30 +208,13 @@ def _inject_precomputed_embeddings(data: dict, cache_dir: str, call_no: int):
                 vhs_final[i] = sample_vhs
         data["vision_hidden_states"] = vhs_final
 
-    if call_no <= 1:
-        _vhs = data.get("vision_hidden_states")
-        _pae = data.get("_precomputed_audio_embeds")
-        _input_ids = data.get("input_ids")
-        _bs = len(_input_ids) if _input_ids is not None else "?"
-        _vhs_lens = [len(x) if hasattr(x, "__len__") else "?" for x in _vhs] if isinstance(_vhs, list) else "?"
-        _pae_lens = [len(x) if hasattr(x, "__len__") else "?" for x in _pae] if isinstance(_pae, list) else "?"
-        print(
-            f"[verl-omni] precompute inject call={call_no}: "
-            f"audio={'cached' if '_precomputed_audio_embeds' in data else 'none'}, "
-            f"vision={'cached' if 'vision_hidden_states' in data else 'none'}, "
-            f"device={target_device} bs={_bs} "
-            f"vhs_len={len(_vhs) if _vhs is not None else 'None'} "
-            f"vhs_sublens={_vhs_lens} "
-            f"pae_len={len(_pae) if _pae is not None else 'None'} "
-            f"pae_sublens={_pae_lens}",
-            flush=True,
-        )
 
 
 def patch_precomputed_embeddings(module: Any, cache_dir: str):
     """Freeze encoders and patch ``get_audio_embedding`` to use precomputed cache.
 
-    Called from ``build_minicpmo_forward_adapter`` if ``MINICPMO_EMBED_CACHE_DIR`` is set.
+    Called from ``build_minicpmo_forward_adapter`` only when ``MINICPMO_USE_PRECOMPUTE=1``
+    **and** ``MINICPMO_EMBED_CACHE_DIR`` names an existing directory.
 
     1. Freeze: apm, audio_projection_layer, audio_avg_pooler, vpm, resampler,
        vit_merger — set ``requires_grad_(False)`` on all params. This is required

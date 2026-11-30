@@ -14,9 +14,12 @@ test 依赖）。
 from __future__ import annotations
 
 import importlib
+import logging
 from typing import Any
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
+
+logger = logging.getLogger(__name__)
 
 
 class PipelineFwdAdapter(OmniRolloutPipelineBase):
@@ -63,6 +66,37 @@ class PipelineFwdAdapter(OmniRolloutPipelineBase):
                 f"{cls._pipeline_label or cls._pipeline_module} not available"
             )
         return pipeline, stages
+
+    @classmethod
+    def postprocess_agent_loop_output(cls, output, *, tokenizer, response_length: int):
+        """把 duplex 专用 ``response_mask`` 套到标准 agent loop 输出上。
+
+        标准 ``ct_merge_assistant_token`` 把所有 response token 标成 mask=1；
+        duplex 需要把 ``<|interrupt|>``（外部事件）和 ``<|tts_pad|>``（空填充）
+        排除出梯度。mask 由 DuplexStrategy 构造后放在
+        ``extra_fields["duplex_response_mask"]``，与 response_ids 逐 token 对齐。
+        非 duplex 样本没有这个键，原样返回。
+
+        长度不一致时保留原 mask 并告警，不抛异常：这里是 agent loop 的收尾路径，
+        rollout 已经花掉算力，宁可丢掉一次 mask 覆盖也不要让整批样本失败。
+        """
+        extra_fields = getattr(output, "extra_fields", None)
+        duplex_mask = extra_fields.get("duplex_response_mask") if isinstance(extra_fields, dict) else None
+        if duplex_mask is None:
+            return output
+        policy_length = len(output.response_ids)
+        if len(duplex_mask) == policy_length and len(output.response_mask) == policy_length:
+            output.response_mask = list(duplex_mask)
+        else:
+            logger.warning(
+                "%s: duplex_response_mask length %d does not match response_ids %d "
+                "(response_mask %d); keeping the standard mask",
+                cls.__name__,
+                len(duplex_mask),
+                policy_length,
+                len(output.response_mask),
+            )
+        return output
 
     @classmethod
     def build_stage_configs(cls, pipeline_mode: str = "thinker_only") -> list:

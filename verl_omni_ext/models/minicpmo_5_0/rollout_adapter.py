@@ -17,6 +17,8 @@ ensure_pipeline_registered）由基类惰性转发——CPU import 路径不碰 
   engine 子进程靠 ``vllm_omni/__init__.py`` import 期 register_pipeline 补注册，
   driver 侧走基类 ensure_pipeline_registered，两条路幂等。
 """
+import os
+
 from verl.utils.device import is_npu_available
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
@@ -37,6 +39,31 @@ class MiniCPMO50RolloutAdapter(PipelineFwdAdapter):
     _pipeline_attr = "MINICPMO_5_0_THINKER_ONLY_PIPELINE"
     _stages_attr = "MINICPMO_5_0_THINKER_ONLY_STAGES"
     _pipeline_label = "minicpmo_5_0"
+
+    @classmethod
+    def prepare_engine_prompt(cls, prompt_ids, model_config, multi_modal_data, mm_processor_kwargs=None):
+        if not multi_modal_data:
+            return None
+        from .processor import _contract_media_spans, _media_span_spec
+
+        tokenizer = getattr(model_config, "tokenizer", None)
+        if tokenizer is None:
+            raise RuntimeError("MiniCPM-O multimodal rollout requires a tokenizer to prepare media placeholders")
+        spec = _media_span_spec(tokenizer)
+        if spec is None:
+            raise RuntimeError("MiniCPM-O tokenizer is missing media sentinel IDs")
+        ids, counts = _contract_media_spans(list(prompt_ids), spec)
+        for modality in ("image", "audio"):
+            media = multi_modal_data.get(modality)
+            if media is None:
+                continue
+            expected = len(media) if isinstance(media, (list, tuple)) else 1
+            if expected and counts[modality] != expected:
+                raise ValueError(f"MiniCPM-O {modality} placeholders: found {counts[modality]}, expected {expected}")
+        prompt = {"prompt_token_ids": ids}
+        if mm_processor_kwargs:
+            prompt["mm_processor_kwargs"] = mm_processor_kwargs
+        return prompt
 
     @classmethod
     def build_stage_configs(cls, pipeline_mode: str = "thinker_only") -> list:
@@ -97,6 +124,11 @@ class MiniCPMO50RolloutAdapter(PipelineFwdAdapter):
             # `{"image": N}`（vllm_async_server.py:253），audio/video 预算会被整个丢掉。
             "limit_mm_per_prompt": {"image": 96, "audio": 64, "video": 1},
         }
+        if os.environ.get("MINICPMO_GDN_FP32_REFERENCE", "0") == "1":
+            # The outer MiniCPM architecture does not necessarily run vLLM's
+            # Qwen3.5 config updater. With auto, the SSM cache can follow the
+            # BF16 model dtype and bypass the FP32 recurrent reference.
+            extras["mamba_ssm_cache_dtype"] = "float32"
         if is_npu_available:
             # vllm-ascend 在 FRACTAL_NZ 下拒绝 wake_up()：reorder 后的权重跨 RL weight
             # sync 丢精度。这个 dict 由 _write_deploy_config 提升到顶层
@@ -104,8 +136,3 @@ class MiniCPMO50RolloutAdapter(PipelineFwdAdapter):
             # 那个单例由 CLI 参数构建，不是从 stage 级 engine_extras。
             extras["additional_config"] = {"weight_nz_mode": 0}
         return extras
-
-
-
-
-

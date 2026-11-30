@@ -324,16 +324,233 @@ def _bless_processor_for_verl(processor):
 
     Idempotent: the flag lives on the generated class, so a second call on an
     already-blessed processor is a no-op rather than a second layer of shim.
+
+    **Patches ``_convert_omni_to_inputs`` (fixes grids[index][image_id] IndexError).**
+
+    The upstream ``processing_minicpmo.py:1689`` accesses ``grids[index][image_id]``
+    where ``grids`` is built from ``image_sizes``. When verl passes ``images=[imgs]``
+    (flat list) with ``text=[one_str]``, the processor's internal metadata fields
+    (``grids``, ``source_image_visual_tokens``, ``patch_visual_tokens``, ``audio_phs``)
+    can have mismatched dimensions, causing ``IndexError: list index out of range``.
+
+    ``safe_convert_omni_to_inputs`` repairs these fields before delegating to the
+    original ``_convert_omni_to_inputs``, ensuring every dimension matches
+    ``image_sizes``. This fix is ported from ``qwen3_6_whisper/processor.py``.
+
+    Also injects modal boundary token attributes (``im_start``, ``im_end``,
+    ``slice_start``, ``audio_start``, etc.) onto the tokenizer, which
+    ``processing_minicpmo.py`` reads but the checkpoint does not always provide.
     """
     cls = type(processor)
     if getattr(cls, _CALL_SHIM_FLAG, False):
         return processor
+    orig_convert = getattr(cls, "_convert_omni_to_inputs")
+
+    _PARALLEL_FIELDS = (
+        "grids",
+        "source_image_visual_tokens",
+        "patch_visual_tokens",
+    )
+
+    def _read_field(images, field):
+        """从属性 / dict / data 三种存储里读，返回 (值, 来源)。"""
+        try:
+            if hasattr(images, field):
+                v = getattr(images, field)
+                if v is not None:
+                    return v, "attr"
+        except Exception:
+            pass
+        try:
+            if field in images:
+                return images[field], "dict"
+        except Exception:
+            pass
+        try:
+            if hasattr(images, "data") and isinstance(images.data, dict):
+                if field in images.data:
+                    return images.data[field], "data"
+        except Exception:
+            pass
+        return None, "absent"
+
+    def _write_field(images, field, value):
+        """三路写回，确保 orig_convert 无论读哪个存储都能拿到新值。"""
+        results = {}
+        try:
+            setattr(images, field, value)
+            results["attr"] = "OK"
+        except Exception as e:
+            results["attr"] = f"FAIL: {e}"
+        try:
+            images[field] = value
+            results["dict"] = "OK"
+        except Exception as e:
+            results["dict"] = f"FAIL: {e}"
+        try:
+            if hasattr(images, "data") and isinstance(images.data, dict):
+                images.data[field] = value
+                results["data"] = "OK"
+            else:
+                results["data"] = "SKIP"
+        except Exception as e:
+            results["data"] = f"FAIL: {e}"
+        return results
+
+    def _to_size_tuple(size):
+        """把 tensor([224, 224]) / [224, 224] / (224, 224) 统一成 (224, 224)。"""
+        if hasattr(size, "tolist"):
+            size = size.tolist()
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return (int(size[0]), int(size[1]))
+        return None
+
+    def safe_convert_omni_to_inputs(self, images, *args, **kwargs):
+        # ---- 读取 image_sizes（三种存储都试）----
+        image_sizes, src = _read_field(images, "image_sizes")
+
+        batch_size = len(image_sizes) if image_sizes is not None else 1
+
+        # ---- 防御 audio_phs[index] 越界（修复 processing_minicpmo line 1682 崩溃）----
+        audio_phs, audio_src = _read_field(images, "audio_phs")
+        if audio_phs is None or not isinstance(audio_phs, (list, tuple)):
+            _write_field(images, "audio_phs", [[] for _ in range(batch_size)])
+        elif len(audio_phs) < batch_size:
+            audio_phs = list(audio_phs) + [[] for _ in range(batch_size - len(audio_phs))]
+            _write_field(images, "audio_phs", audio_phs)
+
+        if image_sizes is None:
+            return orig_convert(self, images, *args, **kwargs)
+
+        # ---- 逐字段修补视觉相关元数据 ----
+        for field in _PARALLEL_FIELDS:
+            old, old_src = _read_field(images, field)
+            new_val = []
+            for idx, sizes in enumerate(image_sizes):
+                expected_len = len(sizes)
+                cur = []
+
+                if field == "grids":
+                    for s in sizes:
+                        t = _to_size_tuple(s)
+                        cur.append(t)
+                else:
+                    if old is not None:
+                        try:
+                            if idx < len(old):
+                                g = old[idx]
+                                if isinstance(g, (list, tuple)):
+                                    cur = list(g)
+                                else:
+                                    cur = [g]
+                        except Exception:
+                            cur = []
+                    if len(cur) < expected_len:
+                        cur.extend([None] * (expected_len - len(cur)))
+                    elif len(cur) > expected_len:
+                        cur = cur[:expected_len]
+
+                new_val.append(cur)
+
+            _write_field(images, field, new_val)
+
+        return orig_convert(self, images, *args, **kwargs)
 
     def __call__(self, *args, **kwargs):
+        tok = getattr(self, "tokenizer", None)
+        if tok is not None:
+            # ---------------- 1. 注入字符串类型的模态边界 Token ----------------
+            # processing_minicpmo.py 的 get_audio_placeholder 用 self.tokenizer.audio_start
+            # 构造 audio placeholder 字符串，然后 tokenize。
+            # 必须用真实的特殊 token 字符串，不能用 <audio>（=unk_token_id）。
+            if not hasattr(tok, "audio_start"):
+                tok.audio_start = "<|audio_start|>"
+            if not hasattr(tok, "audio_end"):
+                tok.audio_end = "<|audio_end|>"
+
+            if not hasattr(tok, "im_start"):
+                tok.im_start = "<|vision_start|>"
+            if not hasattr(tok, "im_end"):
+                tok.im_end = "<|vision_end|>"
+
+            if not hasattr(tok, "slice_start"):
+                tok.slice_start = "<|image_pad|>"
+            if not hasattr(tok, "slice_end"):
+                tok.slice_end = "<|image_pad|>"
+
+            if not hasattr(tok, "spk_start"):
+                tok.spk_start = "<|audio_start|>"
+            if not hasattr(tok, "spk_end"):
+                tok.spk_end = "<|audio_end|>"
+
+            # ---------------- 2. 注入数字 ID 类型的模态边界属性 ----------------
+            if not hasattr(tok, "im_start_id"):
+                for name in ["<|vision_start|>", "<image>", "<im_start>"]:
+                    try:
+                        tid = tok.convert_tokens_to_ids(name)
+                        if tid is not None and tid != getattr(tok, "unk_token_id", None):
+                            tok.im_start_id = tid
+                            break
+                    except Exception:
+                        pass
+                if not hasattr(tok, "im_start_id"):
+                    tok.im_start_id = -1
+
+            if not hasattr(tok, "im_end_id"):
+                for name in ["<|vision_end|>", "</image>", "<im_end>"]:
+                    try:
+                        tid = tok.convert_tokens_to_ids(name)
+                        if tid is not None and tid != getattr(tok, "unk_token_id", None):
+                            tok.im_end_id = tid
+                            break
+                    except Exception:
+                        pass
+                if not hasattr(tok, "im_end_id"):
+                    tok.im_end_id = -1
+
+            if not hasattr(tok, "slice_start_id"):
+                for name in ["<|vision_pad|>", "<slice>"]:
+                    try:
+                        tid = tok.convert_tokens_to_ids(name)
+                        if tid is not None and tid != getattr(tok, "unk_token_id", None):
+                            tok.slice_start_id = tid
+                            break
+                    except Exception:
+                        pass
+                if not hasattr(tok, "slice_start_id"):
+                    tok.slice_start_id = -1
+
+            if not hasattr(tok, "slice_end_id"):
+                for name in ["<|vision_pad|>", "</slice>"]:
+                    try:
+                        tid = tok.convert_tokens_to_ids(name)
+                        if tid is not None and tid != getattr(tok, "unk_token_id", None):
+                            tok.slice_end_id = tid
+                            break
+                    except Exception:
+                        pass
+                if not hasattr(tok, "slice_end_id"):
+                    tok.slice_end_id = -1
+
+            # 音频与说话人数字 ID 兜底
+            for prefix in ("audio", "spk"):
+                for suffix in ("start_id", "end_id"):
+                    attr = f"{prefix}_{suffix}"
+                    if not hasattr(tok, attr):
+                        str_attr = f"{prefix}_{suffix.split('_')[0]}"
+                        target_str = getattr(tok, str_attr, None)
+                        tid = None
+                        if target_str:
+                            try:
+                                tid = tok.convert_tokens_to_ids(target_str)
+                            except Exception:
+                                pass
+                        if tid is None or tid == getattr(tok, "unk_token_id", None):
+                            tid = tok.im_end_id
+                        setattr(tok, attr, tid)
+
+        # -------------------- 模态参数清洗 --------------------
         videos = kwargs.pop("videos", None)
-        # Only set when videos was a list of (tensor, metadata) tuples, which
-        # cannot happen once videos is refused -- popped so a future verl that
-        # sets them unconditionally does not turn into a TypeError here.
         kwargs.pop("video_metadata", None)
         kwargs.pop("do_sample_frames", None)
         if videos:
@@ -346,11 +563,68 @@ def _bless_processor_for_verl(processor):
                 "`images` and returns videos=None; reaching here means something upstream put "
                 "frames in `videos` instead. See MiniCPMOOmniRLHFDataset._process_multi_modal_info."
             )
+
+        # 统一 audio 命名 -> audios
         if "audio" in kwargs:
             kwargs["audios"] = kwargs.pop("audio")
+
+        raw_images = kwargs.get("images", None)
+        images_in_args = False
+        raw_text = kwargs.get("text", None)
+
+        if raw_images is None and len(args) > 1:
+            raw_images = args[1]
+            images_in_args = True
+
+        if raw_text is None and len(args) > 0:
+            raw_text = args[0]
+
+        # -------------------- 图像维度规整 (batch x items) --------------------
+        if raw_images is not None:
+            if hasattr(raw_images, "size") and hasattr(raw_images, "convert"):
+                adapted_images = [[raw_images]]
+            elif isinstance(raw_images, (list, tuple)) and len(raw_images) > 0:
+                if not isinstance(raw_images[0], (list, tuple)):
+                    if isinstance(raw_text, str) or (
+                        isinstance(raw_text, (list, tuple)) and len(raw_text) == 1
+                    ):
+                        adapted_images = [list(raw_images)]
+                    else:
+                        adapted_images = raw_images
+                else:
+                    adapted_images = raw_images
+            else:
+                adapted_images = raw_images
+
+            if images_in_args:
+                args = (args[0], adapted_images) + args[2:]
+            else:
+                kwargs["images"] = adapted_images
+
+        # -------------------- 音频维度规整 (batch x items) --------------------
+        raw_audios = kwargs.get("audios", None)
+        if raw_audios is not None:
+            if not isinstance(raw_audios, (list, tuple)):
+                kwargs["audios"] = [[raw_audios]]
+            elif len(raw_audios) > 0 and not isinstance(raw_audios[0], (list, tuple)):
+                if isinstance(raw_text, str) or (
+                    isinstance(raw_text, (list, tuple)) and len(raw_text) == 1
+                ):
+                    kwargs["audios"] = [list(raw_audios)]
+                else:
+                    kwargs["audios"] = [[a] for a in raw_audios]
+
         return super(shim, self).__call__(*args, **kwargs)
 
-    shim = type(f"{cls.__name__}VerlShim", (cls,), {"__call__": __call__, _CALL_SHIM_FLAG: True})
+    shim = type(
+        f"{cls.__name__}VerlShim",
+        (cls,),
+        {
+            "__call__": __call__,
+            "_convert_omni_to_inputs": safe_convert_omni_to_inputs,
+            _CALL_SHIM_FLAG: True,
+        },
+    )
     processor.__class__ = shim
     return processor
 

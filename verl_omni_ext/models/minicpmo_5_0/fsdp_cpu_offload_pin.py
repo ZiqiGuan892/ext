@@ -99,93 +99,143 @@ to make the CPU wait for that copy, which a blocking copy has already done.
 
 Scope
 -----
-Applied from ``verl_omni_ext.models.minicpmo_5_0.__init__``, so it is scoped to
-MiniCPM-o runs; Qwen3.5-MoE and Qwen3-Omni runs import a different pipeline
-package and keep stock behaviour.  Set ``MINICPMO_FSDP2_PIN_MEMORY=1`` to
-restore ``pin_memory=True`` and get the stock crash back.
+Applied from ``verl_omni_ext.models.minicpmo_5_0.__init__`` and
+``verl_omni_ext.models.qwen3_6_whisper.__init__`` (two byte-identical copies,
+one per pipeline package), so it is scoped to MiniCPM-o / Qwen3.6-whisper runs;
+Qwen3.5-MoE and Qwen3-Omni runs import a different pipeline package and keep
+stock behaviour.  Set ``MINICPMO_FSDP2_PIN_MEMORY=1`` to restore
+``pin_memory=True`` and get the stock crash back.
+
+
 """
 
+import importlib
+import inspect
 import os
+
+from verl_omni_ext._patchkit import idempotent_patch
 
 _ENV = "MINICPMO_FSDP2_PIN_MEMORY"
 _TARGET_MODULE = "verl.workers.engine.fsdp.transformer_impl"
+_TARGET_ATTR = "CPUOffloadPolicy"
+_PATCH_NAME = "fsdp2_cpu_offload_pin_memory"
+# 上游写死 True 的那一行（同文件 :454 的 assert 也在同一分支里）
+_UPSTREAM_SITE = f"{_TARGET_MODULE}:462"
 
-_applied = False
+_disabled_notice_printed = False
 
 
-def apply_fsdp2_cpu_offload_pin_memory_patch():
-    """Rebind ``CPUOffloadPolicy`` inside verl's FSDP engine to force ``pin_memory=False``.
+@idempotent_patch(
+    name=_PATCH_NAME,
+    target_module=_TARGET_MODULE,
+    target_attr=_TARGET_ATTR,
+    fingerprint="verl>=0.2.0 (fsdp2 策略), torch>=2.4",
+    expected_signature=None,
+    probe_signature=True,
+)
+def _patch_cpu_offload_policy(original_policy, __patch_signature__=None):
+    """把 ``transformer_impl.CPUOffloadPolicy`` 换成强制 ``pin_memory=False`` 的工厂。
 
-    Patches the *name in verl's module namespace* rather than the torch class,
-    so nothing outside verl's engine changes and ``isinstance(policy,
-    CPUOffloadPolicy)`` checks inside torch keep working -- the object handed
-    back is a genuine ``CPUOffloadPolicy``, just with the flag flipped.
-
-    Idempotent, and a no-op when ``MINICPMO_FSDP2_PIN_MEMORY=1``.
-
-    Import order is safe by construction: ``OmniModelConfig.__post_init__``
-    resolves the adapter through the registry, which imports this package, and
-    that happens before ``_build_module`` -- let alone ``_build_fsdp_module``,
-    which is where line 443 runs.
+    ``original_policy`` 是真正的 ``torch`` CPUOffloadPolicy 类（由装饰器传入）。
+    替换的是 **verl 模块命名空间里的那个名字**而不是 torch 上的类，这样
+    torch 内部的 ``isinstance(policy, CPUOffloadPolicy)`` 检查照旧成立——交回去的
+    仍是一个货真价实的 ``CPUOffloadPolicy``，只是标志位被翻掉了。
     """
-    global _applied
-    if _applied:
-        return
-    if os.environ.get(_ENV, "0") == "1":
-        print(
-            f"[verl-omni] FSDP2 CPUOffloadPolicy left at stock pin_memory=True ({_ENV}=1). "
-            "Expect a null host destination pointer in the first loss.backward() if the "
-            "node's page-locked memory budget is the binding constraint.",
-            flush=True,
-        )
-        _applied = True
-        return
-
+    # 前置断言：目标是可调用对象，且构造签名里真的有 pin_memory。
+    # 上游哪天换了构造方式，这里立刻响；否则我们会打上一个「永远改不到
+    # 那行硬编码 True」的替身，退回静默失效。
     try:
-        import importlib
-
-        impl = importlib.import_module(_TARGET_MODULE)
-        real_policy = impl.CPUOffloadPolicy
-    except Exception as e:  # verl not importable yet, or upstream moved the symbol
-        # Deliberately not fatal. A missing patch shows up as a decodable
-        # crash in backward; a hard failure here would take down model
-        # loading with an error that names none of the above.
-        print(
-            f"[verl-omni] Could not patch FSDP2 CPUOffloadPolicy in {_TARGET_MODULE}: {e!r}. "
-            "Falling back to stock pin_memory=True.",
-            flush=True,
+        sig = inspect.signature(original_policy)
+    except (TypeError, ValueError) as e:
+        raise AssertionError(
+            f"{_TARGET_MODULE}.{_TARGET_ATTR} 不可内省（{e!r}），"
+            f"无法确认它接受 pin_memory；拒绝打上。"
+        ) from e
+    if "pin_memory" not in sig.parameters:
+        raise AssertionError(
+            f"{_TARGET_MODULE}.{_TARGET_ATTR} 的构造签名里没有 pin_memory（当前 {sig}）——"
+            f"上游改过 {_UPSTREAM_SITE} 的写法，本补丁语义已失效；拒绝打上。"
         )
-        return
-
-    if real_policy is None:  # verl's own guard: torch < 2.4 has no FSDP2
-        print(
-            "[verl-omni] FSDP2 CPUOffloadPolicy is None in this torch build; nothing to patch.",
-            flush=True,
-        )
-        _applied = True
-        return
 
     def _cpu_offload_policy_no_pin(*args, **kwargs):
-        kwargs["pin_memory"] = False
-        return real_policy(*args, **kwargs)
+        # 用 bind_partial 而不是直接 kwargs["pin_memory"]=False：上游若改成位置
+        # 参数传，这里仍然能（a）正确改写，或者（b）对多余参数直接报错——
+        # 而不是把 pin_memory 静默留在 True。
+        try:
+            bound = sig.bind_partial(*args, **kwargs)
+        except TypeError as e:
+            raise TypeError(
+                f"{_TARGET_MODULE}.{_TARGET_ATTR} 的调用方式偏离了本补丁的假设"
+                f"（args={args!r}, kwargs={kwargs!r}）：{e}。"
+                f"拒绝静默放行 pin_memory=True，请更新 "
+                f"{__file__} 里的本补丁。"
+            ) from e
+        bound.arguments["pin_memory"] = False
+        return original_policy(*bound.args, **bound.kwargs)
 
-    # Keep the class visible on the factory so anything reaching for the type
-    # through verl's namespace still finds it.
-    _cpu_offload_policy_no_pin.cls = real_policy
+    # 保留类身份，方便有人从 verl 命名空间摸到类型（旧行为）。
+    _cpu_offload_policy_no_pin.cls = original_policy
 
-    impl.CPUOffloadPolicy = _cpu_offload_policy_no_pin
-    _applied = True
-    # Deliberately does NOT spell out the Ascend error code this prevents.
-    # An earlier version did, and since every one of the 16 workers prints this
-    # line, `grep -c` for that code in a healthy run returned 51 -- a diagnostic
-    # that lies about the thing it is diagnosing. See the docstring instead.
+    # 刻意不写出它拦下来的 Ascend 错误码：16 个 worker 各打一行，grep -c 会得到
+    # 51 行，变成一个「对自己要诊断的东西说谎」的诊断。去 docstring 里看。
     print(
         "[verl-omni] Patched FSDP2 CPUOffloadPolicy -> pin_memory=False for actor and ref "
-        f"(hardcoded True at {_TARGET_MODULE}:443). Drops the node-wide page-locked host "
+        f"(hardcoded True at {_UPSTREAM_SITE}). Drops the node-wide page-locked host "
         "memory reservation and makes the sharded-gradient D2H copy in foreach_reduce "
-        f"synchronous. Set {_ENV}=1 to restore stock behaviour.",
+        f"synchronous. Set {_ENV}=1 to restore stock behaviour. "
+        f"[patchkit name={_PATCH_NAME} sig={__patch_signature__}]",
         flush=True,
     )
+    return _cpu_offload_policy_no_pin
+
+
+def apply_fsdp2_cpu_offload_pin_memory_patch() -> bool:
+    """安装补丁。返回 True=本次打上了，False=关掉了/此处不适用。
+
+    幂等（走 _patchkit），在 ``_PATCH_REGISTRY`` 里留一条记录供启动脚本自检。
+    ``MINICPMO_FSDP2_PIN_MEMORY=1`` 时人为保留上游行为，不注册（那是「明确不要
+    这个补丁」，不是「补丁失败」）。
+
+    导入顺序的说明：``OmniModelConfig.__post_init__`` 经注册表解析适配器时会
+    import 本包，这发生在 ``_build_module``（乃至 ``_build_fsdp_module``，
+    也就是 :462 那行所在）之前。所以调用点放在包 import 期是够早的。
+    """
+    global _disabled_notice_printed
+    if os.environ.get(_ENV, "0") == "1":
+        if not _disabled_notice_printed:
+            _disabled_notice_printed = True
+            print(
+                f"[verl-omni] {_ENV}=1：保留上游 CPUOffloadPolicy(pin_memory=True)"
+                f"（{_UPSTREAM_SITE}）。本补丁不注册、不进 strict 台账——这是明确"
+                "要求的原样行为，不是失败。",
+                flush=True,
+            )
+        return False
+
+    # 目标模块不可导入 = 这个 worker 不走 FSDP2 引擎，补丁在此地不适用。
+    # 刻意不让它进 strict 台账：否则会拿一个无关的 worker 把整个启动判死。
+    try:
+        importlib.import_module(_TARGET_MODULE)
+    except Exception as e:  # noqa: BLE001
+        print(
+            f"[verl-omni] FSDP2 pin 补丁在此处不适用：{_TARGET_MODULE} 不可导入"
+            f"（{e!r}）。该 worker 不建 FSDP2 模块，补丁无关，不算失败。",
+            flush=True,
+        )
+        return False
+
+    applied = _patch_cpu_offload_policy()
+    if not applied:
+        # 走到这里 = 模块在、但符号没了 / 签名变了 / 替换抛异常。
+        # strict 模式下装饰器已经 raise（到不了这行）；非 strict 下补一行，
+        # 免得「补丁静默没打上」只在第一次 backward 才显形。
+        print(
+            f"[verl-omni] Could not patch FSDP2 CPUOffloadPolicy in {_TARGET_MODULE} "
+            f"— 本补丁没打上，backward 仍可能踩上游 {_UPSTREAM_SITE} 的 "
+            f"pin_memory=True 崩溃路径。检查 _patchkit 的 failed 记录里的 reason。",
+            flush=True,
+        )
+    return applied
 
 
 def report_host_memory(tag):
