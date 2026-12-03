@@ -1,3 +1,19 @@
+import math
+import re
+
+
+def char_weight(ch: str) -> float:
+    """字符时长权重（与数据侧 est_speech_sec 同口径）：汉字 0.22s、英数 0.33s、标点/空白 0.1s。
+
+    只用于字符在 segment 内的线性插值定位，量纲不影响归属比例。
+    """
+    if re.match(r"[一-鿿]", ch):
+        return 0.22
+    if re.match(r"[A-Za-z0-9]", ch):
+        return 0.33
+    return 0.1
+
+
 def _alloc_unit_texts(messages: list[dict], n_units: int, unit: float, stop_t: float | None) -> list[dict]:
     """messages → 逐 unit 文本归集（输出不再保留逐字时间戳）。
 
