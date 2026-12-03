@@ -207,6 +207,53 @@ def test_lhy_idle_silence_allows_a_real_sample_in_the_reward_window(modules):
     assert receipt["sampled_log_probs"] == pytest.approx([(before[0] / 0.5).log_softmax(-1)[listen].item()])
 
 
+@pytest.mark.parametrize("picked", [1, 2])
+def test_continuous_vad_leaves_b800_live_head_to_the_sampler(modules, picked):
+    _, worker = modules
+    listen, speak = 1, 2
+    ids = {"listen_token_id": listen, "speak_token_id": speak}
+    live = dict(scheme01_context_prefill=True, force_listen=False, final=False, is_speech=True)
+    payloads = [live, dict(live, force_listen=True), dict(live, final=True), {"prior_unit": True}, {}, live]
+    model = SimpleNamespace(_minicpmo50_duplex_row_payloads=dict(enumerate(payloads)),
+                            _verl_context_sampling_rows={i: "owner" for i in range(5)}, _verl_context_drawn={})
+
+    def native_gate(token_ids, *, chunk_tokens, user_speaking=None):
+        if chunk_tokens:
+            return "forbid", [listen, speak]
+        return "allow", [listen] if user_speaking is True else [listen, speak]
+
+    class Policy:
+        unit_output_gate = worker._patch_context_unit_gate(native_gate)
+
+    def native_row(model, logits, meta, *, row_idx, token_ids):
+        mode, allowed = Policy.unit_output_gate(token_ids, chunk_tokens=[], user_speaking=True)
+        assert mode == "allow"
+        should_open = row_idx in (0, 5)
+        assert allowed == ([listen, speak] if should_open else [listen])
+        first_pass = torch.zeros_like(logits)
+        first_pass[:, allowed] = 1
+        torch.multinomial(first_pass, 1)
+        second_pass = torch.zeros_like(logits)
+        second_pass[:, picked if should_open else listen] = 1
+        return int(torch.multinomial(second_pass, 1).item())
+
+    sample = worker._patch_context_policy_draw(native_row)
+    for row_idx in (1, 0, 2, 3, 5, 4, 0):
+        out = sample(model, torch.zeros(1, 3), None, row_idx=row_idx, token_ids=ids)
+        assert out == (picked if row_idx in (0, 5) else listen)
+    assert model._verl_context_drawn == {0: True, 1: False, 2: False, 3: False, 4: False}
+    assert all(p["is_speech"] is True for p in (payloads[0], payloads[1], payloads[2], payloads[5]))
+    assert Policy.unit_output_gate(ids, chunk_tokens=[], user_speaking=True) == ("allow", [listen])
+
+    def failing_body(model, logits, meta, *, row_idx, token_ids):
+        assert Policy.unit_output_gate(ids, chunk_tokens=[speak], user_speaking=True) == ("forbid", [listen, speak])
+        raise RuntimeError("interrupted sample")
+
+    with pytest.raises(RuntimeError, match="interrupted sample"):
+        worker._patch_context_policy_draw(failing_body)(model, torch.zeros(1, 3), None, row_idx=0, token_ids=ids)
+    assert Policy.unit_output_gate(ids, chunk_tokens=[], user_speaking=True) == ("allow", [listen])
+
+
 def test_online_stop_sees_worker_eos_when_http_has_only_boundary(modules, monkeypatch):
     buf, _ = modules
     stubs = {

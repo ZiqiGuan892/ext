@@ -26,6 +26,7 @@ import importlib
 import json
 import logging
 import os
+from contextvars import ContextVar
 from typing import Any
 
 import torch
@@ -49,6 +50,7 @@ _NPU_RUNNER_MODULE = "vllm_omni.platforms.npu.worker.npu_ar_model_runner"
 _TEMPERATURE_DEFAULT = 0.7
 _REPETITION_PENALTY = 1.05
 _REPETITION_HISTORY_SIZE = 512
+_B800_LIVE_WINDOW = ContextVar("b800_live_window", default=False)
 
 
 def _build_logprobs_tensors(
@@ -141,6 +143,11 @@ def _report_distribution(self, logits, sampling_metadata, row_idx: int, *, prefi
     return F.log_softmax(report_logits.float(), dim=-1).squeeze(0)
 
 
+def _b800_live_window(payload):
+    return (isinstance(payload, dict) and payload.get("scheme01_context_prefill") is True
+            and payload.get("force_listen") is False and payload.get("final") is False)
+
+
 def _wrap_prepare_duplex_sampling(original, *, prefix: str):
     report_attr = f"_verl_{prefix}_force_listen_report_logits"
 
@@ -161,10 +168,7 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
                 if 0 <= row_idx < logits.shape[0]:
                     clones[row_idx] = logits[row_idx : row_idx + 1].clone()
                     payload = getattr(row, "payload", None)
-                    if (prefix == "minicpmo50" and isinstance(payload, dict)
-                            and payload.get("scheme01_context_prefill") is True
-                            and payload.get("is_speech") is False and payload.get("force_listen") is False
-                            and payload.get("final") is False):
+                    if prefix == "minicpmo50" and _b800_live_window(payload) and payload.get("is_speech") is False:
                         key = (row.request_id, row.seq if row.seq is not None else -1)
                         if key not in (getattr(self, "_minicpmo50_force_listen_applied_segments", None) or ()):
                             silent_window_segments[row_idx] = key
@@ -1042,15 +1046,47 @@ class _NativePolicyDraw(TorchFunctionMode):
 )
 def _patch_context_policy_draw(original, __patch_signature__=None):
     def sample_row(self, logits, sampling_metadata, *, row_idx, token_ids):
-        if row_idx not in getattr(self, "_verl_context_sampling_rows", {}):
-            return original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
-        trace = _NativePolicyDraw(logits.shape[-1], token_ids)
-        with trace:
-            emitted = original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
-        self._verl_context_drawn[row_idx] = trace.sampled_emission(int(emitted))
-        return emitted
+        # lhy's static unit_output_gate has no row argument. Bind the actual
+        # sampling row on every TP rank, including ranks that do not own TQ receipts.
+        payloads = getattr(self, "_minicpmo50_duplex_row_payloads", None) or {}
+        token = _B800_LIVE_WINDOW.set(_b800_live_window(payloads.get(row_idx)))
+        try:
+            if row_idx not in getattr(self, "_verl_context_sampling_rows", {}):
+                return original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
+            trace = _NativePolicyDraw(logits.shape[-1], token_ids)
+            with trace:
+                emitted = original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
+            self._verl_context_drawn[row_idx] = trace.sampled_emission(int(emitted))
+            return emitted
+        finally:
+            _B800_LIVE_WINDOW.reset(token)
 
     return sample_row
+
+
+@idempotent_patch(
+    name="vllm_omni_minicpmo50_context_unit_gate",
+    target_module=_MODEL_MODULES["minicpmo50"],
+    target_attr="MiniCPMO50DuplexPolicy",
+    fingerprint="lhy-context-prefill",
+    expected_signature="unit_output_gate",
+    probe_signature=True,
+)
+def _patch_context_unit_gate(original, __patch_signature__=None):
+    logged = False
+
+    def unit_output_gate(token_ids, *, chunk_tokens, **kwargs):
+        nonlocal logged
+        if not chunk_tokens and kwargs.get("user_speaking") is True and _B800_LIVE_WINDOW.get():
+            # Keep the audio and the native history intact. An energy-based
+            # VAD vote is not a teacher action in a B800 reward window.
+            kwargs["user_speaking"] = None
+            if not logged:
+                logger.info("[b800-prefill] opened listen/speak gate on a VAD-positive live decision")
+                logged = True
+        return original(token_ids, chunk_tokens=chunk_tokens, **kwargs)
+
+    return staticmethod(unit_output_gate)
 
 
 @idempotent_patch(
@@ -1297,6 +1333,9 @@ def install_vllm_omni_worker_patches() -> bool:
     if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
         applied["minicpmo50_context_policy_draw"] = _patch_context_policy_draw()
         applied["minicpmo50_context_speak_seed"] = _patch_context_speak_seed()
+        policy = getattr(importlib.import_module(_MODEL_MODULES["minicpmo50"]), "MiniCPMO50DuplexPolicy", None)
+        if hasattr(policy, "unit_output_gate"):
+            applied["minicpmo50_context_unit_gate"] = _patch_context_unit_gate()
     # Earlier deployments can still serve their original non-grid requests.
     runtime = importlib.import_module(_STAGE0_RUNTIME_MODULE).MiniCPMO50Stage0DuplexRuntime
     if hasattr(runtime, "_stage_grid_audio_embeddings"):
