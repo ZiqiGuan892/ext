@@ -304,16 +304,17 @@ class StreamingAssemblyResult:
     scheme01_audio_placeholder_id: Optional[int] = None
     scheme01_mask_source: Optional[str] = None
     scheduled_prefills: list[tuple[int, int]] = field(default_factory=list)
+    # Absolute KV coordinate and actual next-prefill ID when a PPO target differs.
+    context_refeeds: list[tuple[int, int]] = field(default_factory=list)
 
 
 def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_unit, prompt_length, response_length):
-    """Replay the actual Stage 0 KV coordinates. Observations and actions share a coordinate
-    when the scheduler re-feeds the last sampled token of the preceding append.
-    """
+    """Keep policy targets and the native input that reuses their KV position."""
     appends = packet["appends"]
     if not 0 <= shared_prefix_units <= stop_unit < len(timeline):
         raise ValueError("invalid context-prefill event window")
     sequence, mask, logps, audio, prefills = [], [], [], [], []
+    refeeds = []
     last_seq, live, boundary, computed_end = None, 0, None, 0
     for append in appends:
         seq, offset = append["seq"], append["offset"]
@@ -326,11 +327,14 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
         overlap = len(sequence) - offset
         if overlap > 1:
             raise ValueError(f"lhy seq={seq}: scheduler rewound {overlap} tokens; cannot replay a single trajectory")
-        if overlap and sequence[offset] != ids[0] and mask[offset]:
-            raise ValueError(f"lhy seq={seq}: sampled policy token at {offset} differs from its re-feed")
-        # Keep the probability at the sampled coordinate, including a token later
-        # re-fed as input. A masked, discarded previous token can be overwritten.
-        sequence[offset:] = ids
+        if overlap and sequence[offset] != ids[0]:
+            if mask[offset]:
+                # PPO scores the preceding draw. The actor consumes the new
+                # prefill head at this position when predicting subsequent tokens.
+                refeeds.append((offset, ids[0]))
+            else:
+                sequence[offset] = ids[0]
+        sequence.extend(ids[overlap:])
         mask.extend([0] * (len(ids) - overlap))
         logps.extend([0.] * (len(ids) - overlap))
         start = offset
@@ -374,7 +378,8 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
     return StreamingAssemblyResult(sequence[:boundary], sequence[boundary:], mask[boundary:],
                                    logps[boundary:], [], kept_timeline=timeline, kept_units=live,
                                    required_response_length=len(sequence)-boundary, scheme01_audio_spans=audio,
-                                   scheme01_mask_source="lhy_native_sampler", scheduled_prefills=prefills)
+                                   scheme01_mask_source="lhy_native_sampler", scheduled_prefills=prefills,
+                                   context_refeeds=refeeds)
 
 
 def assemble_scheme01_sequence(

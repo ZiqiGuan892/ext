@@ -305,7 +305,13 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
                 if any(mode != 3 for mode in modes):
                     raise ValueError("context-prefill and legacy rows mixed within actor microbatch")
                 from .context_inputs import actor_samples
-                samples, prefills = actor_samples(ids, context_data, embedding.weight.shape[-1], kwargs.get("attention_mask"))
+                samples, prefills, ids = actor_samples(ids, context_data, embedding.weight.shape[-1],
+                                                       kwargs.get("attention_mask"))
+                # VeRL retains the sampled IDs outside this forward for its rolled labels.
+                if args:
+                    args = (ids, *args[1:])
+                else:
+                    kwargs["input_ids"] = ids
             else:
                 prefills = None
                 samples = _cached_samples(

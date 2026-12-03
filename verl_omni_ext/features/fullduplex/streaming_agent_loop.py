@@ -333,6 +333,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                         "response_ids": assembly.response_ids, "response_mask": assembly.response_mask,
                         "expected_rollout_logprobs": assembly.response_logprobs,
                         "audio_spans": assembly.scheme01_audio_spans, "scheduled_prefills": assembly.scheduled_prefills,
+                        "context_refeeds": assembly.context_refeeds,
                         "appends": [
                             {key: receipt[key] for key in ("seq", "kind", "offset", "prompt_length", "sampled_ids",
                                                             "sampled_log_probs", "sampled_trainable")}
@@ -494,6 +495,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                                                       prompt_tokens=len(assembly.prompt_ids))
             processor_kwargs.update(duplex_context_request_id=request_id,
                                     duplex_context_ids=assembly.prompt_ids + assembly.response_ids,
+                                    duplex_context_refeeds=assembly.context_refeeds,
                                     duplex_context_spans=assembly.scheme01_audio_spans,
                                     duplex_context_prefills=assembly.scheduled_prefills)
         elif scheme01:
