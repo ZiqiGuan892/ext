@@ -81,13 +81,14 @@ export HUANYU_ENGINE_EMBED_CACHE_DIR="$HUANYU_RUN_DIR/engine_audio_cache"
 export ROLLOUT_CORR_DUMP_DIR="$HUANYU_RUN_DIR/rollout_corr_dump"
 export HUANYU_DUPLEX_LOGIT_DUMP_DIR="$HUANYU_RUN_DIR/duplex_logit_dump"
 
-# Use the reference mock when the server checkout supplies it. The source snapshot
-# also runs on a stock VeRL reward installation via its naive manager.
+# The duplex reward worker receives a metadata-only DataProto.
 manager=mock
 scorer=verl_omni_ext.reward.mock
+manager_args=(reward.reward_manager.source=register)
 if [[ ! -f "$ext/reward/mock.py" && ! -f "$ext/reward/mock/__init__.py" ]]; then
-    manager=naive
+    manager=PrefillSmokeRewardManager
     scorer=verl_omni_ext.plugins.scheme01.prefill_smoke_reward
+    manager_args=(reward.reward_manager.source=importlib "reward.reward_manager.module.path=pkg://$scorer")
 fi
 args=("--ray-address=${RAY_ADDRESS:-auto}")
 [[ "$mode" != --dry-run ]] || args+=(--dry-run)
@@ -101,6 +102,6 @@ exec bash "$entry" "${args[@]}" \
     "++ray_kwargs.ray_init.runtime_env.env_vars.DUPLEX_MAX_LIVE_SECONDS=\"0\"" \
     "++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_DUPLEX_LOGIT_DUMP_DIR=\"$HUANYU_DUPLEX_LOGIT_DUMP_DIR\"" \
     trainer.v1.trainer_mode=omni_sync \
-    reward.reward_manager.source=register "reward.reward_manager.name=$manager" \
+    "${manager_args[@]}" "reward.reward_manager.name=$manager" \
     "reward.custom_reward_function.path=pkg://$scorer" reward.custom_reward_function.name=compute_score \
     reward.reward_model.enable=false reward.reward_model.enable_resource_pool=false
