@@ -154,11 +154,20 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
             }
             self._verl_context_drawn = {}
         clones: dict[int, torch.Tensor] = {}
+        silent_window_segments = {}
         if getattr(self, "model_stage", None) == "llm" and logits.ndim == 2:
             for row in rows:
                 row_idx = row.row_idx
                 if 0 <= row_idx < logits.shape[0]:
                     clones[row_idx] = logits[row_idx : row_idx + 1].clone()
+                    payload = getattr(row, "payload", None)
+                    if (prefix == "minicpmo50" and isinstance(payload, dict)
+                            and payload.get("scheme01_context_prefill") is True
+                            and payload.get("is_speech") is False and payload.get("force_listen") is False
+                            and payload.get("final") is False):
+                        key = (row.request_id, row.seq if row.seq is not None else -1)
+                        if key not in (getattr(self, "_minicpmo50_force_listen_applied_segments", None) or ()):
+                            silent_window_segments[row_idx] = key
         setattr(self, report_attr, {})
         original(self, logits, sampling_metadata, rows)
         if prefix == "minicpmo50":
@@ -172,10 +181,21 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
         if listen_id < 0 or listen_id >= logits.shape[-1]:
             return
         report: dict[int, torch.Tensor] = {}
+        applied_segments = getattr(self, "_minicpmo50_force_listen_applied_segments", None) or ()
         for row_idx, clone in clones.items():
             row = logits[row_idx]
             masked = int(torch.isneginf(row).sum().item()) == row.numel() - 1 and float(row[listen_id].item()) == 0.0
             if masked:
+                if row_idx in silent_window_segments and silent_window_segments[row_idx] in applied_segments:
+                    # lhy just forced listen on idle silence. In the B800
+                    # decision window the model must be able to answer after
+                    # the user stops. Its native unit-head gate runs next.
+                    row.copy_(clone[0])
+                    if not getattr(self, "_verl_logged_b800_idle_listen", False):
+                        logger.info("[b800-prefill] restored live silence sampling request=%s seq=%s",
+                                    *silent_window_segments[row_idx])
+                        self._verl_logged_b800_idle_listen = True
+                    continue
                 report[row_idx] = clone
         setattr(self, report_attr, report)
 

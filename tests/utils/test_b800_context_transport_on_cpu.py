@@ -155,6 +155,58 @@ def test_protocol_gate_before_nucleus(modules, head_probs, expected):
     assert emitted == 1 and model._verl_context_drawn[0] is expected
 
 
+def test_lhy_idle_silence_allows_a_real_sample_in_the_reward_window(modules):
+    buf, worker = modules
+    listen, speak = 1, 2
+    ids = {"unit_token_id": 3, "listen_token_id": listen, "speak_token_id": speak}
+    record(buf, "live", 2, False, 0, 0, 1, [3], 0)
+    live = dict(scheme01_context_prefill=True, is_speech=False, force_listen=False, final=False)
+    payloads = [live, dict(live, force_listen=True), dict(live, final=True),
+                {"is_speech": False}, dict(live, is_speech=True), live, live]
+    rows = [SimpleNamespace(row_idx=i, payload=p, request_id="request-live" if i == 0 else str(i), seq=2)
+            for i, p in enumerate(payloads)]
+    model = SimpleNamespace(model_stage="llm", _minicpmo50_native_duplex_token_ids=lambda: ids,
+                            _minicpmo50_native_duplex_prompt_rows=lambda *a, **kw: [True],
+                            _minicpmo50_force_listen_applied_segments=None)
+    metadata = SimpleNamespace(max_num_logprobs=None, logprob_token_ids={})
+    before = torch.tensor([0., 2., 1., -3.]).repeat(len(rows), 1)
+    logits = before.clone()
+
+    def prepare_native(model, values, metadata, rows):
+        applied = model._minicpmo50_force_listen_applied_segments = set()
+        for row in rows:
+            if row.payload["is_speech"]:
+                continue
+            values[row.row_idx] = -torch.inf
+            values[row.row_idx, listen] = 0.
+            # Row 5 simulates a mask from another source. Row 6 has no
+            # local receipt, as on a TP rank that only participates in inference.
+            if row.row_idx != 5:
+                applied.add((row.request_id, row.seq))
+
+    prepare = worker._wrap_prepare_duplex_sampling(prepare_native, prefix="minicpmo50")
+    prepare(model, logits, metadata, rows)
+    torch.testing.assert_close(logits[[0, 4, 6]], before[[0, 4, 6]])
+    assert set(model._verl_minicpmo50_force_listen_report_logits) == {1, 2, 3, 5}
+    assert (logits[[1, 2, 3, 5]].isfinite().sum(1) == 1).all()
+
+    def native_draw(model, values, metadata, *, row_idx, token_ids):
+        head_logits = values.clone()
+        head_logits[:, [0, 3]] = -torch.inf
+        torch.multinomial(head_logits.softmax(-1), 1)  # lhy boundary pass
+        return int(torch.multinomial(torch.tensor([0., 1., 0., 0.]), 1).item())  # top-p keeps listen
+
+    sample_row = worker._patch_context_policy_draw(native_draw)
+    def native_sampler(model, values, metadata, **kwargs):
+        sampled = sample_row(model, values[:1], metadata, row_idx=0, token_ids=ids)
+        return SimpleNamespace(sampled_token_ids=torch.tensor([[sampled]]))
+
+    worker._patch_50_sampler(native_sampler)(model, logits[:1], metadata)
+    receipt = buf.b800_take_context_inputs(None, "live", 0, 1)["appends"][0]
+    assert receipt["sampled_ids"] == [listen] and receipt["sampled_trainable"] == [True]
+    assert receipt["sampled_log_probs"] == pytest.approx([(before[0] / 0.5).log_softmax(-1)[listen].item()])
+
+
 def test_online_stop_sees_worker_eos_when_http_has_only_boundary(modules, monkeypatch):
     buf, _ = modules
     stubs = {
