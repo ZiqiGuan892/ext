@@ -57,6 +57,10 @@ def record_slice(duplex, request_id, offset, prompt_length, ids_tensor, embeds, 
         append = appends.setdefault(seq, {"header": header, "parts": {}, "samples": [], "bytes": 0})
         if append["header"] != header:
             raise ValueError(f"lhy context {sid}/{seq}: append identity changed")
+        # The runner can call its sampler on an intermediate chunk and discard
+        # that row. Only a complete prompt (or its subsequent decode) has an
+        # output token that belongs to this trajectory.
+        append["prompt_complete"] = offset + len(ids) == prompt_length
         previous = append["parts"].get(offset)
         if previous is not None:
             if previous != part:
@@ -92,10 +96,12 @@ def active_native_sessions():
 
 
 def record_sample(sid, seq, token, logp, forced):
-    if not math.isfinite(logp):
-        raise ValueError(f"lhy context {sid}/{seq} returned nonfinite raw model logprob for token {token}")
     with _lock:
         append = _sessions[sid][seq]
+        if not append["prompt_complete"]:
+            return
+        if not math.isfinite(logp):
+            raise ValueError(f"lhy context {sid}/{seq} returned nonfinite raw model logprob for token {token}")
         append["samples"].append((token, logp, not forced and not append["header"][4] and append["header"][1] == "live"))
 
 

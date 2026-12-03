@@ -975,22 +975,41 @@ def _patch_50_sampler(original, __patch_signature__=None):
 class _NativePolicyDraw(TorchFunctionMode):
     """Observe native vocabulary draws in this row/thread without advancing its RNG."""
 
-    def __init__(self, vocab_size):
+    def __init__(self, vocab_size, token_ids):
         super().__init__()
         self.vocab_size = vocab_size
+        self.listen = token_ids.get("listen_token_id", -1)
+        self.speak = token_ids.get("speak_token_id", -1)
         self.choice = None
         self.has_alternative = None
+        self.open_gate = None
+        self.draws = 0
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         output = func(*args, **(kwargs or {}))
         if func in (torch.multinomial, torch.argmax) and args and args[0].numel() == self.vocab_size:
             if output.numel() == 1:
-                # A two-pass sampler takes its boundary draw first. A later body
-                # draw supersedes it. Deterministic latch returns execute neither.
-                self.choice = output
-                legal = args[0] > 0 if func is torch.multinomial else torch.isfinite(args[0])
-                self.has_alternative = legal.sum() > 1
+                self.draws += 1
+                self.choice = output if func is torch.multinomial else None
+                if self.choice is not None:
+                    legal = args[0].reshape(-1) > 0
+                    count = legal.sum()
+                    self.has_alternative = count > 1
+                    if (self.draws == 1 and self.listen != self.speak
+                            and 0 <= self.listen < self.vocab_size and 0 <= self.speak < self.vocab_size):
+                        # lhy's first pass sees the protocol gate before top-p.
+                        self.open_gate = (count == 2) & legal[self.listen] & legal[self.speak]
         return output
+
+    def sampled_emission(self, emitted):
+        if self.choice is None or int(self.choice.item()) != emitted:
+            return False
+        eligible = self.has_alternative
+        if self.draws == 2 and self.open_gate is not None and emitted in (self.listen, self.speak):
+            # A nucleus narrowed to one token is still a model decision when
+            # the unit-head protocol allowed both listen and speak.
+            eligible = eligible | self.open_gate
+        return bool(eligible.item())
 
 
 @idempotent_patch(
@@ -1005,12 +1024,10 @@ def _patch_context_policy_draw(original, __patch_signature__=None):
     def sample_row(self, logits, sampling_metadata, *, row_idx, token_ids):
         if row_idx not in getattr(self, "_verl_context_sampling_rows", {}):
             return original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
-        trace = _NativePolicyDraw(logits.shape[-1])
+        trace = _NativePolicyDraw(logits.shape[-1], token_ids)
         with trace:
             emitted = original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
-        self._verl_context_drawn[row_idx] = (
-            trace.choice is not None and int(trace.choice.item()) == int(emitted) and bool(trace.has_alternative.item())
-        )
+        self._verl_context_drawn[row_idx] = trace.sampled_emission(int(emitted))
         return emitted
 
     return sample_row

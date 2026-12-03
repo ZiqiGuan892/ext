@@ -326,7 +326,15 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
             raise ValueError(f"lhy seq={seq}: KV offset {offset} outside [{computed_end}, {len(sequence)}]")
         overlap = len(sequence) - offset
         if overlap > 1:
-            raise ValueError(f"lhy seq={seq}: scheduler rewound {overlap} tokens; cannot replay a single trajectory")
+            if boundary is not None:
+                raise ValueError(f"lhy seq={seq}: scheduler rewound {overlap} tokens after the policy window opened")
+            # The scheduler replaced provisional outputs from history or the
+            # forced live prefix. They lie beyond the last prefill and carry
+            # no policy targets. Replay the actual scheduled input at offset.
+            del sequence[offset:]
+            del mask[offset:]
+            del logps[offset:]
+            overlap = 0
         if overlap and sequence[offset] != ids[0]:
             if mask[offset]:
                 # PPO scores the preceding draw. The actor consumes the new

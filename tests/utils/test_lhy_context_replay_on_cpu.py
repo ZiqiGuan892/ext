@@ -55,6 +55,15 @@ def test_repoll_and_refeed_preserve_sampled_logits_once():
     assert row.context_refeeds == []
 
 
+def test_prior_provisional_tokens_replaced_at_native_seq2_offset():
+    p = packet()
+    prior = p["appends"][0]
+    prior.update(sampled_ids=[41, 42], sampled_log_probs=[-.5, -.25], sampled_trainable=[False, False])
+    aligned = assemble(p)
+    assert aligned == assemble(packet())
+    assert not {41, 42}.intersection(aligned.prompt_ids + aligned.response_ids)
+
+
 @pytest.mark.parametrize("change", ["drop_probability", "rewind_two", "gap", "swapped_seq"])
 def test_reject_unreplayable_trajectory(change):
     p = packet()

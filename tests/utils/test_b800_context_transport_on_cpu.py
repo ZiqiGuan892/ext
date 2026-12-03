@@ -1,0 +1,224 @@
+"""Test scheduler slice capture and per-row sampled logprobs without starting vLLM."""
+
+import importlib
+import asyncio
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+
+EXT = Path(__file__).resolve().parents[2] / "verl_omni_ext"
+
+
+@pytest.fixture
+def modules():
+    with patch.dict(sys.modules):
+        for name in list(sys.modules):
+            if name == "verl_omni_ext" or name.startswith("verl_omni_ext."):
+                del sys.modules[name]
+        for part in ("", "features", "features.fullduplex", "features.fullduplex.rollout"):
+            name = "verl_omni_ext" + ("." + part if part else "")
+            package = ModuleType(name)
+            package.__path__ = [str(EXT.joinpath(*part.split(".")))]
+            sys.modules[name] = package
+        patchkit = ModuleType("verl_omni_ext._patchkit")
+        patchkit.idempotent_patch = lambda **opts: lambda fn: fn
+        sys.modules[patchkit.__name__] = patchkit
+        yield (importlib.import_module("verl_omni_ext.features.fullduplex.context_worker_buffer"),
+               importlib.import_module("verl_omni_ext.features.fullduplex.rollout.vllm_omni_worker_patch"))
+
+
+def record(buffer, sid, seq, prior, index, offset, plen, ids, base):
+    header = {"session_id": sid, "seq": seq, "runtime_config": {"scheme01_actor_temperature": 0.5},
+              "payload": {"prior_unit": prior, ("prior_unit_index" if prior else "scheme01_unit_index"): index}}
+    tensor = torch.arange(base, base + len(ids) * 3).to(torch.bfloat16).reshape(-1, 3)
+    full_ids = [0] * offset + ids + [0] * (plen - offset - len(ids))
+    buffer.record_slice(header, "request-" + sid, offset, plen, torch.tensor(ids), tensor, full_ids, 9)
+    return tensor
+
+
+def test_collect_prior_live_partial_chunks_and_release(modules):
+    buf, _ = modules
+    record(buf, "a", 1, True, 0, 0, 1, [88], 0)
+    a = record(buf, "a", 2, False, 0, 1, 6, [10, 9, 9], 10)
+    buf.record_sample("a", 2, 42, -0.5, False)  # runner discards an intermediate prefill output
+    b = record(buf, "a", 2, False, 0, 4, 6, [9, 11], 20)
+    record(buf, "a", 2, False, 0, 4, 6, [9, 11], 20)  # repeated scheduled slice
+    buf.record_sample("a", 2, 7, -0.8, False)
+    assert buf.b800_context_live_tokens(None, "a", 0) == {"sampled_ids": [7], "prompt_length": 6}
+    packet = buf.b800_take_context_inputs(None, "a", 1, 1)
+    assert packet["shape"] == [3, 3]
+    assert packet["bf16"] == torch.cat([a[1:], b[:1]]).view(torch.uint16).numpy().tobytes()
+    prior, live = packet["appends"]
+    assert prior["audio_spans"] == []
+    assert (live["seq"], live["offset"], live["prefill_lengths"], live["audio_spans"]) == (2, 1, [3, 2], [[1, 4]])
+    assert live["sampled_ids"] == [7] and live["sampled_trainable"] == [True]
+    assert buf.sampling_owner("request-a", 2) is None and buf._pending_bytes == 0
+
+
+def test_reject_conflicting_prefill_and_incomplete_transfer(modules):
+    buf, _ = modules
+    record(buf, "b", 7, False, 0, 0, 5, [9, 9], 0)
+    with pytest.raises(ValueError, match="conflicting repeated"):
+        record(buf, "b", 7, False, 0, 0, 5, [9, 9], 20)
+    with pytest.raises(ValueError, match="incomplete"):
+        buf.b800_take_context_inputs(None, "b", 0, 1)
+    buf.discard("b")
+    assert not buf._sessions and not buf._requests and buf._pending_bytes == 0
+
+
+def test_scheduled_preprocess_uses_actual_runner_tensor_without_disk(modules, tmp_path, monkeypatch):
+    buf, worker = modules
+    monkeypatch.setenv("HUANYU_ENGINE_EMBED_CACHE_DIR", str(tmp_path))
+    helper = SimpleNamespace(sessions={("e", 0): object()}, _audio_embedding_placeholder_token_id=lambda: 9)
+    model = SimpleNamespace(_duplex_data_plane_helper=lambda: helper, _minicpmo50_duplex_tp0=lambda: True)
+    duplex = {"data_plane": True, "session_id": "e", "seq": 1, "payload": {"prior_unit": True, "prior_unit_index": 0},
+              "runtime_config": {"scheme01_context_prefill": True, "scheme01_actor_temperature": 0.7}}
+    ids = torch.tensor([8, 9, 7])
+    embeds = torch.arange(12).to(torch.bfloat16).reshape(3, 4)
+    def native(model, placeholders, input_embeds=None, **kwargs):
+        if kwargs["duplex_token_offset"] >= kwargs["duplex_prompt_len"]:
+            return None
+        return ids, embeds, {"duplex": {"prefill_success": True, "duplex_prompt_token_ids": [0, *ids.tolist()]}}
+    pre = worker._patch_50_duplex_input_snapshot(native)
+    for offset in (1, 4):
+        pre(model, torch.zeros_like(ids), request_id="req-e", duplex=duplex, duplex_token_offset=offset, duplex_prompt_len=4)
+    packet = buf.b800_take_context_inputs(None, "e", 1, 0)
+    assert packet["appends"][0]["input_ids"] == ids.tolist()
+    assert packet["bf16"] == embeds[1:2].view(torch.uint16).numpy().tobytes()
+    assert not list(tmp_path.iterdir())
+    buf.discard("e")
+    assert helper.sessions == {}
+
+
+def test_sampler_reports_pre_gate_logits_at_actor_temperature(modules):
+    buf, worker = modules
+    record(buf, "c", 3, False, 0, 0, 3, [10, 9, 11], 0)
+    model = SimpleNamespace(model_stage="llm", _minicpmo50_native_duplex_token_ids=lambda: {
+        "unit_token_id": 10, "listen_token_id": 2},
+        _minicpmo50_native_duplex_prompt_rows=lambda *args, **kw: [True])
+    logits = torch.tensor([[1.5, -0.5, 0.25]])
+    expected = torch.log_softmax(logits / 0.5, -1)[0, 2].item()
+    def mask(self, values, metadata, rows):
+        values.fill_(-torch.inf)
+        values[0, 2] = 0.
+    prepare = worker._wrap_prepare_duplex_sampling(mask, prefix="minicpmo50")
+    rows = [SimpleNamespace(request_id="request-c", seq=3, row_idx=0)]
+    metadata = SimpleNamespace(max_num_logprobs=None, logprob_token_ids={})
+    prepare(model, logits, metadata, rows)
+    sample_row = worker._patch_context_policy_draw(lambda *a, **kw: 2)  # native force-listen shortcut
+    def native(model, values, metadata, **kwargs):
+        emitted = sample_row(model, values[0:1], metadata, row_idx=0, token_ids={})
+        return SimpleNamespace(sampled_token_ids=torch.tensor([[emitted]]))
+    sample = worker._patch_50_sampler(native)
+    sample(model, logits, metadata)
+    row = buf.b800_take_context_inputs(None, "c", 0, 1)["appends"][0]
+    assert row["sampled_log_probs"] == pytest.approx([expected])
+    assert row["sampled_trainable"] == [False]
+
+
+@pytest.mark.parametrize("path,trainable", [("sampled", True), ("latched", False), ("projected", False), ("greedy", False)])
+def test_policy_draw_ownership(modules, path, trainable):
+    _, worker = modules
+    model = SimpleNamespace(_verl_context_sampling_rows={0: "context"}, _verl_context_drawn={})
+    def native(model, values, metadata, **kw):
+        if path == "latched":
+            return 1
+        if path == "projected":
+            drawn = int(torch.multinomial(values, 1).item())
+            return (drawn + 1) % values.numel()
+        if path == "greedy":
+            return int(torch.argmax(values).item())
+        torch.multinomial(values, 1)
+        return int(torch.multinomial(values, 1).item())
+    sample = worker._patch_context_policy_draw(native)
+    sample(model, torch.tensor([[2., 1., 3.]]), None, row_idx=0, token_ids={})
+    assert model._verl_context_drawn[0] is trainable
+
+
+@pytest.mark.parametrize("head_probs,expected", [
+    ([0., .98, .02, 0.], True),   # open listen/speak gate, nucleus retains listen
+    ([0., 1., 0., 0.], False),    # VAD gate allows only listen
+])
+def test_protocol_gate_before_nucleus(modules, head_probs, expected):
+    _, worker = modules
+    model = SimpleNamespace(_verl_context_sampling_rows={0: "context"}, _verl_context_drawn={})
+    def native(model, values, metadata, **kw):
+        torch.multinomial(torch.tensor(head_probs), 1)
+        return int(torch.multinomial(torch.tensor([0., 1., 0., 0.]), 1).item())
+    sample = worker._patch_context_policy_draw(native)
+    emitted = sample(model, torch.zeros(1, 4), None, row_idx=0, token_ids={"listen_token_id": 1, "speak_token_id": 2})
+    assert emitted == 1 and model._verl_context_drawn[0] is expected
+
+
+def test_online_stop_sees_worker_eos_when_http_has_only_boundary(modules, monkeypatch):
+    buf, _ = modules
+    stubs = {
+        "vllm_omni.experimental.fullduplex.engine.messages": {"DuplexFence": object},
+        "vllm_omni.experimental.fullduplex.output": {"get_duplex_output_decision": lambda output: None},
+        "vllm_omni.experimental.fullduplex.request_client": {"DuplexRequestClient": SimpleNamespace(
+            request_info=lambda response: (response["request_id"], None))},
+        "vllm_omni.outputs": {"OmniRequestOutput": object},
+    }
+    for name, attrs in stubs.items():
+        module = ModuleType(name)
+        module.__dict__.update(attrs)
+        sys.modules[name] = module
+    driver_module = importlib.import_module("verl_omni_ext.features.fullduplex.rollout.driver")
+    class Engine:
+        async def open_duplex_session_async(self, sid, **kwargs):
+            pass
+
+        async def close_duplex_session_async(self, sid, **kwargs):
+            pass
+
+        async def append_duplex_input_async(self, sid, *, payload, **kwargs):
+            self.prior = payload.get("prior_unit", False)
+            self.sent = False
+            record(buf, sid, 1 if self.prior else 2, self.prior, 0,
+                   0 if self.prior else 2, 2 if self.prior else 4, [8, 9], 0)
+            if not self.prior:
+                assert payload["force_listen"] is False
+                for sampled in [4, 7, 6]:   # speak, turn_eos, chunk_eos
+                    buf.record_sample(sid, 2, sampled, -0.5, False)
+            return {"request_id": "request-" + sid}
+
+        async def collect_duplex_data_plane_outputs_async(self, request_id, **kwargs):
+            # Only the final boundary reaches this HTTP channel. In particular it
+            # never exposes turn_eos to a driver relying on the cumulative list.
+            if self.sent:
+                return []
+            self.sent = True
+            completion = SimpleNamespace(token_ids=[3] if self.prior else [6], text="", finish_reason="stop")
+            return [SimpleNamespace(outputs=[completion], multimodal_output={
+                "duplex_native_decision": "listen" if self.prior else "speak"})]
+
+        async def collective_rpc(self, method, *, kwargs, timeout):
+            if method == "b800_discard_inputs":
+                buf.discard(kwargs["session_id"])
+                return [[]]
+            return [[getattr(buf, method)(None, **kwargs), None]]
+
+    driver = driver_module.DuplexSessionDriver(
+        Engine(), session_id="d", fence=SimpleNamespace(epoch=1), input_sample_rate_hz=16000,
+        silence_rms=0.01, collect_poll_timeout_s=0.1, max_empty_polls=1,
+        decision_token_ids={"listen_token_id": 3, "speak_token_id": 4, "chunk_eos_token_id": 6, "turn_eos_token_id": 7},
+        runtime_config={"scheme01_context_prefill": True, "scheme01_input_transport": "tq",
+                        "duplex_prior_unit_count": 1, "duplex_stage_sampling_params": {"0": {"stop_token_ids": [3, 6]}}},
+    )
+    async def exercise():
+        await driver.open()
+        assert await driver.pump_prior_units() == 1
+        assert driver.response_ids == []
+        row = await driver.feed_unit(b"", is_speech=False, scheme01_unit=SimpleNamespace(
+            index=0, valid_samples=1, segment_end=False, eof=False, lookahead=torch.empty(0).numpy()))
+        assert row.token_ids == [4, 7, 6] and row.decision == "speak"
+        packet = await driver.collect_context_inputs()
+        assert packet["appends"][1]["sampled_ids"] == row.token_ids
+        await driver.close()
+        assert driver.result().log_probs == [-0.5] * 3
+    asyncio.run(exercise())

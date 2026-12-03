@@ -653,6 +653,9 @@ class DuplexStrategy(ARStrategy):
                 scheme01_context_prefill=True,
                 scheme01_input_transport="tq",
                 scheme01_actor_temperature=float(self.server.config.temperature),
+                # b02 requires the speak action in the native sampled output.
+                # In lhy, a head injected into prefill is only an input.
+                duplex_speak_head_inject=False,
             )
         if b800:
             if input_sample_rate_hz != scheme01_audio.SAMPLE_RATE or duplex.unit_ms != scheme01_audio.UNIT_MS:
