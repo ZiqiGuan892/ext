@@ -1,5 +1,6 @@
 """Audio available at each B800 decision, following share's stream_window."""
 
+import os
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -12,6 +13,13 @@ UNIT_SAMPLES = SAMPLE_RATE * UNIT_MS // 1000
 LOOKAHEAD_MS = 80
 UNITS_PER_SEGMENT = 30_000 // UNIT_MS
 INPUT_SCHEMA = "huanyu_scheme01_input_v1"
+
+
+def input_transport():
+    mode = os.environ.get("B800_INPUT_TRANSPORT", "file")
+    if mode not in {"file", "tq"}:
+        raise ValueError(f"Unknown B800_INPUT_TRANSPORT={mode!r}; expected file or tq")
+    return mode
 
 
 def uses_share_audio(meta):

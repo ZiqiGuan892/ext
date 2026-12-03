@@ -1,134 +1,148 @@
-"""Context-prefill variant of the B800 dataset.
-
-Kept separate from ``b800_dataset.py`` so the original B800 class stays
-untouched.  The original class remains the full-waveform path; this subclass
-adds the prior-turn / live-slice projection on top of it.
-"""
+"""B800 context prefill with a real, live causal prefix for the existing b02 scorer."""
 from __future__ import annotations
 
-import hashlib
 import math
 from copy import deepcopy
+from decimal import Decimal
 
 import numpy as np
 
 from verl_omni_ext.data.duplex_rollout_dataset import _waveform_fingerprint
-
 from .b800_dataset import Scheme01B800Dataset
 
-_SAMPLE_RATE = 16_000
-_UNIT_SAMPLES = 15_360  # 960 ms at 16 kHz
+RATE = 16_000
+UNIT_MS = 960
+UNIT_SAMPLES = 15_360
+LOOKAHEAD_MS = 80
+
+
+def live_window(opportunity):
+    """Return original-grid offset and live units ending no later than the target onset."""
+    utterance_ms = float(opportunity["start_ms"])
+    annotation = opportunity.get("event_annotation") or {}
+    onset_ms = float(annotation["start"]) * 1000 if "start" in annotation else utterance_ms
+    original_prefix = math.floor((onset_ms - LOOKAHEAD_MS) / UNIT_MS)
+    if not 0 <= utterance_ms <= opportunity["end_ms"] or original_prefix < 1:
+        raise ValueError("B800/b02 requires at least one genuine causal prefix unit before the target")
+    # Keep the entire target utterance (semantic events can start mid-utterance).
+    # One genuine live prefix unit supplies the HTTP scorer's required prefix.
+    offset_units = min(int(utterance_ms // UNIT_MS), original_prefix - 1)
+    offset_ms = offset_units * UNIT_MS
+    prefix = original_prefix - offset_units
+    if "start" in annotation:
+        live_onset = _shift(annotation["start"], offset_ms / 1000) * 1000
+    else:
+        live_onset = _shift(utterance_ms, offset_ms)
+    if prefix * UNIT_MS + (0 if prefix % 31 == 0 else LOOKAHEAD_MS) > live_onset:
+        prefix -= 1
+    if prefix < 1:
+        raise ValueError("target has no complete causal prefix before the live event")
+    return offset_ms, prefix
+
+
+def _shift(value, offset):
+    # Source timings are decimal JSON seconds. Binary cancellation can make an
+    # exactly 1040 ms event appear before its first 1040 ms decision in b02.
+    return float(Decimal(str(value)) - Decimal(str(offset)))
+
+
+def _shift_fields(record, keys, offset):
+    for key in keys:
+        if record.get(key) is not None:
+            record[key] = _shift(record[key], offset)
+
+
+def _shift_annotation(annotation, offset_s):
+    _shift_fields(annotation, ("start", "end", "semantic_complete_at_s"), offset_s)
+
+
+def reward_ground_truth(gt, offset_ms, live_prefix):
+    """Translate the working scoring copy; source labels/provenance remain archival."""
+    local = deepcopy(gt)
+    offset_s = offset_ms / 1000
+    for op in local["opportunities"]:
+        _shift_fields(op, ("start_ms", "end_ms"), offset_ms)
+        _shift_annotation(op.get("event_annotation") or {}, offset_s)
+    for message in local.get("original_messages", []):
+        _shift_fields(message, ("start", "end", "start_time", "end_time"), offset_s)
+        for segment in message.get("segments") or []:
+            _shift_fields(segment, ("start", "end", "start_time", "end_time"), offset_s)
+    for event in local.get("original_events", []):
+        _shift_annotation(event, offset_s)
+    target = local.get("target") or {}
+    _shift_fields(target, ("event_start_ms", "target_complete_ms"), offset_ms)
+    if "resume_unit" in target:
+        target["resume_unit"] = live_prefix
+    _shift_annotation(target.get("original") or {}, offset_s)
+    return local
+
+
+def prior_turns(spans, full, stop_sample):
+    """As in lhy's context dataset, pair each assistant text with the preceding user audio."""
+    turns = []
+    pending = None
+    for span in spans:
+        role = span["role"]
+        if role not in ("user", "assistant"):
+            raise ValueError(f"unsupported B800 prior role {role!r}")
+        start = round(span["start_time"] * RATE)
+        end = round(span["end_time"] * RATE)
+        if not 0 <= start < end <= len(full):
+            raise ValueError(f"invalid B800 prior span [{start}, {end})")
+        if start >= stop_sample:
+            continue
+        if role == "user":
+            if pending is not None:
+                turns.append({"role": "user", "audio": pending})
+            pending = full[start:min(end, stop_sample)]
+        elif end <= stop_sample:
+            # No character timestamps at this new cut. Only completed text is
+            # demonstrably in history; forwarding a whole crossing span leaks ahead.
+            turn = {"role": "assistant", "text": span["text"]}
+            if pending is not None:
+                turn["audio"], pending = pending, None
+            turns.append(turn)
+    if pending is not None:
+        turns.append({"role": "user", "audio": pending})
+    return turns
 
 
 class Scheme01B800ContextDataset(Scheme01B800Dataset):
-    """B800 full-waveform path plus optional context-prefill projection.
-
-    A source case is context-prefill when it carries ``prior_turn_spans``
-    (possibly empty) or ``context_prefill: true``.  The legacy path continues
-    to send the full waveform; the context path sends only the live slice,
-    carries ``prior_turns`` and uses target-relative clocks.
-    """
-
-    @staticmethod
-    def _is_context_prefill(case) -> bool:
-        return bool(case.get("context_prefill")) or "prior_turn_spans" in case
+    """Select with data.custom_cls, for converted B800 train or validation manifests."""
 
     def __getitem__(self, index):
-        event = self.get_event(index)
-        case = event["scheme01_input"]["case"]
-        if self._is_context_prefill(case):
-            return self._context_prefill_item(index, event, case)
-        return super().__getitem__(index)
-
-    def _context_prefill_item(self, index, event, case):
-        """Context prefill: prior turns + live waveform from the target start."""
         row = super().__getitem__(index)
-        meta = row["duplex_meta"]
-        full = np.asarray(row["raw_prompt"][-1]["content"][0]["audio"], dtype=np.float32)
-        full = np.ascontiguousarray(full.reshape(-1))
-
-        prior_turns = []
-        pending_user_audio = None
-
-        def _span_audio(span):
-            start = int(round(float(span["start_time"]) * _SAMPLE_RATE))
-            end = int(round(float(span["end_time"]) * _SAMPLE_RATE))
-            if not (0 <= start < end <= len(full)):
-                raise ValueError(f"prior span outside episode: {span}")
-            return np.ascontiguousarray(full[start:end], dtype=np.float32)
-
-        for span in case.get("prior_turn_spans") or []:
-            role = str(span.get("role") or "")
-            if role not in ("user", "assistant"):
-                raise ValueError(f"unsupported prior role: {role!r}")
-            if role == "user":
-                # 一个 unit 的音频来自 user；先挂起，等紧随其后的 assistant
-                # 文本到达后合并成同一个 turn。没有 assistant 文本时再作为
-                # 纯 listen history 落盘。
-                if pending_user_audio is not None:
-                    prior_turns.append({"role": "user", "audio": pending_user_audio})
-                pending_user_audio = _span_audio(span)
-                continue
-            # assistant turn 不携带 assistant 自己的音频；它和前一 user
-            # 音频合并成一个 unit：user audio 作为输入，assistant 文本作为
-            # <|speak|> 后的文本区。assistant span 的 start/end 只是原始
-            # 会话时间，不参与训练音频切片。
-            turn = {"role": "assistant"}
-            if span.get("text"):
-                turn["text"] = str(span["text"])
-            if pending_user_audio is not None:
-                turn["audio"] = pending_user_audio
-                pending_user_audio = None
-            prior_turns.append(turn)
-        if pending_user_audio is not None:
-            prior_turns.append({"role": "user", "audio": pending_user_audio})
-
-        gt = event["gt"]
+        event = row["event"]
+        gt, case = event["gt"], event["scheme01_input"]["case"]
+        if "prior_turn_spans" not in case:
+            raise ValueError(f"{event['id']}: convert this B800 manifest to context prefill first")
         opportunity, = gt["opportunities"]
-        annotation = opportunity.get("event_annotation") or {}
-        start_ms = float(annotation.get("start", opportunity["start_ms"] / 1000.0)) * 1000.0
-        end_ms = float(annotation.get("end", opportunity["end_ms"] / 1000.0)) * 1000.0
-        start_sample = int(round(start_ms / 1000.0 * _SAMPLE_RATE))
-        if not (0 <= start_sample < len(full)):
-            raise ValueError(f"target start outside episode: {start_ms} ms")
+        offset_ms, prefix = live_window(opportunity)
+        start_sample = offset_ms * RATE // 1000
+        full = row["raw_prompt"][-1]["content"][0]["audio"]
+        if not start_sample < len(full) or opportunity["end_ms"] * RATE / 1000 > len(full) + 0.5:
+            raise ValueError(f"{event['id']}: target is outside episode PCM")
         live = np.ascontiguousarray(full[start_sample:], dtype=np.float32)
-
-        # The rollout consumes the live slice; prior audio lives in prior_turns.
+        meta = row["duplex_meta"]
+        meta["prior_turns"] = prior_turns(case["prior_turn_spans"], full, start_sample)
+        meta.pop("scheme01_input_schema")
+        meta["scheme01_context_prefill"] = True
+        meta["audio_fingerprint"] = _waveform_fingerprint(live, index)
         row["raw_prompt"][-1]["content"][0]["audio"] = live
         row["raw_prompt"].insert(0, {"role": "system", "content": self._system_prompt})
         row["data_source"] = "duplex_b800_context"
-        meta["instructions"] = self._system_prompt
-        meta["prior_turns"] = prior_turns
-        # This marker selects the full B800 audio-only validation contract. The
-        # context path drives the same window feeder without it.
-        meta.pop("scheme01_input_schema", None)
-        meta["audio_fingerprint"] = _waveform_fingerprint(live, index)
-        relative_end_ms = end_ms - start_ms
-        meta["scheme01_source"] = {
-            "sample_id": event["id"],
-            "opportunities": gt["opportunities"],
-            "evaluation": gt.get("evaluation"),
-            "target_event_id": event["scheme01_input"]["target_event_id"],
-            # Window feeder clocks are relative to the live slice.
-            "shared_prefix_units": max(
-                1,
-                int(math.ceil(relative_end_ms / (1_000 * _UNIT_SAMPLES / _SAMPLE_RATE))),
-            ),
-            "resume_unit": case["resume_unit"],
-            "kind": case["kind"],
-            "last_user_end_ms": relative_end_ms,
-            "max_observation_ms": case.get("max_observation_ms"),
-            "stop_rule": case.get("stop_rule"),
-            "pcm_sha256": case["pcm_sha256"],
-            "audio_sha256": meta["audio_fingerprint"]["sha256"],
-            "ground_truth": deepcopy(gt),
-            "unit_audio_sha256": [
-                hashlib.sha256(live[start:start + _UNIT_SAMPLES].tobytes()).hexdigest()
-                for start in range(0, len(live), _UNIT_SAMPLES)
-            ],
-            "unit_audio_sha256_scope": "live_waveform_float32_15360_samples",
-        }
+        scoring_gt = reward_ground_truth(gt, offset_ms, prefix)
+        source = meta["scheme01_source"]
+        source.update(
+            opportunities=scoring_gt["opportunities"], ground_truth=scoring_gt,
+            episode_offset_ms=offset_ms, shared_prefix_units=prefix, resume_unit=prefix,
+            last_user_end_ms=opportunity["end_ms"] - offset_ms,
+            audio_sha256=meta["audio_fingerprint"]["sha256"],
+            # The origin is on the 960 ms grid; these frozen PCM chunks are
+            # exactly the same slices the full-waveform dataset already hashed.
+            unit_audio_sha256=source["unit_audio_sha256"][start_sample // UNIT_SAMPLES:],
+            unit_audio_sha256_scope="live_waveform_float32_15360_samples",
+        )
+        if source.get("max_observation_ms") is not None:
+            source["max_observation_ms"] -= offset_ms
         return row
-
-
-__all__ = ["Scheme01B800ContextDataset"]

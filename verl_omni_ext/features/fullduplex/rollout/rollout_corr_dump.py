@@ -106,7 +106,7 @@ def _caller_site() -> str:
     return "unknown"
 
 
-def _dump_offpolicy_tensors(old_log_prob, rollout_log_prob, response_mask, batch=None) -> None:
+def _dump_offpolicy_tensors(old_log_prob, rollout_log_prob, response_mask) -> None:
     """逐 token 训练/引擎 logprob 落盘（compute_offpolicy_metrics 是全路径必经点）。
 
     这里没有 input_ids/uid/position_ids（那要靠 add_to_batch 包装），但有完整的
@@ -137,15 +137,6 @@ def _dump_offpolicy_tensors(old_log_prob, rollout_log_prob, response_mask, batch
                 "old_log_probs": [float(x) for x in old_log_prob[i].detach().cpu().tolist()],
                 "rollout_log_probs": [float(x) for x in rollout_log_prob[i].detach().cpu().tolist()],
             }
-            if batch is not None:
-                inner = getattr(batch, "batch", batch)
-                for key in ("input_ids", "responses", "response_ids", "position_ids"):
-                    tensor = inner.get(key) if hasattr(inner, "get") else None
-                    if tensor is not None and getattr(tensor, "shape", [0])[0] > i:
-                        try:
-                            row[key] = tensor[i].detach().cpu().tolist()
-                        except Exception as exc:  # noqa: BLE001 - diagnostic only
-                            row[key + "_error"] = repr(exc)
             f.write(json.dumps(row) + "\n")
     print("[rollout_corr_dump] offpolicy wrote %s caller=%s" % (path, caller))
 
@@ -207,11 +198,7 @@ def install_rollout_corr_dump_patch() -> bool:
 
         def compute_offpolicy_metrics(old_log_prob, rollout_log_prob, response_mask):
             try:
-                import inspect
-
-                caller = inspect.currentframe().f_back
-                batch = caller.f_locals.get("batch") if caller is not None else None
-                _dump_offpolicy_tensors(old_log_prob, rollout_log_prob, response_mask, batch=batch)
+                _dump_offpolicy_tensors(old_log_prob, rollout_log_prob, response_mask)
             except Exception as exc:  # 诊断 dump 永不打断训练
                 print("[rollout_corr_dump] offpolicy dump failed: %r" % (exc,))
             return original_offpolicy(old_log_prob, rollout_log_prob, response_mask)

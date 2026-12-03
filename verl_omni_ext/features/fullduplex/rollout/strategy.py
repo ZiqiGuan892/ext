@@ -63,12 +63,14 @@ from verl_omni_ext.features.fullduplex.rollout.config import (
 from verl_omni_ext.features.fullduplex.rollout.driver import (
     DuplexSessionDriver,
     _unit_input_text,
+    check_b800_worker_rpc,
 )
 from verl_omni_ext.features.fullduplex.rollout.policy import resolve_duplex_policy
 from verl_omni_ext.features.fullduplex import scheme01_audio
 from verl_omni_ext.features.fullduplex.rollout.prior_units import (
     attach_chunked_prior_units,
     coerce_prior_turns_payload,
+    normalize_prior_turns,
 )
 
 logger = logging.getLogger(__name__)
@@ -151,8 +153,6 @@ def _truncate_timeline(timeline: Any, limit: int) -> list[Any]:
             continue
         cut = copy.copy(row)
         cut.token_ids = list(row.token_ids[:remaining])
-        if getattr(row, "log_probs", None) is not None:
-            cut.log_probs = [float(v) for v in row.log_probs[:remaining]]
         cut.cumulative_token_count = used + remaining
         kept.append(cut)
         break
@@ -634,12 +634,33 @@ class DuplexStrategy(ARStrategy):
         instructions = duplex_meta.get("instructions") or duplex.instructions
         initial_user_text = duplex_meta.get("initial_user_text") or duplex.initial_user_text
         b800 = scheme01_audio.uses_share_audio(duplex_meta)
+        context_prefill = duplex_meta.get("scheme01_context_prefill") is True
+        if context_prefill:
+            if b800 or scheme01_audio.input_transport() != "tq":
+                raise ValueError("B800 context prefill requires the lhy native frontend and TQ")
+            if input_sample_rate_hz != scheme01_audio.SAMPLE_RATE or duplex.unit_ms != scheme01_audio.UNIT_MS:
+                raise ValueError("B800 context prefill expects the native 16 kHz / 960 ms grid")
+            if not duplex_meta.get("scheme01_cache_id"):
+                raise ValueError("B800 context prefill request is missing its trajectory ID")
+            if duplex_meta.get("ref_audio") is not None or duplex_meta.get("video_frames"):
+                raise ValueError("B800 context prefill supports history and live audio only")
+            stage0_sampling_enabled = runtime_config["duplex_stage_sampling_params"]["0"]["temperature"] > 0
+            if not stage0_sampling_enabled:
+                raise ValueError("B800 context b02 requires stochastic Stage 0 sampling")
+            instructions = duplex_meta["instructions"]
+            initial_user_text = None
+            runtime_config.update(
+                scheme01_context_prefill=True,
+                scheme01_input_transport="tq",
+                scheme01_actor_temperature=float(self.server.config.temperature),
+            )
         if b800:
             if input_sample_rate_hz != scheme01_audio.SAMPLE_RATE or duplex.unit_ms != scheme01_audio.UNIT_MS:
                 raise ValueError("B800 requires 16 kHz audio and 960 ms units")
             instructions = duplex_meta["instructions"]
             initial_user_text = None
             runtime_config["scheme01_input_schema"] = scheme01_audio.INPUT_SCHEMA
+            runtime_config["scheme01_input_transport"] = scheme01_audio.input_transport()
             model_cfg = self.server.model_config
             checkpoint = getattr(model_cfg, "local_path", None) or getattr(model_cfg, "path", None)
             if not checkpoint:
@@ -690,17 +711,9 @@ class DuplexStrategy(ARStrategy):
 
         # 引擎音频 embedding 缓存的内容 key：user audio 用 dataset 已校验的指纹
         # （engine 与训练两侧同一个值），ref audio 用 agent loop 对 trim 后波形的哈希。
-        # context-prefill 路径的 agent loop 会把同一份 fingerprint 以
-        # ``waveform_sha256`` 传进来；dataset sidecar 没有 audio_fingerprint 时
-        # 也用它，否则 per-unit cache 会静默关闭。
-        waveform_sha = None
-        if isinstance(expected_audio, Mapping):
-            waveform_sha = expected_audio.get("sha256")
-        if not isinstance(waveform_sha, str) or not waveform_sha:
-            waveform_sha = duplex_meta.get("waveform_sha256")
-        if isinstance(waveform_sha, str) and waveform_sha:
+        if isinstance(expected_audio, Mapping) and isinstance(expected_audio.get("sha256"), str):
             runtime_config["duplex_waveform_sha256"] = scheme01_audio.embedding_cache_identity(
-                duplex_meta, waveform_sha
+                duplex_meta, expected_audio["sha256"]
             )
         ref_audio_sha = duplex_meta.get("ref_audio_sha256")
         if isinstance(ref_audio_sha, str) and ref_audio_sha:
@@ -730,7 +743,7 @@ class DuplexStrategy(ARStrategy):
         # 引擎 extra_body.force_listen_count（minicpmo50 runtime）按 turn 序生效。
         _scheme01_src = duplex_meta.get("scheme01_source") or {}
         _force_listen = _scheme01_src.get("shared_prefix_units")
-        if isinstance(_force_listen, int) and _force_listen > 0:
+        if not context_prefill and isinstance(_force_listen, int) and _force_listen > 0:
             # 实测错位：engine 的 turn_seq 1-based 且首个 context append 占号，
             # force_listen_count=6 实际只覆盖 unit 0-3（覆盖 unit 数 = count-2）。
             # 补偿 +2 使覆盖恢复到 unit 0..prefix-1（用户 utterance 全程）。
@@ -739,21 +752,29 @@ class DuplexStrategy(ARStrategy):
         if initial_user_text:
             runtime_config["initial_user_text"] = initial_user_text
         # chunk context prefill：数据集可携带上一轮上下文，两种形态互斥——
-        #   * ``duplex_meta["prior_turns"]``：**已归一化**的 wire payload（每
-        #     turn ``{role, audio_data: base64 pcm_f32le, audio_samples,
-        #     text?, text_start_s?, text_end_s?}``）。归一化全部发生在 agent
-        #     loop（唯一的归一化点），引擎注入与训练 prompt 是同一段字节；
-        #     本层只做 wire 形态校验并直通（``coerce_prior_turns_payload``），
-        #     raw audio 条目在这里是契约违约，直接 raise。
+        #   * ``duplex_meta["prior_turns"]``：穿插历史 turns（每 turn
+        #     ``{role, audio?, text?}``）。audio 接受任意波形 item（np 数组 /
+        #     dict{data|array|audio, sample_rate} / list），本层归一化 16k
+        #     单声道 f32 + base64；assistant turn 可同时带音频与文本——
+        #     chunked 计划把文本按 1 s unit 分派，每个 append = 音频 embeds
+        #     + 该 unit 的文本区（纯语音 unit 无文本区、纯文本 turn 单
+        #     append），即官方的「纯语音 / 文本+语音 / 纯文本」三种 append
+        #     形态；user turn 带音频时忽略 text（官方 wire 语义）。
         #   * ``duplex_meta["prior_text_chunks"]``：上一轮模型输出文本
         #     ``list[list]``（外层 = chunk 序列、内层 = 该 chunk 文本片段），
-        #     agent loop 会先转成 wire payload；此处仅兜底直接调用方。
-        # wire payload 锁 prior-unit 预算并钉进 runtime_config，driver 开会话
-        # 后在 live 流之前逐条 pump（见 ``attach_chunked_prior_units`` /
-        # ``driver.pump_prior_units``）。启用 chunked 时不再走一次性首 append
-        # context 预留。
-        prior_turns_payload = coerce_prior_turns_payload(duplex_meta.get("prior_turns"))
-        if not prior_turns_payload:
+        #     归一成单条 assistant 文本 turn。
+        # 归一化成 ``prior_turns_payload`` 后锁 prior-unit 预算并钉进
+        # runtime_config，driver 开会话后在 live 流之前逐条 pump（见
+        # ``attach_chunked_prior_units`` / ``driver.pump_prior_units``）。启用
+        # chunked 时不再走一次性首 append context 预留。
+        raw_prior_turns = duplex_meta.get("prior_turns")
+        if raw_prior_turns:
+            prior_turns_payload = normalize_prior_turns(
+                raw_prior_turns,
+                # 历史音频统一到 16 kHz。每个 prior unit 的长度由部署引擎的 policy 决定。
+                lambda item: self._normalize_utterance(item, _DEFAULT_INPUT_SAMPLE_RATE_HZ),
+            )
+        else:
             prior_turns_payload = coerce_prior_turns_payload(duplex_meta.get("prior_text_chunks"))
         if b800:
             runtime_config["duplex_first_append_context_tokens"] = len(runtime_config["scheme01_prefix_ids"])
@@ -764,6 +785,7 @@ class DuplexStrategy(ARStrategy):
                 instructions,
                 initial_user_text,
                 prior_turns_payload,
+                unit_state_wrap=duplex_meta.get("prior_unit_state_wrap") is True,
             )
         else:
             # 必须在参考音频和首句用户输入都挂好之后跑：预留量要等于 worker 实际
@@ -790,14 +812,17 @@ class DuplexStrategy(ARStrategy):
                 "decision_token_ids": self._decision_token_ids(),
             }
         }
-        if b800:
+        if b800 or context_prefill:
             prompt["duplex"]["scheme01_source"] = duplex_meta["scheme01_source"]
         if video_frames_by_unit:
             prompt["duplex"]["video_frames_by_unit"] = video_frames_by_unit
         # params 是 preprocess -> process_output 的往返通道（strategy_base 原样
         # 透传）：reply_meta builder 需要 sidecar（default 的 qa / duplex_audio
         # 的 scheme01_source）。此前恒 None，builder 只能靠 mock 输入。
-        return prompt, types.SimpleNamespace(duplex_meta=dict(duplex_meta))
+        params = types.SimpleNamespace(duplex_meta=dict(duplex_meta))
+        if context_prefill:
+            params.stage0_sampling_enabled = stage0_sampling_enabled
+        return prompt, params
 
     async def run_generation(
         self,
@@ -848,7 +873,17 @@ class DuplexStrategy(ARStrategy):
         if os.environ.get("DUPLEX_STREAMING_ASSEMBLY", "0") == "1" and streaming_limit > 0:
             max_units = min(max_units, streaming_limit) if max_units > 0 else streaming_limit
         try:
-            # 放在 try 里：open 失败时引擎侧可能已经建了 session，也必须拆掉。
+            if (runtime_config or {}).get("scheme01_input_transport") == "tq":
+                server = self.server
+                probe = getattr(server, "_b800_transport_probe", None)
+                if probe is None:
+                    probe = server._b800_transport_probe = asyncio.create_task(check_b800_worker_rpc(server.engine))
+                try:
+                    await asyncio.shield(probe)
+                except Exception:
+                    if server._b800_transport_probe is probe:
+                        server._b800_transport_probe = None
+                    raise
             await driver.open()
             # chunk context prefill：如果本样本带上一轮模型输出文本
             # （runtime_config 已锁 prior-unit 预算），open 后、live 流前先把
@@ -858,6 +893,10 @@ class DuplexStrategy(ARStrategy):
                 await driver.pump_prior_units()
             if "scheme01_source" in spec:
                 await self._feed_scheme01_window(driver, spec, max_units, response_length)
+                if runtime_config.get("scheme01_context_prefill"):
+                    driver.context_inputs = await driver.collect_context_inputs()
+                else:
+                    await driver.collect_scheme01_inputs()
                 return driver
             # 一条不切段的流：整段音频按 unit 逐个 append，与 demo 客户端一致——
             # 不推 fence、不按静音切 turn、不清洗前导/间隙静音。``feed_unit`` 每
@@ -963,6 +1002,7 @@ class DuplexStrategy(ARStrategy):
         )
         turn_eos_id = spec["decision_token_ids"]["turn_eos_token_id"]
         waveform = spec["waveform"]
+        context_prefill = bool((spec.get("runtime_config") or {}).get("scheme01_context_prefill"))
         for unit in scheme01_audio.model_units(waveform):
             index = unit.index
             if response_length is not None and len(driver.response_ids) >= response_length:
@@ -970,6 +1010,7 @@ class DuplexStrategy(ARStrategy):
                 return
             record = await driver.feed_unit(
                 unit.pcm.tobytes(), scheme01_unit=unit, final=False, is_speech=None, max_units=max_units,
+                **({"force_listen": True} if context_prefill and index < source["shared_prefix_units"] else {}),
             )
             if record is None:
                 return  # The driver's existing unit or context limit was reached.
@@ -1029,6 +1070,25 @@ class DuplexStrategy(ARStrategy):
             truncated_by_length = True
 
         extra_fields = {"global_steps": self.server.global_steps}
+        context_inputs = getattr(final_res, "context_inputs", None)
+        if context_inputs is not None:
+            if truncated_by_length and len(response_ids) < len(session_result.response_ids):
+                raise ValueError("context prefill response limit split a sampled unit; increase rollout.response_length")
+            extra_fields["duplex_context_inputs"] = {
+                **context_inputs, "request_key": params.duplex_meta["scheme01_cache_id"],
+            }
+        bundle = getattr(final_res, "scheme01_audio_bundle", None)
+        if bundle is not None:
+            kept = len(timeline)
+            shape = [kept, *bundle["shape"][1:]]
+            extra_fields["scheme01_audio_bundle"] = {
+                "session_id": bundle["session_id"], "request_key": params.duplex_meta["scheme01_cache_id"],
+                "shape": shape, "bf16": bundle["bf16"][:kept * shape[1] * shape[2] * 2],
+            }
+            if "b800_tq_transfer" not in _WARNED_ONCE:
+                _WARNED_ONCE.add("b800_tq_transfer")
+                logger.info("[b800-tq] first trajectory handed to AgentLoop: session=%s units=%d BF16 bytes=%d",
+                            bundle["session_id"], kept, len(extra_fields["scheme01_audio_bundle"]["bf16"]))
         if session_result.final_audio is not None:
             extra_fields["final_audio"] = session_result.final_audio
             extra_fields["final_audio_sample_rate_hz"] = session_result.audio_sample_rate_hz
@@ -1049,16 +1109,6 @@ class DuplexStrategy(ARStrategy):
                 "token_ids": list(row.token_ids),
                 "input_token_ids": list(row.input_token_ids),
                 "cumulative_token_count": row.cumulative_token_count,
-                # driver 按 poll 采集、按 unit 拼接的引擎原始解码 logprob；
-                # 与 token_ids 逐位配对。None = 本会话校验失败，装配侧整体丢弃。
-                "log_probs": (
-                    [float(v) for v in row.log_probs]
-                    if getattr(row, "log_probs", None) is not None
-                    else None
-                ),
-                "reinject_unverified": bool(
-                    getattr(row, "reinject_unverified", False)
-                ),
                 # 快照错位标记：决策先于快照到达的行没有可用观测，exact-stream
                 # 装配用它从引擎真实流回填。
                 "snapshot_pending": bool(getattr(row, "snapshot_pending", False)),
@@ -1107,6 +1157,10 @@ class DuplexStrategy(ARStrategy):
                 "member": _probe.get("member"),
                 "group_size": group_size,
                 "policy_version": policy_version,
+                **({
+                    "context_appends": [a for a in context_inputs["appends"] if a["kind"] == "live"],
+                    "sampling_enabled": params.stage0_sampling_enabled,
+                } if context_inputs is not None else {}),
             },
         )
         # rollout 实际推进到的音频时刻（最后一个已消费 unit 的结束时间），与参考
@@ -1136,18 +1190,6 @@ class DuplexStrategy(ARStrategy):
         _stream_tokens = list(getattr(session_result, "stream_token_ids", None) or [])
         if _stream_tokens:
             extra_fields["duplex_stream_token_ids"] = _stream_tokens
-        # chunk context prefill：prior append 的引擎真实 prompt token（pump 时从
-        # worker 快照采集）。训练侧 agent loop 用它把历史拼进 prompt；空 list =
-        # 本样本未注入历史。放在 extra_fields 而不是 TQ 张量字段：它只服务同一
-        # agent-loop 内的装配，之后可丢弃。
-        _prior_tokens = list(getattr(session_result, "prior_token_ids", None) or [])
-        if _prior_tokens:
-            extra_fields["duplex_prior_token_ids"] = _prior_tokens
-        extra_fields["duplex_prior_token_count"] = len(_prior_tokens)
-        extra_fields["duplex_prior_unit_count"] = int(getattr(session_result, "prior_unit_count", 0) or 0)
-        extra_fields["duplex_prior_prompt_tokens"] = int(
-            getattr(session_result, "prior_prompt_tokens", 0) or 0
-        )
         # GSPO 需要与 response_ids 对齐的 on-policy logprobs。只有 data plane 真的
         # 带了 per-token logprobs 时 driver 才填；None + 存在标志让 trainer 自己决定
         # 走 rollout 侧填充还是重新 forward。

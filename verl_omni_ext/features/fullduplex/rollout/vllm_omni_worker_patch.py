@@ -25,15 +25,16 @@ from __future__ import annotations
 import importlib
 import json
 import logging
-import math
 import os
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.overrides import TorchFunctionMode
 
 from verl_omni_ext._patchkit import idempotent_patch
-from .. import scheme01_worker
+from .. import b800_worker_buffer, scheme01_worker
+from .. import context_worker_buffer
 
 logger = logging.getLogger(__name__)
 
@@ -105,40 +106,19 @@ def _logprob_demand(sampling_metadata) -> tuple[bool, int, dict[int, list[int]],
     return wants, num_logprobs, scored_token_ids, max_num_logprobs
 
 
-def _prefill_report_temperature(prefix: str) -> float | None:
-    if prefix != "minicpmo50" or os.environ.get("HUANYU_RAW_ROLLOUT_LOGPROBS") != "1":
-        return None
-    value = os.environ.get("DUPLEX_PREFILL_REPORT_TEMPERATURE")
-    if value is None:
-        return None
-    temperature = float(value)
-    if not math.isfinite(temperature) or temperature <= 0:
-        raise ValueError(f"DUPLEX_PREFILL_REPORT_TEMPERATURE must be finite and positive, got {value!r}")
-    return temperature
-
-
 def _report_distribution(self, logits, sampling_metadata, row_idx: int, *, prefix: str):
     """采样时用的行为分布（全词表、惩罚 + 温度），返回 log_softmax 行。
 
     force-listen 行拿到的是 one-hot mask 后的 logits，必须换成 mask 前的快照
     （``prepare_duplex_sampling`` wrapper 保存），否则 logprob 恒为 0。
 
-    x16 smoke 在 raw 模式用 actor 的温度归一化门控前的 logits。
-    其他 raw 调用沿用温度 1。原生采样器已在进入这里之前选好 token。
+    ``HUANYU_RAW_ROLLOUT_LOGPROBS=1`` 时改为报告原始模型分布（无重复惩罚、无
+    温度），与训练 actor 的 ``old_log_probs`` 语义一致。它只影响
+    ``rollout_log_probs`` 诊断字段，不影响实际采样；用于把训推一致性指标与
+    「行为分布变换」解耦。
     """
     report_logits_map = getattr(self, f"_verl_{prefix}_force_listen_report_logits", None) or {}
     report = report_logits_map.pop(row_idx, None)
-    temperature = _prefill_report_temperature(prefix)
-    if temperature is not None:
-        before_gate = getattr(self, "_verl_prefill_report_logits", {}).pop(row_idx, None)
-        if before_gate is None:
-            raise RuntimeError(f"x16 prefill: missing pre-gate logits for sampled row {row_idx}")
-        result = F.log_softmax(before_gate.float() / temperature, dim=-1).squeeze(0)
-        _report_duplex_snapshot_once(
-            "prefill_actor_logprobs",
-            f"[prefill-smoke-logprob] source=pre_gate actor_temperature={temperature:g}",
-        )
-        return result
     report_logits = (report if report is not None else logits).clone()
     if os.environ.get("HUANYU_RAW_ROLLOUT_LOGPROBS", "0") == "1":
         return F.log_softmax(report_logits.float(), dim=-1).squeeze(0)
@@ -165,18 +145,14 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
     report_attr = f"_verl_{prefix}_force_listen_report_logits"
 
     def prepare_duplex_sampling(self, logits, sampling_metadata, rows):
-        # row -> (request_id, seq)：decode-order 落盘在 sampler 侧按行取。
-        try:
-            self._verl_duplex_row_request_seqs = {
-                row.row_idx: (row.request_id, row.seq)
-                for row in rows
-                if row.row_idx is not None and row.seq is not None
+        if prefix == "minicpmo50":
+            # A mixed batch can contain multiple sessions at different append sequences.
+            self._verl_context_sampling_rows = {
+                row.row_idx: (owner, row.seq) for row in rows
+                if (owner := context_worker_buffer.sampling_owner(
+                    getattr(row, "request_id", None), getattr(row, "seq", None), getattr(row, "session_id", None))) is not None
             }
-        except Exception:  # noqa: BLE001 - 标注失败不阻断正常采样
-            self._verl_duplex_row_request_seqs = {}
-        actor_report = _prefill_report_temperature(prefix) is not None
-        if actor_report:
-            self._verl_prefill_report_logits = {}
+            self._verl_context_drawn = {}
         clones: dict[int, torch.Tensor] = {}
         if getattr(self, "model_stage", None) == "llm" and logits.ndim == 2:
             for row in rows:
@@ -185,10 +161,11 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
                     clones[row_idx] = logits[row_idx : row_idx + 1].clone()
         setattr(self, report_attr, {})
         original(self, logits, sampling_metadata, rows)
-        if actor_report and _logprob_demand(sampling_metadata)[0]:
-            # The native prepare hook can also gate rows with multiple legal tokens.
-            # Keep the pre-gate rows until the sampler returns the emitted IDs.
-            self._verl_prefill_report_logits = clones
+        if prefix == "minicpmo50":
+            # Preserve pre-gate logits even for gates leaving multiple legal tokens.
+            self._verl_context_logits = {
+                i: clones[i] for i in self._verl_context_sampling_rows if i in clones
+            }
 
         token_ids = getattr(self, f"_{prefix}_native_duplex_token_ids")()
         listen_id = int(token_ids.get("listen_token_id", -1))
@@ -324,48 +301,13 @@ def _wrap_forward_45(original):
 
 
 _ENGINE_CACHE_REPORTED: set[str] = set()
+# duplex 输入快照落盘子目录（与逐 unit embedding cache 同根、不同子目录，避免
+# 与 sha256 内容寻址的 ``xx/xxxx.pt`` 分片混在一起）。
+_DUPLEX_SNAPSHOT_SUBDIR = "duplex_input_snapshots"
 _DUPLEX_SNAPSHOT_REPORTED: set[str] = set()
-_DECODE_ORDER_SUBDIR = "duplex_decode_order"
-# request_id -> (full prompt token ids, new-span offset).  Published from the
-# engine worker to the same data-plane output; never persisted.
-_DUPLEX_PROMPT_SNAPSHOTS: dict[str, tuple[list[int], int]] = {}
-# request_id/session_id -> exact B800 unit observation (input_ids).  Same
-# data-plane output, no per-unit file.
-_SCHEME01_UNIT_SNAPSHOTS: dict[str, dict] = {}
 # 一次性诊断：dump 双工行原始分布 top-k（env 门控）。
 _DUPLEX_LOGIT_DUMP_ENV = "HUANYU_DUPLEX_LOGIT_DUMP_DIR"
 _DUPLEX_LOGIT_DUMP_MAX_ROWS = 2000
-
-
-def _write_duplex_decode_order(records: list[tuple[str, int, int]]) -> None:
-    """把引擎 sampler 实际发出的 token 按 decode 顺序追加到共享 cache。"""
-    if not records:
-        return
-    try:
-        from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-        root = engine_cache.cache_dir()
-        if not root:
-            return
-        directory = os.path.join(root, _DECODE_ORDER_SUBDIR)
-        os.makedirs(directory, exist_ok=True)
-        by_request: dict[str, list[str]] = {}
-        for request_id, seq, token in records:
-            by_request.setdefault(str(request_id), []).append(
-                json.dumps({"request_id": str(request_id), "seq": int(seq), "token": int(token)})
-            )
-        for request_id, lines in by_request.items():
-            with open(os.path.join(directory, f"{request_id}.jsonl"), "a", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-        _report_duplex_snapshot_once(
-            "decode_order_written",
-            f"[duplex-decode-order] wrote {len(records)} tokens across {len(by_request)} requests",
-        )
-    except Exception as exc:  # noqa: BLE001 - 观测旁路不能拖垮引擎
-        _report_duplex_snapshot_once(
-            "decode_order_error",
-            f"[duplex-decode-order] write failed: {type(exc).__name__}: {exc}",
-        )
 
 
 def _report_duplex_snapshot_once(tag: str, message: str) -> None:
@@ -443,27 +385,6 @@ def _engine_cache_runtime_config(args, kwargs) -> dict:
     return runtime_config if isinstance(runtime_config, dict) else {}
 
 
-def _placeholder_runs(token_ids: list[int], placeholder: int) -> list[tuple[int, int]]:
-    """返回 ``placeholder`` 连续段（半开 ``[start, end)``）。
-
-    live unit 缓存、prior unit 缓存两处共用；
-    只认同一类占位 token，wrapper/文本 token 自然切断连续段。
-    """
-    runs: list[tuple[int, int]] = []
-    index = 0
-    total = len(token_ids)
-    while index < total:
-        if int(token_ids[index]) != placeholder:
-            index += 1
-            continue
-        end = index
-        while end < total and int(token_ids[end]) == placeholder:
-            end += 1
-        runs.append((index, end))
-        index = end
-    return runs
-
-
 def _write_engine_unit_embeddings(self, state, result, start_index: int) -> None:
     from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
 
@@ -502,7 +423,17 @@ def _write_engine_unit_embeddings(self, state, result, start_index: int) -> None
     if built <= 0:
         # 准备结果的重复读取：本次 append 没有新建 unit，不写缓存。
         return
-    runs = _placeholder_runs(token_ids, placeholder)
+    runs: list[tuple[int, int]] = []
+    index = 0
+    while index < len(token_ids):
+        if int(token_ids[index]) != placeholder:
+            index += 1
+            continue
+        end = index
+        while end < len(token_ids) and int(token_ids[end]) == placeholder:
+            end += 1
+        runs.append((index, end))
+        index = end
     if len(runs) != built:
         _report_engine_cache_once(
             "count",
@@ -511,18 +442,7 @@ def _write_engine_unit_embeddings(self, state, result, start_index: int) -> None
         )
         return
     for offset, (begin, end) in enumerate(runs):
-        # audio_chunk_idx 在 prior 泵后包含 prior audio units；缓存契约只认
-        # live 0-based unit index，必须减掉 prior 偏移，否则训练读到的
-        # unit_key 与引擎写入的错位。
-        prior_count = int(getattr(state, "_duplex_prior_audio_count", 0) or 0)
-        unit_index = int(start_index) - prior_count + offset
-        if unit_index < 0:
-            _report_engine_cache_once(
-                "negative_unit",
-                f"[huanyu-engine-cache] live unit index {unit_index} < 0 "
-                f"(start={start_index}, prior={prior_count}); skip caching this append",
-            )
-            return
+        unit_index = int(start_index) + offset
         try:
             engine_cache.write_entry(
                 root,
@@ -572,6 +492,100 @@ def _write_engine_ref_embedding(self, state, result) -> None:
         )
 
 
+def _duplex_snapshot_dir() -> str:
+    """快照落盘目录；空字符串表示 ``HUANYU_ENGINE_EMBED_CACHE_DIR`` 未开启。"""
+    from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
+
+    root = engine_cache.cache_dir()
+    if not root:
+        return ""
+    return os.path.join(root, _DUPLEX_SNAPSHOT_SUBDIR)
+
+
+def _write_duplex_input_snapshot(self, kwargs: dict, result: Any) -> None:
+    """把 ``duplex_preprocess`` 的全量输入快照按 ``(request_id, seq)`` 落盘。
+
+    引擎侧唯一能看到内容形态全量输入的地方就是 ``duplex_preprocess`` 的返回
+    （``update_result["duplex_prompt_token_ids"]`` = 该请求截至本 append 的
+    ``full_input_token_ids``）。新引擎把 mm_output 通道关死后，客户端只剩
+    ``output.prompt_token_ids`` 的 ``<unit>`` 占位预留，拿不到逐 unit 观测；
+    这里走共享盘旁路（与 engine embed cache 同一模式：引擎 worker 写、verl
+    driver 读）。
+
+    每个 session 记录自己的动作。B800 的 driver 按 session 和 unit 定位快照；
+    旧协议继续以 request_id 和 seq 定位。重复 preprocess 写入同一路径。
+    """
+    directory = _duplex_snapshot_dir()
+    if not directory:
+        return
+    duplex_in = kwargs.get("duplex")
+    if not isinstance(duplex_in, dict) or duplex_in.get("data_plane") is not True:
+        return
+    request_id = kwargs.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return
+    try:
+        seq = int(duplex_in.get("seq"))
+    except (TypeError, ValueError):
+        return
+    # TP 每个 rank 都会执行模型级钩子：只让 TP0 落盘（单进程/未初始化按 rank0）。
+    tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
+    if callable(tp0):
+        try:
+            if not tp0():
+                return
+        except Exception:  # noqa: BLE001 - 门控失败按 rank0 继续，不吞数据
+            pass
+    info = result[2] if isinstance(result, tuple) and len(result) == 3 else None
+    duplex_out = info.get("duplex") if isinstance(info, dict) else None
+    if not isinstance(duplex_out, dict):
+        return
+    token_ids = duplex_out.get("duplex_prompt_token_ids")
+    if not isinstance(token_ids, (list, tuple)) or not token_ids:
+        return
+    epoch = duplex_in.get("epoch")
+    try:
+        epoch = int(epoch) if epoch is not None else None
+    except (TypeError, ValueError):
+        epoch = None
+    payload = {
+        "request_id": request_id,
+        "seq": seq,
+        "epoch": epoch,
+        "session_id": duplex_in.get("session_id"),
+        "token_ids": [int(token) for token in token_ids],
+    }
+    append = scheme01_worker.CURRENT_APPEND.get()
+    if append is not None:
+        from ..scheme01_audio import snapshot_path
+
+        if append.observed is None or "input_ids" not in append.observed:
+            return
+        payload["scheme01_unit"] = append.observed
+        path = snapshot_path(os.path.dirname(directory), duplex_in["session_id"], append.index)
+    else:
+        path = os.path.join(directory, f"{request_id}.{seq:08d}.json")
+    if os.path.isfile(path):
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+    _report_duplex_snapshot_once(
+        "first_write",
+        f"[duplex-snapshot] request={request_id} seq={seq} session={payload['session_id']} "
+        f"epoch={epoch} tokens={len(payload['token_ids'])} dir={directory}",
+    )
+
+
 # 引擎 worker 侧 duplex session 状态逐出上限（防跨 step 累积泄漏）。
 _DUPLEX_SESSION_CACHE_LIMIT_ENV = "HUANYU_DUPLEX_SESSION_CACHE_LIMIT"
 _DUPLEX_SESSION_CACHE_LIMIT_DEFAULT = 64
@@ -602,7 +616,9 @@ def _evict_duplex_worker_sessions(model_stage) -> None:
             helper = accessor() if callable(accessor) else accessor
         sessions = getattr(helper, "sessions", None)
         if isinstance(sessions, dict) and len(sessions) > limit:
-            stale = list(sessions.keys())[: len(sessions) - limit]
+            active = context_worker_buffer.active_native_sessions()
+            stale = [key for key in sessions
+                     if not isinstance(key, tuple) or not key or key[0] not in active][:len(sessions) - limit]
             for key in stale:
                 sessions.pop(key, None)
             _report_duplex_snapshot_once(
@@ -628,218 +644,76 @@ def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
 
     def duplex_preprocess(self, input_ids, input_embeds=None, **kwargs):
         _evict_duplex_worker_sessions(self)
+        duplex = kwargs.get("duplex")
+        config = duplex.get("runtime_config") if isinstance(duplex, dict) and duplex.get("data_plane") else None
+        if isinstance(config, dict) and config.get("scheme01_context_prefill") is True:
+            helper = self._duplex_data_plane_helper()
+            context_worker_buffer.track_native_session(duplex["session_id"], helper, int(duplex.get("incarnation") or 0))
+            result = original(self, input_ids, input_embeds, **kwargs)
+            if result is None:  # Runner decode uses normal token lookup.
+                return result
+            if not isinstance(result, tuple) or len(result) != 3:
+                raise ValueError("unexpected lhy duplex_preprocess result")
+            info = result[2]["duplex"]
+            if not info.get("prefill_success"):
+                raise ValueError(f"lhy context append failed: {info.get('reason')}")
+            tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
+            if not callable(tp0):
+                from vllm.distributed import get_tensor_model_parallel_rank
+                owner = get_tensor_model_parallel_rank() == 0
+            else:
+                owner = tp0()
+            if owner:
+                context_worker_buffer.record_slice(
+                    duplex, kwargs.get("request_id") or duplex.get("request_id"),
+                    kwargs.get("duplex_token_offset"), kwargs.get("duplex_prompt_len"),
+                    result[0], result[1], info.get("duplex_prompt_token_ids"),
+                    helper._audio_embedding_placeholder_token_id(),
+                )
+            return result
         append = scheme01_worker.Append.from_duplex(kwargs.get("duplex"))
+        transfer = append is not None and append.config.get("scheme01_input_transport") == "tq"
         token = scheme01_worker.CURRENT_APPEND.set(append)
         try:
             result = original(self, input_ids, input_embeds, **kwargs)
             if isinstance(result, tuple) and len(result) == 3:
-                # prior append 不走 B800 append 分支（append.observed 为空），
-                # 但 update_result 仍带完整 prompt + 本次 exact input_token_ids。
-                # 无条件写快照，否则 prior 只剩 request 的 compact prompt。
-                info = result[2]
-                if isinstance(info, dict):
-                    duplex_info = info.get("duplex")
-                    if isinstance(duplex_info, dict):
-                        content = duplex_info.get("duplex_prompt_token_ids")
-                        unit_ids = duplex_info.get("input_token_ids")
-                        if (
-                            isinstance(content, (list, tuple))
-                            and isinstance(unit_ids, (list, tuple))
-                            and unit_ids
-                            and len(unit_ids) <= len(content)
-                            and list(content[-len(unit_ids):]) == [int(t) for t in unit_ids]
-                        ):
-                            offset = max(0, len(content) - len(unit_ids))
-                            duplex_info["duplex_token_offset"] = offset
-                            snapshot = ([int(t) for t in content], offset)
-                            duplex_in = kwargs.get("duplex")
-                            for key in (
-                                kwargs.get("request_id"),
-                                duplex_in.get("session_id") if isinstance(duplex_in, dict) else None,
-                            ):
-                                if isinstance(key, str) and key:
-                                    _DUPLEX_PROMPT_SNAPSHOTS[key] = snapshot
                 if append is not None and append.observed is not None:
                     info = result[2]
                     content = info.get("duplex", {}).get("duplex_prompt_token_ids") if isinstance(info, dict) else None
                     ids = append.observed["input_ids"]
                     if not isinstance(content, (list, tuple)) or list(content[-len(ids):]) != ids:
                         raise ValueError(f"B800 worker prompt tail differs from prefill at unit {append.index}")
-                    duplex_info = info.get("duplex")
-                    if isinstance(duplex_info, dict):
-                        unit_snapshot = {
-                            "unit_index": int(append.index),
-                            "input_ids": [int(t) for t in ids],
-                            "previous_token_id": append.observed.get("previous_token_id"),
-                        }
-                        duplex_info["scheme01_unit"] = unit_snapshot
-                        duplex_in = kwargs.get("duplex")
-                        for key in (
-                            kwargs.get("request_id"),
-                            duplex_in.get("session_id") if isinstance(duplex_in, dict) else None,
-                        ):
-                            if isinstance(key, str) and key:
-                                _SCHEME01_UNIT_SNAPSHOTS[key] = unit_snapshot
                     if append.config.get("scheme01_audit_inputs") is True:
                         offset = int(kwargs.get("duplex_token_offset", 0))
                         if not append.observe_scheduled_slice(content, offset, result[0], result[1]):
                             # Chunked prefill will re-enter with the same unit and its next slice.
                             return result
-                    # Publish the exact prompt slice boundary on the data plane.
-                    # B800 appends do not populate duplex_token_offset in the
-                    # engine; the current append span is the tail of the full
-                    # prompt snapshot, so its start is unambiguous.
-                    try:
-                        try:
-                            span_len = int(input_ids.shape[0])
-                        except (AttributeError, TypeError, ValueError):
-                            try:
-                                span_len = len(input_ids)
-                            except TypeError:
-                                span_len = 0
-                        # prior/live 的 update_result 带有本次 append 的 exact
-                        # input_token_ids；request span 可能只是 compact 10 token，
-                        # 用它算 offset 会把音频 marker 切掉。优先按 exact body
-                        # 对齐 full prompt 的尾部。
-                        unit_ids = duplex_info.get("input_token_ids")
-                        if (
-                            isinstance(content, (list, tuple))
-                            and isinstance(unit_ids, (list, tuple))
-                            and unit_ids
-                            and len(unit_ids) <= len(content)
-                            and list(content[-len(unit_ids):]) == [int(t) for t in unit_ids]
-                        ):
-                            span_len = len(unit_ids)
-                        if span_len > 0 and isinstance(info, dict):
-                            duplex_info = info.get("duplex")
-                            if isinstance(duplex_info, dict):
-                                duplex_info["duplex_token_offset"] = max(0, len(content) - span_len)
-                        request_id = kwargs.get("request_id")
-                        session_id = kwargs.get("duplex", {}).get("session_id") if isinstance(kwargs.get("duplex"), dict) else None
-                        if span_len > 0:
-                            snapshot = ([int(token) for token in content], max(0, len(content) - span_len))
-                            for key in (request_id, session_id):
-                                if isinstance(key, str) and key:
-                                    _DUPLEX_PROMPT_SNAPSHOTS[key] = snapshot
-                    except Exception as exc:  # noqa: BLE001 - 观测旁路不能拖垮引擎
-                        _report_duplex_snapshot_once(
-                            "write_error", f"[duplex-snapshot] write failed: {type(exc).__name__}: {exc}",
-                        )
+                    if transfer:
+                        tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
+                        if callable(tp0):
+                            owner = tp0()
+                        else:
+                            from vllm.distributed import get_tensor_model_parallel_rank
+                            owner = get_tensor_model_parallel_rank() == 0
+                        if owner:
+                            b800_worker_buffer.put_unit(append.identity[0], append.observed, append.transfer_rows)
+                if transfer:
+                    return result
+                try:
+                    _write_duplex_input_snapshot(self, kwargs, result)
+                except Exception as exc:  # noqa: BLE001 - 观测旁路不能拖垮引擎
+                    _report_duplex_snapshot_once(
+                        "write_error", f"[duplex-snapshot] write failed: {type(exc).__name__}: {exc}",
+                    )
             return result
+        except Exception:
+            if transfer:
+                b800_worker_buffer.discard_session(append.identity[0])
+            raise
         finally:
             scheme01_worker.CURRENT_APPEND.reset(token)
 
     return duplex_preprocess
-
-
-def _prior_cache_unit_samples() -> int:
-    """prior cache 的 unit 长度必须和训练侧 prior_audio_clips 完全一致。"""
-    try:
-        from vllm_omni.experimental.fullduplex.minicpmo50.policy import MiniCPMO50DuplexPolicy
-
-        return int(MiniCPMO50DuplexPolicy.CHUNKED_UNIT_SAMPLES)
-    except Exception:  # noqa: BLE001 - 旧版 vllm-omni 没有该常量时按 960ms 网格
-        return 15360
-
-
-def _engine_cache_prior_index(args, kwargs):
-    prior_index = kwargs.get("prior_index")
-    if prior_index is None and len(args) >= 2:
-        prior_index = args[1]
-    try:
-        return int(prior_index)
-    except (TypeError, ValueError):
-        return None
-
-
-def _write_engine_prior_unit_embedding(self, state, result, prior_index) -> None:
-    """chunk context prefill：把每个 prior 960ms unit 的引擎 embedding 落盘。
-
-    与 live unit 不同，prior clip 不属于 dataset 的 live waveform，key 用
-    clip 自身的 float32 sha256；训练侧 ``prior_audio_clips`` 产出同一段
-    字节，因此不需要额外的 turn/unit 编号。
-    """
-    from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-    root = engine_cache.cache_dir()
-    if not root or state is None or not isinstance(result, dict) or not result.get("success"):
-        return
-    plan = getattr(state, "prior_units_plan", None)
-    if prior_index is None or not isinstance(plan, list) or not (0 <= prior_index < len(plan)):
-        return
-    descriptor = plan[prior_index]
-    if descriptor.get("kind") != "unit":
-        return
-    turn_index = int(descriptor.get("turn_index", 0))
-    waveform = state.prior_audio_cache.get(turn_index)
-    if waveform is None or not len(waveform):
-        return
-    start, stop = descriptor.get("audio_slice") or (0, 0)
-    import numpy as np
-
-    unit_samples = _prior_cache_unit_samples()
-    clip = np.asarray(waveform[max(0, int(start)):max(0, int(stop))], dtype=np.float32)
-    if len(clip) < unit_samples:
-        # 与训练 prior_audio_clips / stage0 注入同构：尾片补零到完整 unit。
-        clip = np.concatenate([clip, np.zeros(unit_samples - len(clip), dtype=np.float32)])
-    elif len(clip) > unit_samples:
-        clip = clip[:unit_samples]
-    clip_sha = engine_cache.waveform_sha256(clip)
-
-    token_ids = list(result.get("input_token_ids") or [])
-    embeds = result.get("inputs_embeds")
-    if not token_ids or embeds is None:
-        return
-    try:
-        placeholder = int(self._audio_embedding_placeholder_token_id())
-    except Exception:  # noqa: BLE001
-        return
-    runs = _placeholder_runs(token_ids, placeholder)
-    if len(runs) != 1:
-        _report_engine_cache_once(
-            "prior_count",
-            f"[huanyu-engine-cache] prior position {prior_index} has {len(runs)} audio runs; "
-            "skip caching this unit",
-        )
-        return
-    begin, end = runs[0]
-    try:
-        key = engine_cache.prior_key(clip_sha)
-        engine_cache.write_entry(root, key, embeds[begin:end])
-        _report_engine_cache_once(
-            "prior_written",
-            f"[huanyu-engine-cache] prior entry written: position={prior_index} "
-            f"turn={turn_index} samples={len(clip)} tokens={end - begin} "
-            f"sha={clip_sha[:12]} key={key[:12]}",
-        )
-    except Exception as error:  # noqa: BLE001 - 缓存是加速项，不能中断 rollout
-        _report_engine_cache_once(
-            "prior_write",
-            f"[huanyu-engine-cache] prior position {prior_index} write failed: "
-            f"{type(error).__name__}: {error}",
-        )
-
-
-@idempotent_patch(
-    name="vllm_omni_minicpmo50_engine_embed_cache_prior",
-    target_module=_STAGE0_RUNTIME_MODULE,
-    target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni-xy",
-    expected_signature="_stage_prior_unit_append",
-    probe_signature=True,
-)
-def _patch_50_engine_cache_prior(original, __patch_signature__=None):
-    """chunk context prefill：prior 泵的每个 unit 也写 embed cache。"""
-    del __patch_signature__
-
-    def _stage_prior_unit_append(self, *args, **kwargs):
-        state = _engine_cache_state(args, kwargs)
-        prior_index = _engine_cache_prior_index(args, kwargs)
-        result = original(self, *args, **kwargs)
-        _write_engine_prior_unit_embedding(self, state, result, prior_index)
-        return result
-
-    return _stage_prior_unit_append
 
 
 @idempotent_patch(
@@ -862,7 +736,7 @@ def _patch_50_engine_cache_context(original, __patch_signature__=None):
         if state is not None and isinstance(runtime_config, dict):
             state._duplex_waveform_sha256 = runtime_config.get("duplex_waveform_sha256")
             state._duplex_ref_audio_sha256 = runtime_config.get("duplex_ref_audio_sha256")
-            state._duplex_prior_audio_count = int(runtime_config.get("duplex_prior_audio_count") or 0)
+            state._b800_tq_input_transport = runtime_config.get("scheme01_input_transport") == "tq"
         result = original(self, *args, **kwargs)
         scheme01_worker.set_context(self, state, runtime_config)
         return result
@@ -891,7 +765,11 @@ def _patch_50_engine_cache_units(original, __patch_signature__=None):
         result = original(self, *args, **kwargs)
         if append is not None:
             append.finish(self, state, result)
-        _write_engine_unit_embeddings(self, state, result, start_index)
+            if append.config.get("scheme01_input_transport") == "tq":
+                append.transfer_rows = result["inputs_embeds"][-13:-1]
+                return result
+        if not getattr(state, "_b800_tq_input_transport", False):
+            _write_engine_unit_embeddings(self, state, result, start_index)
         return result
 
     return _stage_prefill_embeddings_only
@@ -934,7 +812,8 @@ def _patch_50_engine_cache_ref(original, __patch_signature__=None):
         if state is None and len(args) > 1:
             state = args[1]
         result = original(self, *args, **kwargs)
-        _write_engine_ref_embedding(self, state, result)
+        if not getattr(state, "_b800_tq_input_transport", False):
+            _write_engine_ref_embedding(self, state, result)
         return result
 
     return _stage_ref_audio_embeddings
@@ -1053,38 +932,31 @@ def _patch_50_sampler(original, __patch_signature__=None):
         )
         if sampled is None:
             return None
-
-        # decode-order 落盘：不受 logprob 需求门控，driver 的逐 token 重归属始终需要。
-        row_request_seqs = getattr(self, "_verl_duplex_row_request_seqs", None) or {}
-        if row_request_seqs:
-            tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
-            try:
-                emit_order = tp0() if callable(tp0) else True
-            except Exception:  # noqa: BLE001
-                emit_order = True
-            if emit_order:
-                decode_records = []
-                for row_idx, emitted in enumerate(
-                    int(t) for t in sampled.sampled_token_ids.reshape(-1).tolist()
-                ):
-                    target = row_request_seqs.get(row_idx)
-                    if target is not None:
-                        decode_records.append((str(target[0]), int(target[1]), int(emitted)))
-                _write_duplex_decode_order(decode_records)
-
-        if not wants:
+        context_rows = getattr(self, "_verl_context_sampling_rows", {})
+        if not wants and not context_rows:
             return sampled
-
-        from vllm.v1.outputs import SamplerOutput
 
         sampled_ids = [int(t) for t in sampled.sampled_token_ids.reshape(-1).tolist()]
         sampled_logprobs: list[tuple[float, torch.Tensor | None]] = []
         for row_idx, emitted in enumerate(sampled_ids):
-            row_logits = logits[row_idx : row_idx + 1].clone()
-            row_lprobs = _report_distribution(self, row_logits, sampling_metadata, row_idx, prefix="minicpmo50")
+            if row_idx in context_rows:
+                (sid, actor_temperature), seq = context_rows[row_idx]
+                raw = self._verl_context_logits.pop(row_idx)
+                drawn = self._verl_context_drawn.pop(row_idx)
+                forced = (row_idx in self._verl_minicpmo50_force_listen_report_logits or not drawn)
+                row_lprobs = F.log_softmax(raw.float() / actor_temperature, dim=-1).squeeze(0)
+                logp_val = float(row_lprobs[emitted].item())
+                context_worker_buffer.record_sample(sid, seq, emitted, logp_val, forced)
+            else:
+                row_logits = logits[row_idx : row_idx + 1].clone()
+                row_lprobs = _report_distribution(self, row_logits, sampling_metadata, row_idx, prefix="minicpmo50")
+                logp_val = float(row_lprobs[emitted].item())
             _dump_duplex_row_distribution(self, row_idx, emitted, row_lprobs)
-            logp_val = float(row_lprobs[emitted].item())
             sampled_logprobs.append((logp_val, row_lprobs))
+        if not wants:
+            return sampled
+        from vllm.v1.outputs import SamplerOutput
+
         logprobs_tensors = _build_logprobs_tensors(
             sampled_ids=sampled_ids,
             sampled_logprobs=sampled_logprobs,
@@ -1098,6 +970,50 @@ def _patch_50_sampler(original, __patch_signature__=None):
         )
 
     return _sample_minicpmo50_native_duplex_stage0
+
+
+class _NativePolicyDraw(TorchFunctionMode):
+    """Observe native vocabulary draws in this row/thread without advancing its RNG."""
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.choice = None
+        self.has_alternative = None
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        output = func(*args, **(kwargs or {}))
+        if func in (torch.multinomial, torch.argmax) and args and args[0].numel() == self.vocab_size:
+            if output.numel() == 1:
+                # A two-pass sampler takes its boundary draw first. A later body
+                # draw supersedes it. Deterministic latch returns execute neither.
+                self.choice = output
+                legal = args[0] > 0 if func is torch.multinomial else torch.isfinite(args[0])
+                self.has_alternative = legal.sum() > 1
+        return output
+
+
+@idempotent_patch(
+    name="vllm_omni_minicpmo50_context_policy_draw",
+    target_module=_MODEL_MODULES["minicpmo50"],
+    target_attr="MiniCPMO50DuplexStage0Mixin",
+    fingerprint="lhy-context-prefill",
+    expected_signature="_sample_minicpmo50_native_duplex_row",
+    probe_signature=True,
+)
+def _patch_context_policy_draw(original, __patch_signature__=None):
+    def sample_row(self, logits, sampling_metadata, *, row_idx, token_ids):
+        if row_idx not in getattr(self, "_verl_context_sampling_rows", {}):
+            return original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
+        trace = _NativePolicyDraw(logits.shape[-1])
+        with trace:
+            emitted = original(self, logits, sampling_metadata, row_idx=row_idx, token_ids=token_ids)
+        self._verl_context_drawn[row_idx] = (
+            trace.choice is not None and int(trace.choice.item()) == int(emitted) and bool(trace.has_alternative.item())
+        )
+        return emitted
+
+    return sample_row
 
 
 @idempotent_patch(
@@ -1209,57 +1125,11 @@ def _wrap_attach_duplex_metadata_real_stream(original):
         # 与 duplex 子字典无关：decode 步 duplex payload 不在 runtime info
         # 行里也能发布——最后一个窗口的生成 token 不会整段丢失。
         real_rows = []
-        prompt_rows = []
-        offset_rows = []
-        unit_rows = []
-        unit_input_rows = []
-        unit_idx_rows = []
         for req_info in runtime_info:
             stream = req_info.get("duplex_real_stream_token_ids") if isinstance(req_info, dict) else None
             real_rows.append([int(t) for t in stream] if isinstance(stream, list) and stream else None)
-            duplex = req_info.get("duplex") if isinstance(req_info, dict) else None
-            unit_input = req_info.get("input_token_ids") if isinstance(req_info, dict) else None
-            if unit_input is None and isinstance(duplex, dict):
-                unit_input = duplex.get("input_token_ids")
-            unit_input_rows.append(
-                [int(t) for t in unit_input] if isinstance(unit_input, (list, tuple)) and unit_input else None
-            )
-            unit_idx = req_info.get("unit_idx") if isinstance(req_info, dict) else None
-            if unit_idx is None and isinstance(duplex, dict):
-                unit_idx = duplex.get("unit_idx")
-            try:
-                unit_idx_rows.append(int(unit_idx) if unit_idx is not None else None)
-            except (TypeError, ValueError):
-                unit_idx_rows.append(None)
-            unit = req_info.get("scheme01_unit") if isinstance(req_info, dict) else None
-            if unit is None and isinstance(duplex, dict):
-                unit = duplex.get("scheme01_unit")
-            unit_rows.append(dict(unit) if isinstance(unit, dict) else None)
-            content = req_info.get("duplex_prompt_token_ids") if isinstance(req_info, dict) else None
-            if content is None and isinstance(duplex, dict):
-                content = duplex.get("duplex_prompt_token_ids")
-            prompt_rows.append([int(t) for t in content] if isinstance(content, (list, tuple)) and content else None)
-            offset = req_info.get("duplex_token_offset") if isinstance(req_info, dict) else None
-            if offset is None and isinstance(duplex, dict):
-                offset = duplex.get("duplex_token_offset")
-            try:
-                offset_rows.append(int(offset) if offset is not None and int(offset) >= 0 else None)
-            except (TypeError, ValueError):
-                offset_rows.append(None)
         if any(row is not None for row in real_rows):
             multimodal_outputs["duplex_real_stream_token_ids"] = real_rows
-        # B800/engine-unit 路径的 prompt 快照与偏移随同一条 data-plane
-        # output 返回；driver 的 _ingest 直接消费，不依赖共享文件系统。
-        if any(row is not None for row in prompt_rows):
-            multimodal_outputs["duplex_prompt_token_ids"] = prompt_rows
-        if any(row is not None for row in offset_rows):
-            multimodal_outputs["duplex_token_offset"] = offset_rows
-        if any(row is not None for row in unit_input_rows):
-            multimodal_outputs["duplex_unit_input_ids"] = unit_input_rows
-        if any(row is not None for row in unit_idx_rows):
-            multimodal_outputs["duplex_unit_idx"] = unit_idx_rows
-        if any(row is not None for row in unit_rows):
-            multimodal_outputs["scheme01_unit"] = unit_rows
 
     return staticmethod(_attach_duplex_metadata)
 
@@ -1315,56 +1185,21 @@ def _patch_omni_npu_real_stream_gather(original, __patch_signature__=None):
                     continue
                 req_state = self.requests.get(req_id) if hasattr(self, "requests") else None
                 prompt_token_ids = getattr(req_state, "prompt_token_ids", None) if req_state is not None else None
-                # 不能因为 req_state 没有 prompt_token_ids 就跳过：B800 live
-                # 的完整快照只存在于 _DUPLEX_PROMPT_SNAPSHOTS / duplex_info。
-                # 该字段缺失只影响 real-stream 的最后兜底，不影响快照发布。
+                if not prompt_token_ids:
+                    rows.append(info)
+                    continue
+                # 不改 model_intermediate_buffer 的原字典：buffer 内容跨 step
+                # 复用，注入只进本次 forward 的 runtime info 行（copy-on-publish）。
                 row = dict(info)
-                duplex_info = info.get("duplex")
-                if not isinstance(duplex_info, dict):
-                    duplex_info = {}
-                content = duplex_info.get("duplex_prompt_token_ids")
-                if isinstance(content, (list, tuple)) and content:
-                    # 引擎 update_result 里的内容形态快照优先：它带完整
-                    # audio_start/end marker，是 prior 40 段音频的唯一真值。
-                    row["duplex_prompt_token_ids"] = [int(t) for t in content]
-                    offset = duplex_info.get("duplex_token_offset")
-                    if offset is not None:
-                        row["duplex_token_offset"] = int(offset)
-                else:
-                    snapshot = _DUPLEX_PROMPT_SNAPSHOTS.get(req_id)
-                    if snapshot is None:
-                        session_key = duplex_info.get("session_id")
-                        if isinstance(session_key, str):
-                            snapshot = _DUPLEX_PROMPT_SNAPSHOTS.get(session_key)
-                    if snapshot is None:
-                        for key, candidate in list(_DUPLEX_PROMPT_SNAPSHOTS.items()):
-                            if key != req_id and (key in req_id or key in str(duplex_info.get("session_id") or "")):
-                                snapshot = candidate
-                                break
-                    if snapshot is not None:
-                        row["duplex_prompt_token_ids"] = list(snapshot[0])
-                        row["duplex_token_offset"] = snapshot[1]
-                unit_input = info.get("input_token_ids")
-                if unit_input is None:
-                    unit_input = duplex_info.get("input_token_ids")
-                if isinstance(unit_input, (list, tuple)) and unit_input:
-                    row["duplex_unit_input_ids"] = [int(t) for t in unit_input]
-                unit_snapshot = _SCHEME01_UNIT_SNAPSHOTS.get(req_id)
-                if unit_snapshot is None:
-                    for key, candidate in list(_SCHEME01_UNIT_SNAPSHOTS.items()):
-                        if key != req_id and key in req_id:
-                            unit_snapshot = candidate
-                            break
-                if unit_snapshot is not None:
-                    row["scheme01_unit"] = dict(unit_snapshot)
                 # 优先 duplex 子字典的内容形态快照（duplex_preprocess 的
                 # full_input_token_ids）：新引擎 req_state.prompt_token_ids 是
                 # [<unit>]*budget 占位预留（2026-11-29 dump 实证 2085 全 248080），
                 # 只有 duplex_prompt_token_ids 是带结构的内容形态。
+                duplex_info = info.get("duplex") if isinstance(info.get("duplex"), dict) else {}
                 content = duplex_info.get("duplex_prompt_token_ids")
                 if isinstance(content, list) and content:
                     row["duplex_real_stream_token_ids"] = [int(t) for t in content]
-                elif prompt_token_ids:
+                else:
                     row["duplex_real_stream_token_ids"] = [int(t) for t in prompt_token_ids]
                 rows.append(row)
             return rows
@@ -1375,96 +1210,14 @@ def _patch_omni_npu_real_stream_gather(original, __patch_signature__=None):
     return _gather_runtime_additional_information
 
 
-@idempotent_patch(
-    name="vllm_omni_npu_text_multimodal_payload",
-    target_module=_NPU_RUNNER_MODULE,
-    target_attr="NPUARModelRunner",
-    fingerprint="vllm-omni-xy",
-    expected_signature="_build_multimodal_outputs",
-    probe_signature=True,
-)
-def _patch_npu_text_multimodal_payload(original, __patch_signature__=None):
-    """text-only stage 保留非 tensor payload。
-
-    ``NPUARModelRunner._build_multimodal_outputs`` 原本在
-    ``engine_output_type == "text"`` 时整块返回 None，导致
-    ``duplex_prompt_token_ids`` / ``duplex_token_offset`` /
-    ``input_token_ids`` 永远到不了客户端。duplex 的 prompt 快照不是音频
-    tensor，必须随输出回传；这里只保留非 tensor 字段，不改变文本路径。
-
-    注意：这是**最小兼容补丁**，不是最终形态。GPU runner 已经有
-    ``omni_client_multimodal_output_keys`` opt-in：模型声明需要回传的
-    client keys，text-stage 据此放行；NPU runner 目前没有这个开关。
-
-    真正的解决办法（后续收敛）：
-    1. 把 GPU runner 的 ``_client_multimodal_output_keys()`` 语义补到
-       ``NPUARModelRunner``：
-
-           if engine_output_type == "text":
-               client_keys = getattr(self.model, "omni_client_multimodal_output_keys", ())
-               if not client_keys:
-                   return None
-
-    2. 在 minicpmo 模型类声明：
-
-           omni_client_multimodal_output_keys = (
-               "duplex_prompt_token_ids",
-               "duplex_token_offset",
-               "duplex_unit_input_ids",
-           )
-
-    3. 删除这里的字段名探测，只按 opt-in 放行；普通 text-only 请求
-       保持原来的 None 行为。
-
-    在此之前，下面的 ``input_token_ids`` / ``duplex_*`` 判断只是引擎侧的
-    临时契约，不依赖 dataset 字段名；不要把它扩散到 dataset 层。
-    """
-    del __patch_signature__
-
-    def _build_multimodal_outputs(self, per_req_payloads):
-        _wire_encoder = getattr(
-            importlib.import_module(_NPU_RUNNER_MODULE),
-            "_ensure_tensor_values",
-            None,
-        )
-        if self.vllm_config.model_config.engine_output_type != "text":
-            return original(self, per_req_payloads)
-        if per_req_payloads is None:
-            return None
-        wire_payloads: list[dict[str, object] | None] = []
-        for payload in per_req_payloads:
-            if not isinstance(payload, dict) or not payload:
-                wire_payloads.append(None)
-                continue
-            # 只放行 duplex runtime info；判据是引擎自己的字段
-            # （duplex_* / input_token_ids），不依赖 dataset 字段名。
-            if not any(
-                key == "input_token_ids" or str(key).startswith("duplex")
-                for key in payload
-            ):
-                wire_payloads.append(None)
-                continue
-            non_tensor = {
-                key: value
-                for key, value in payload.items()
-                if not isinstance(value, torch.Tensor)
-            }
-            if _wire_encoder is not None:
-                wire_payloads.append(_wire_encoder(payload))
-            else:
-                wire_payloads.append(non_tensor or None)
-        if all(item is None for item in wire_payloads):
-            return None
-        return wire_payloads
-
-    return _build_multimodal_outputs
-
-
 def install_vllm_omni_worker_patches() -> bool:
+    if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
+        npu_worker = importlib.import_module("vllm_omni.platforms.npu.worker.npu_ar_worker").NPUARWorker
+        worker_cls = next((base for base in npu_worker.__mro__ if base.__name__ == "WorkerBase"), npu_worker)
+        b800_worker_buffer.install_rpc(worker_cls)
     """安装 worker 侧全部补丁；目标缺失/签名漂移直接 raise。"""
     applied = {
         "minicpmo50_engine_embed_cache_units": _patch_50_engine_cache_units(),
-        "minicpmo50_engine_embed_cache_prior": _patch_50_engine_cache_prior(),
         "minicpmo50_engine_embed_cache_ref": _patch_50_engine_cache_ref(),
         "minicpmo50_engine_embed_cache_context": _patch_50_engine_cache_context(),
         "minicpmo45_sampler": _patch_45_sampler(),
@@ -1476,8 +1229,9 @@ def install_vllm_omni_worker_patches() -> bool:
         "minicpmo50_duplex_input_snapshot": _patch_50_duplex_input_snapshot(),
         "minicpmo50_attach_real_stream": _patch_50_attach_real_stream(),
         "omni_npu_real_stream_gather": _patch_omni_npu_real_stream_gather(),
-        "omni_npu_text_multimodal_payload": _patch_npu_text_multimodal_payload(),
     }
+    if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
+        applied["minicpmo50_context_policy_draw"] = _patch_context_policy_draw()
     # Earlier deployments can still serve their original non-grid requests.
     runtime = importlib.import_module(_STAGE0_RUNTIME_MODULE).MiniCPMO50Stage0DuplexRuntime
     if hasattr(runtime, "_stage_grid_audio_embeddings"):

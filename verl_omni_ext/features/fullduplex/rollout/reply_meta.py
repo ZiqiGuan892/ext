@@ -242,6 +242,7 @@ def build_duplex_audio_reply_meta(
     *,
     duplex_meta=None,
     request_meta=None,
+    _context_appends=None,
 ):
     """把连续流 timeline 拼装成官方 duplex_audio_reward 的 reply_meta[0]。
 
@@ -260,7 +261,7 @@ def build_duplex_audio_reply_meta(
     turn_eos_id = int(tokens.get("turn_eos_token_id", _DUPLEX_AUDIO_TURN_EOS) or _DUPLEX_AUDIO_TURN_EOS)
 
     meta = duplex_meta if isinstance(duplex_meta, dict) else {}
-    b800 = meta.get("scheme01_input_schema") == "huanyu_scheme01_input_v1"
+    b800 = meta.get("scheme01_input_schema") == "huanyu_scheme01_input_v1" or _context_appends is not None
     if b800:
         from ..scheme01_audio import decision_kind as scheme01_kind
     req = request_meta if isinstance(request_meta, dict) else {}
@@ -314,11 +315,19 @@ def build_duplex_audio_reply_meta(
         # 唯一真源）；无 out_text 时用 tokenizer 解码。剥离双工控制 token 文本。
         text = ""
         raw_text = _row_field(row, "out_text")
-        if isinstance(raw_text, str) and raw_text.strip():
+        if _context_appends is not None and tokenizer is not None:
+            # Only actual model text can serve as judge evidence. In particular,
+            # some checkpoint tokenizers leave duplex controls visible in decode.
+            controls = {value for key, value in tokens.items() if key.endswith("_token_id") and type(value) is int}
+            body_ids = [token for token in token_ids if token not in controls]
+            text = tokenizer.decode(body_ids, skip_special_tokens=True).strip() if body_ids else ""
+        elif isinstance(raw_text, str) and raw_text.strip():
             import re as _re
             text = _re.sub(r"<\|[^|>]*\|>|</?unit>", "", raw_text).strip()
         elif tokenizer is not None and token_ids:
             text = tokenizer.decode(token_ids, skip_special_tokens=True).strip()
+        elif _context_appends is not None and row["decision"] != "listen" and raw_text is None:
+            raise ValueError(f"prefill b02 cannot score unit {unit} without decoded speech")
         decisions.append(
             {
                 "unit_index": unit,
@@ -426,6 +435,9 @@ def build_duplex_audio_reply_meta(
         },
     }
 
+    if _context_appends is not None:
+        return [_prefill_receipt(envelope, _context_appends, source, unit_ms)]
+
     # ---- events：与 decisions 逐条镜像 + audit 13 键（与官方 mock 逐键一致）----
     events = [
         {
@@ -505,3 +517,56 @@ def build_duplex_audio_reply_meta(
             "actions": actions,
         }
     ]
+
+
+def _prefill_receipt(envelope, appends, source, unit_ms):
+    """Build b02 evidence from each live worker append and its emitted actions."""
+    decisions = envelope["trajectory"]["decisions"]
+    events, actions = [], []
+    for d, append in zip(decisions, appends, strict=True):
+        index = d["unit_index"]
+        ids = append["sampled_ids"]
+        if append["kind"] != "live" or list(ids) != d["token_ids"]:
+            raise ValueError(f"prefill b02 live token ownership mismatch on unit {index}")
+        force_listen = append["force_listen"]
+        if force_listen is not (d["phase"] == "prefix"):
+            raise ValueError(f"prefill b02 worker force_listen differs from the live window on unit {index}")
+        if force_listen and (d["kind"] != "listen" or d["text"]):
+            raise ValueError(f"prefill b02 observed a non-listen decision in shared prefix unit {index}")
+        observation = list(append["input_ids"])
+        audit = dict(unit_index=index, start_ms=index * unit_ms, prompt_tokens=len(observation),
+                     audio_rows=sum(right - left for left, right in append["audio_spans"]),
+                     input_token_ids=observation, forced=force_listen)
+        events.append(dict(kind=d["kind"], text=d["text"], turn_eos=d["turn_eos"],
+                           token_ids=list(ids), epoch=0, flush_tts=False, audit=audit))
+        for step, (token, lp, eligible) in enumerate(zip(
+                ids, append["sampled_log_probs"], append["sampled_trainable"], strict=True)):
+            sampled = bool(eligible) and not force_listen
+            trainable = sampled and d["phase"] == "window"
+            if not math.isfinite(lp):
+                raise ValueError(f"non-finite log probability on unit {index}, step {step}")
+            actions.append(dict(unit_index=index, step=step, token_id=int(token),
+                                position=append["prompt_length"] + step,
+                                sampled=sampled, greedy=False, trainable=trainable,
+                                loss_mask=trainable, logprob=float(lp), prefix_replayed=force_listen))
+    return dict(**envelope["identity"], unit_ms=unit_ms, shared_prefix_units=envelope["shared_prefix_units"],
+                prefix_input_units=envelope["shared_prefix_units"], episode_offset_ms=source["episode_offset_ms"],
+                scheme01=envelope, events=events, actions=actions)
+
+
+@register_reply_meta_builder("duplex_audio_prefill")
+def build_duplex_audio_prefill_reply_meta(timeline, tokenizer, decision_token_ids, unit_seconds, qa=None, *,
+                                         duplex_meta=None, request_meta=None):
+    """Score actual generated live decisions. The teacher-provided context has no reward actions."""
+    if not (duplex_meta or {}).get("scheme01_context_prefill") or unit_seconds != 0.96:
+        raise ValueError("prefill b02 requires a context dataset and the native 960 ms clock")
+    req = request_meta or {}
+    if req.get("sampling_enabled") is not True:
+        raise ValueError("prefill b02 requires sampled rollout actions in both training and validation")
+    if any(req.get(key) is None for key in ("sample_id", "member", "group_size", "policy_version")):
+        raise ValueError("missing actual b02 rollout identity")
+    appends = req["context_appends"]
+    if not appends:
+        raise ValueError("missing live prefill worker observations")
+    return build_duplex_audio_reply_meta(timeline, tokenizer, decision_token_ids, unit_seconds, qa,
+                                         duplex_meta=duplex_meta, request_meta=req, _context_appends=appends)

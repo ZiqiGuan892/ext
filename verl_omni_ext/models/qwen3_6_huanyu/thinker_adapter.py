@@ -136,9 +136,12 @@ class Qwen36HuanyuThinkerAdapter(OmniModelBase):
         if os.environ.get("MINICPMO_USE_PRECOMPUTE", "0") == "1":
             raise ValueError("Set MINICPMO_USE_PRECOMPUTE=0 for Huanyu: Whisper caches are not compatible; use online encoding")
         engine_cache_dir = os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
-        use_cache = os.environ.get("HUANYU_USE_PRECOMPUTE", "0") == "1" or bool(engine_cache_dir)
+        b800_tq = os.environ.get("B800_INPUT_TRANSPORT") == "tq"
+        if b800_tq and not freeze_audio:
+            raise ValueError("B800 TQ sends projected audio embeddings and requires a frozen audio encoder and projector")
+        use_cache = b800_tq or bool(engine_cache_dir) or os.environ.get("HUANYU_USE_PRECOMPUTE", "0") == "1"
         if use_cache:
-            if not engine_cache_dir and not os.environ.get("HUANYU_EMBED_CACHE_DIR"):
+            if not b800_tq and not engine_cache_dir and not os.environ.get("HUANYU_EMBED_CACHE_DIR"):
                 raise ValueError(
                     "Huanyu cached forward requires HUANYU_EMBED_CACHE_DIR "
                     "or HUANYU_ENGINE_EMBED_CACHE_DIR"

@@ -343,57 +343,6 @@ class AgentLoopWorkerTQDuplex(AgentLoopWorkerTQBase):
                     sidecar["scheme01_validation_step"] = int(trajectory["step"])
                 self._attach_duplex_sidecar(agent_loop, sidecar)
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            # 全段 prefill 样本偶尔会返回空 response（例如整段都是 listen 且
-            # 流在 decision 之前结束）。上游 postprocess 会对空 response_mask
-            # 执行 rm_scores[-1]，IndexError 直接杀掉整个 batch；这里补一个
-            # listen token 让空样本仍能进入训练/统计，不改变有内容样本。
-            if not list(getattr(output, "response_ids", None) or []):
-                listen_id = self.tokenizer.convert_tokens_to_ids("<|listen|>")
-                if not isinstance(listen_id, int) or listen_id < 0:
-                    raise RuntimeError(f"tokenizer has no <|listen|> token: {listen_id!r}")
-                output.response_ids = [listen_id]
-                output.response_mask = [1]
-                output.response_logprobs = []
-            # 兜底：decode 段里只要出现真实文本 token（assistant 回复），就必须
-            # 参与 loss。assembly 的 framing/control token 仍保持 mask=0；这里只
-            # 修正被错误标成 0 的普通文本 token，不把 listen/audio 占位拉进梯度。
-            _ids = list(getattr(output, "response_ids", None) or [])
-            _text_pos: list[int] = []
-            if _ids:
-                _special_names = (
-                    "<|audio_start|>", "<|audio_end|>", "<unk>", "<unit>", "</unit>",
-                    "<|listen|>", "<|speak|>", "<|chunk_eos|>", "<|turn_eos|>",
-                    "<|tts_pad|>", "<|interrupt|>", "<|tts_bos|>", "<|im_start|>", "<|im_end|>",
-                )
-                _special = set()
-                for _name in _special_names:
-                    _tid = self.tokenizer.convert_tokens_to_ids(_name)
-                    if isinstance(_tid, int) and _tid >= 0:
-                        _special.add(_tid)
-                _text_pos = [i for i, t in enumerate(_ids) if int(t) not in _special]
-                if _text_pos:
-                    _m = list(getattr(output, "response_mask", None) or [])
-                    if len(_m) != len(_ids):
-                        _m = [1 if i in set(_text_pos) else 0 for i in range(len(_ids))]
-                    else:
-                        _m = [1 if i in set(_text_pos) else int(_m[i]) for i in range(len(_ids))]
-                    output.response_mask = _m
-                    logger.debug(
-                        "[duplex] rescued %d assistant text token(s) into response_mask "
-                        "(response_len=%d, mask_sum=%d)",
-                        len(_text_pos), len(_ids), sum(_m),
-                    )
-            _mask = list(getattr(output, "response_mask", None) or [])
-            if not any(_mask):
-                raise RuntimeError(
-                    "[duplex] response_mask is all zero after assembly: "
-                    f"response_len={len(getattr(output, 'response_ids', None) or [])}, "
-                    f"first_ids={(list(getattr(output, 'response_ids', None) or [])[:16])}, "
-                    f"text_positions={_text_pos[:16]}. "
-                    "The engine produced no trainable decision/text token; reward will be "
-                    "nonzero but actor loss/grad_norm stay zero. Refusing the silent "
-                    "zero-gradient step."
-                )
             # huanyu_metadata：官方 duplex_audio_sync trainer 的 validate_training_groups
             # 逐条读（identity 四元组 + scheme01 envelope + 音频指纹）。envelope 是
             # builder 在 rollout 侧产的 reply_meta，TQ 写回前在这里组装进 kwargs。

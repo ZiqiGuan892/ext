@@ -206,80 +206,14 @@ def _patch_route_output(original, __patch_signature__=None):
     return _route_output
 
 
-def _token_row(value: Any) -> list[int] | None:
-    """把 wire 上的 tensor / 行列表摊平成单个请求的 token 列表。"""
-    tolist = getattr(value, "tolist", None)
-    if callable(tolist):
-        try:
-            value = tolist()
-        except Exception:  # noqa: BLE001 - wire boundary
-            return None
-    if not isinstance(value, (list, tuple)) or not value:
-        return None
-    if isinstance(value[0], (list, tuple)):
-        value = value[0]
-    try:
-        return [int(token) for token in value]
-    except (TypeError, ValueError):
-        return None
-
-
-def _prompt_metadata_for_output(module: Any, output: Any) -> dict[str, object]:
-    """从 data-plane output 提取 prior/live exact prompt 元数据。
-
-    该逻辑原本在 vllm-omni 的 data_plane.py 内；迁到 compat 后服务进程
-    不需要维护上游源码 diff。只读取引擎已有的 wire 字段，不改写输出。
-    """
-    sources: list[Mapping[str, object]] = []
-    direct_decision = module.get_duplex_output_decision(output)
-    direct_metadata = getattr(direct_decision, "metadata", None)
-    if isinstance(direct_metadata, Mapping):
-        sources.append(direct_metadata)
-    for attr_name in ("multimodal_output", "_multimodal_output", "_custom_output"):
-        value = getattr(output, attr_name, None)
-        if isinstance(value, Mapping):
-            sources.append(value)
-    outputs = getattr(output, "outputs", None)
-    completion = outputs[0] if isinstance(outputs, list) and outputs else None
-    completion_mm = getattr(completion, "multimodal_output", None) if completion is not None else None
-    if isinstance(completion_mm, Mapping):
-        sources.append(completion_mm)
-
-    content: list[int] | None = None
-    unit: list[int] | None = None
-    for source in sources:
-        if content is None:
-            content = _token_row(source.get("duplex_prompt_token_ids"))
-        if unit is None:
-            value = source.get("duplex_unit_input_ids")
-            if value is None:
-                value = source.get("input_token_ids")
-            unit = _token_row(value)
-    if not content:
-        return {}
-    result: dict[str, object] = {"duplex_prompt_token_ids": content}
-    if unit:
-        result["duplex_unit_input_ids"] = unit
-        if len(unit) <= len(content) and content[-len(unit):] == unit:
-            result["duplex_token_offset"] = len(content) - len(unit)
-    return result
-
-
 def _wrap_project_output(original):
     """原生成器跑完后，若什么也没产出且是 text-only auto_responds，补发 delta。"""
 
     def project_output(self, output, *, context=None):
-        module = importlib.import_module(self.__class__.__module__)
-        prompt_meta = _prompt_metadata_for_output(module, output)
         emitted = False
         for item in original(self, output, context=context):
             emitted = True
-            if prompt_meta and isinstance(item, Mapping):
-                merged = dict(item)
-                merged.update(prompt_meta)
-                yield merged
-            else:
-                yield item
+            yield item
         if emitted:
             return
         yield from _maybe_emit_text_delta(self, output, context)

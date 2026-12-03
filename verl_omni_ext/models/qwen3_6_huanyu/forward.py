@@ -15,12 +15,7 @@ from types import MethodType
 import torch
 from torch.nn import functional as F
 
-from .audio_alignment import (
-    audio_span_bounds,
-    find_audio_bounds,
-    insert_audio_embeddings,
-    validate_audio_chunk_lengths,
-)
+from .audio_alignment import find_audio_bounds, insert_audio_embeddings
 from .aqa_position_ids import restore_huanyu_aqa_positions
 
 
@@ -261,6 +256,7 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
     @wraps(getattr(original_forward, "__func__", original_forward))
     def forward(self, *args, **kwargs):
         cache_enabled = kwargs.pop("huanyu_cache_enabled", None)
+        context_data = {k: _unwrap(kwargs.pop(k)) for k in tuple(kwargs) if k.startswith("huanyu_context_")}
         scheme01_placeholders = _lengths(kwargs.pop("huanyu_scheme01_audio_placeholder_id", None))
         cached_audio = kwargs.pop("huanyu_cached_audio_embeds", None)
         cached_vision = kwargs.pop("huanyu_cached_vision_embeds", None)
@@ -295,7 +291,7 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
             raise ValueError("Huanyu forward builds audio embeddings from input_ids; inputs_embeds is unsupported")
         if use_precompute:
             modes = _lengths(cache_enabled)
-            if len(modes) != ids.shape[0] or any(mode not in (1, 2) for mode in modes):
+            if len(modes) != ids.shape[0] or any(mode not in (1, 2, 3) for mode in modes):
                 raise ValueError("Huanyu strict cache mode requires cached inputs for every sample; no online fallback")
             if modes.count(2) != len(scheme01_placeholders):
                 raise ValueError("Missing or extra B800 cache placeholder metadata")
@@ -305,17 +301,26 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
             if (any(kwargs.get(key) is not None and kwargs[key].numel() for key in ("image_grid_thw", "video_grid_thw"))
                     and kwargs.get("position_ids") is None):
                 raise ValueError("Huanyu cached images/videos require processor-generated multimodal position_ids")
-            samples = _cached_samples(
-                ids, _feature_chunks(cached_audio), _feature_chunks(cached_vision),
-                _lengths(lengths), _lengths(chunk_counts), _lengths(image_counts),
-                kwargs.get("image_grid_thw"), marker_ids, image_token_id, spatial_merge_size,
-                embedding.weight.shape[-1],
-                video_chunks=_feature_chunks(cached_video),
-                video_counts=_lengths(video_counts) if video_counts is not None else [0] * len(ids),
-                video_grids=kwargs.get("video_grid_thw"), video_token_id=video_token_id,
-                native_placeholders=[next(native_ids) if mode == 2 else None for mode in modes],
-            )
+            if 3 in modes:
+                if any(mode != 3 for mode in modes):
+                    raise ValueError("context-prefill and legacy rows mixed within actor microbatch")
+                from .context_inputs import actor_samples
+                samples, prefills = actor_samples(ids, context_data, embedding.weight.shape[-1], kwargs.get("attention_mask"))
+            else:
+                prefills = None
+                samples = _cached_samples(
+                    ids, _feature_chunks(cached_audio), _feature_chunks(cached_vision),
+                    _lengths(lengths), _lengths(chunk_counts), _lengths(image_counts),
+                    kwargs.get("image_grid_thw"), marker_ids, image_token_id, spatial_merge_size,
+                    embedding.weight.shape[-1],
+                    video_chunks=_feature_chunks(cached_video),
+                    video_counts=_lengths(video_counts) if video_counts is not None else [0] * len(ids),
+                    video_grids=kwargs.get("video_grid_thw"), video_token_id=video_token_id,
+                    native_placeholders=[next(native_ids) if mode == 2 else None for mode in modes],
+                )
             active = {"owner": self, "ids": ids, "samples": samples, "calls": 0}
+            if prefills is not None:
+                active["scheduled_prefills"] = prefills
             token = _ACTIVE_AUDIO.set(active)
             try:
                 output = original_forward(*args, **kwargs)
@@ -329,10 +334,7 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
                                                cached_video, video_counts)):
             raise ValueError("Huanyu cached inputs require HUANYU_USE_PRECOMPUTE=1 on training workers")
         batch, lens = _prepare_features(features, lengths)
-        # 一次扫描出每行音频 span 边界：计数（切 encoder chunk）与长度校验
-        # 复用同一份 bounds，避免同一 prompt 扫两遍。
-        row_bounds = [audio_span_bounds(row, **marker_ids) for row in ids]
-        actual_counts = [len(bounds) for bounds in row_bounds]
+        actual_counts = (ids == start_token_id).sum(dim=1).tolist()
         if require_audio_only:
             if batch is None or any(count == 0 for count in actual_counts):
                 raise ValueError("Huanyu audio training requires audio in every AQA sample on every rank")
@@ -359,11 +361,12 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
         if len(chunks) != len(lens):
             raise ValueError("Huanyu encoder returned a different number of audio chunks")
         samples, cursor = [], 0
-        for bounds in row_bounds:
-            sample_chunks = chunks[cursor:cursor + len(bounds)]
-            validate_audio_chunk_lengths(bounds, [chunk.shape[0] for chunk in sample_chunks])
+        for row in ids:
+            count = int((row == start_token_id).sum())
+            sample_chunks = chunks[cursor:cursor + count]
+            bounds = find_audio_bounds(row, [chunk.shape[0] for chunk in sample_chunks], **marker_ids)
             samples.append((sample_chunks, bounds))
-            cursor += len(bounds)
+            cursor += count
         if cursor != len(chunks):
             raise ValueError(f"Huanyu audio token spans {cursor} != encoded chunks {len(chunks)}")
         active = {"owner": self, "ids": ids, "samples": samples, "calls": 0}

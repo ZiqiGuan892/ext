@@ -76,6 +76,8 @@ def discard_session(session_id):
 
 def b800_discard_inputs(self, session_id: str):
     """RPC releasing any rows left after cancellation, partial prefill or error."""
+    from . import context_worker_buffer
+    context_worker_buffer.discard(session_id)
     discard_session(session_id)
 
 
@@ -85,7 +87,10 @@ def b800_input_transport_probe(self):
 
 
 def install_rpc(worker_cls):
-    for method in (b800_input_transport_probe, b800_take_inputs, b800_discard_inputs):
+    from .context_worker_buffer import b800_context_live_tokens, b800_take_context_inputs
+
+    for method in (b800_input_transport_probe, b800_take_inputs, b800_discard_inputs,
+                   b800_take_context_inputs, b800_context_live_tokens):
         existing = getattr(worker_cls, method.__name__, None)
         if existing is not None and existing is not method:
             raise RuntimeError(f"Conflicting B800 worker RPC on {worker_cls.__name__}: {method.__name__}")

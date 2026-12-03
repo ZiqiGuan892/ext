@@ -315,19 +315,6 @@ class HuanyuProcessor:
             raise ValueError("Huanyu engine audio cache requires duplex_waveform_sha256")
         ref_sha = engine_ctx.get("ref_audio_sha256")
         ref_sha = ref_sha if isinstance(ref_sha, str) and ref_sha else None
-        prior_shas = engine_ctx.get("prior_audio_sha256") or ()
-        if not isinstance(prior_shas, (list, tuple)) or not all(
-            isinstance(sha, str) and sha for sha in prior_shas
-        ):
-            raise ValueError(
-                "Huanyu engine audio cache prior_audio_sha256 must be a list of non-empty sha256 strings"
-            )
-        prior_shas = [str(sha) for sha in prior_shas]
-        if len(groups) < (1 if ref_sha else 0) + len(prior_shas):
-            raise ValueError(
-                "Huanyu engine audio cache item count mismatch: "
-                f"audios={len(groups)} ref={'yes' if ref_sha else 'no'} prior={len(prior_shas)}"
-            )
         hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
         audio_embeds = []
         for item_index, chunks in enumerate(groups):
@@ -346,11 +333,8 @@ class HuanyuProcessor:
                 )
             if item_index == 0 and ref_sha is not None:
                 key = engine_cache.ref_key(ref_sha)
-            elif (1 if ref_sha else 0) <= item_index < (1 if ref_sha else 0) + len(prior_shas):
-                key = engine_cache.prior_key(prior_shas[item_index - (1 if ref_sha else 0)])
             else:
-                # live unit：dataset 的 user audio 指纹 + live 0-based unit index。
-                unit_index = item_index - (1 if ref_sha else 0) - len(prior_shas)
+                unit_index = item_index - (1 if ref_sha is not None else 0)
                 key = engine_cache.unit_key(waveform_sha, unit_index)
             audio_embeds.append(
                 engine_cache.read_entry(root, key, expected_tokens=tokens, hidden_size=hidden)
@@ -358,7 +342,7 @@ class HuanyuProcessor:
         if not getattr(self, "_engine_cache_read_reported", False):
             print(
                 f"[huanyu-engine-cache] training read: items={len(audio_embeds)} "
-                f"ref={'yes' if ref_sha else 'no'} prior={len(prior_shas)} "
+                f"ref={'yes' if ref_sha else 'no'} "
                 f"tokens={[int(embedding.shape[0]) for embedding in audio_embeds[:6]]} "
                 f"total_tokens={sum(int(embedding.shape[0]) for embedding in audio_embeds)} "
                 f"waveform={waveform_sha[:12]}",
@@ -418,18 +402,15 @@ class HuanyuProcessor:
             "image_bound": torch.tensor(image_bounds, dtype=torch.long).reshape(-1, 2),
         }
 
-    def _scheme01_cached_inputs(self, input_ids, kwargs):
+    def _scheme01_cached_inputs(self, input_ids, kwargs, bundle=None):
         """Bind native encoder outputs to the unmodified B800 placeholder IDs."""
         from . import engine_cache
         from .audio_alignment import find_audio_bounds
 
-        root = self.engine_embedding_cache
-        if not root:
-            raise ValueError("B800 replay requires the rollout embedding cache")
         request_key = kwargs["duplex_waveform_sha256"]
         spans = kwargs["scheme01_audio_spans"]
         if not spans:
-            raise ValueError("B800 trajectory has no audio spans")
+            raise ValueError("B800 replay requires audio spans")
         placeholder = kwargs["scheme01_audio_placeholder_id"]
         counts = [end - begin for begin, end in spans]
         bounds = find_audio_bounds(torch.as_tensor(input_ids).reshape(-1), counts,
@@ -439,32 +420,58 @@ class HuanyuProcessor:
         if left_pad < 0 or bounds != [(a + left_pad, b + left_pad) for a, b in spans]:
             raise ValueError("B800 audio positions changed between rollout and Actor processing")
         hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
-        embeddings = []
-        for index, (count, digest) in enumerate(zip(counts, kwargs["scheme01_embedding_digests"], strict=True)):
-            chunk = engine_cache.read_entry(root, engine_cache.unit_key(request_key, index),
-                                            expected_tokens=count, hidden_size=hidden)
+        transport = kwargs.get("scheme01_input_transport", "file")
+        if transport == "tq":
+            if not isinstance(bundle, dict) or bundle.get("request_key") != request_key:
+                raise ValueError("B800 TQ audio bundle missing or bound to a different request")
+            shape = bundle.get("shape")
+            if (not isinstance(shape, (list, tuple)) or any(type(dim) is not int for dim in shape)
+                    or tuple(shape) != (len(spans), 12, hidden) or any(count != 12 for count in [s[1]-s[0] for s in spans])):
+                raise ValueError(f"B800 TQ audio shape {shape!r} does not match the recorded spans and hidden size")
+            raw = bundle.get("bf16")
+            if not isinstance(raw, bytes) or len(raw) != len(spans) * 12 * hidden * 2:
+                raise ValueError("B800 TQ payload length does not match its BF16 shape")
+            import numpy as np
+            words = np.frombuffer(raw, dtype="<u2").astype(np.uint16, copy=True)
+            embeddings = torch.from_numpy(words).view(torch.bfloat16).reshape(tuple(shape))
+            if not torch.isfinite(embeddings).all():
+                raise ValueError("B800 TQ audio bundle contains NaN/Inf")
+        elif transport == "file":
+            if bundle is not None or not self.engine_embedding_cache:
+                raise ValueError("B800 file transport requires the rollout embedding cache")
+            embeddings = torch.stack([
+                engine_cache.read_entry(self.engine_embedding_cache, engine_cache.unit_key(request_key, index),
+                                        expected_tokens=count, hidden_size=hidden)
+                for index, count in enumerate([s[1]-s[0] for s in spans])
+            ])
+        else:
+            raise ValueError(f"Unknown B800 input transport {transport!r}")
+        for index, (chunk, digest) in enumerate(zip(embeddings, kwargs["scheme01_embedding_digests"], strict=True)):
             if digest is not None:
-                raw = chunk.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
-                if hashlib.sha256(raw.tobytes()).hexdigest() != digest:
+                bits = chunk.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
+                if hashlib.sha256(bits).hexdigest() != digest:
                     raise ValueError(f"B800 unit {index}: cached embedding differs from native worker receipt")
-            embeddings.append(chunk)
         return {
             "huanyu_audio_lengths": torch.empty(0, dtype=torch.long),
             "huanyu_audio_chunk_counts": torch.tensor([len(embeddings)]),
             "huanyu_audio_bounds": torch.tensor(bounds, dtype=torch.long),
-            # FSDP concatenates samples on dim 0; keep one [12, hidden] matrix per unit.
-            "huanyu_cached_audio_embeds": torch.stack(embeddings, dim=0),
+            "huanyu_cached_audio_embeds": embeddings,
             "huanyu_cached_image_counts": torch.tensor([0]),
             "huanyu_cached_video_counts": torch.tensor([0]),
             "huanyu_scheme01_audio_placeholder_id": torch.tensor([placeholder]),
-            "huanyu_cache_enabled": torch.tensor([2]),  # native B800 cache carries token counts rather than mel frame counts
+            "huanyu_cache_enabled": torch.tensor([2]),
         }
+
 
     def build_multi_modal_inputs(self, input_ids, multi_modal_data, mm_processor_kwargs=None):
         data = multi_modal_data or {}
         kwargs = dict(mm_processor_kwargs or {})
+        if "duplex_context_request_id" in kwargs:
+            from .context_inputs import processor_inputs
+            hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
+            return processor_inputs(input_ids, data.get("duplex_context_audio"), kwargs, hidden)
         if "scheme01_audio_spans" in kwargs:
-            return self._scheme01_cached_inputs(input_ids, kwargs)
+            return self._scheme01_cached_inputs(input_ids, kwargs, data.get("scheme01_audio_bundle"))
         vision = {**self._vision(data.get("images")), **self._video(data.get("videos"))}
         features, lengths, groups = self._audio(data.get("audios"), kwargs.get("sampling_rate", self.sampling_rate))
         inputs = {**vision, **self._bound_inputs(input_ids, features, lengths, groups, vision)}
@@ -479,7 +486,6 @@ class HuanyuProcessor:
             engine_ctx = {
                 "waveform_sha256": waveform_sha,
                 "ref_audio_sha256": kwargs.get("duplex_ref_audio_sha256"),
-                "prior_audio_sha256": kwargs.get("duplex_prior_audio_sha256"),
             }
         self._use_embedding_cache(inputs, vision, features, lengths, groups=groups, engine_ctx=engine_ctx)
         return inputs
@@ -594,10 +600,10 @@ def build_huanyu_processor(model_path, model_config, *, install_bridge=True, use
     if use_cache:
         cache_dir = os.environ.get("HUANYU_EMBED_CACHE_DIR", "")
         if not cache_dir:
-            if not engine_cache_dir:
+            if not engine_cache_dir and os.environ.get("B800_INPUT_TRANSPORT") != "tq":
                 raise ValueError(
                     "HUANYU_USE_PRECOMPUTE=1 requires HUANYU_EMBED_CACHE_DIR "
-                    "or HUANYU_ENGINE_EMBED_CACHE_DIR"
+                    "or HUANYU_ENGINE_EMBED_CACHE_DIR or B800_INPUT_TRANSPORT=tq"
                 )
             # 引擎缓存模式：音频 embedding 来自 rollout，不需要预计算缓存对象。
         else:
