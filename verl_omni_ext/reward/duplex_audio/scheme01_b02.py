@@ -17,6 +17,36 @@ BONUS = 0.3
 SPEAK = 248089
 
 
+def onset_audit(sample, unit_index):
+    """Read the units on either side of the scorer's actual onset from the native receipt."""
+    envelope = sample.context['scheme01']
+    decisions = envelope['trajectory']['decisions']
+    start, stop = envelope['shared_prefix_units'], envelope['stop_unit']
+    focus = {start, stop} if unit_index is None else {unit_index - 1, unit_index, unit_index + 1}
+    events = {e['audit']['unit_index']: e for e in sample.events if e.get('audit')}
+    actions = {i: [] for i in focus}
+    window_loss_tokens = 0
+    for action in sample.actions:
+        i = action['unit_index']
+        if start <= i <= stop and action['loss_mask']:
+            window_loss_tokens += 1
+        if i in focus:
+            actions[i].append(action)
+    units = []
+    for i in sorted(focus):
+        if not 0 <= i < len(decisions):
+            continue
+        d = decisions[i]
+        audit = events[i]['audit']
+        obs = audit['input_token_ids']
+        units.append(dict(unit=i, phase=d['phase'], kind=d['kind'], turn_eos=d['turn_eos'],
+                          body=d['text'][:96], input_tail=obs[-8:],
+                          emitted_ids=d['token_ids'], sampled=[a['sampled'] for a in actions[i]],
+                          loss_mask=[a['loss_mask'] for a in actions[i]], force_listen=audit['forced']))
+    return dict(sample_id=sample.sample_id, member=sample.member, window=[start, stop],
+                window_loss_tokens=window_loss_tokens, onset_unit=unit_index, units=units)
+
+
 def event_clock(unit):
     return (unit + 1) * 960 + (0 if (unit + 1) % 31 == 0 else 80)
 
@@ -103,7 +133,9 @@ def response_timing(trajectory, opportunity, evaluation=None):
         return dict(result, status='premature_new_turn')
     speaks = [d for d in segment if SPEAK in d['token_ids']]
     if not speaks or SPEAK not in onset['token_ids']:
-        raise RewardUnavailable('[Reward] Body output lacks the expected native speak token')
+        error = RewardUnavailable('[Reward] Body output lacks the expected native speak token')
+        error.onset_unit = onset['unit_index']
+        raise error
     if speaks[0]['decision_time_ms'] < ready:
         return dict(result, status='premature_new_turn')
     if kind in ('semantic_pause', 'semantic_complete') and any(
