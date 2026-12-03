@@ -71,6 +71,7 @@ export NNODES=1 NUM_NPUS=16 NPUS_PER_NODE=16 ROLLOUT_TP=4 ROLLOUT_MAX_NUM_SEQS=1
 # Stage 0 otherwise caps max_num_seqs at the value in its deploy profile.
 export DUPLEX_MAX_SESSIONS="$ROLLOUT_MAX_NUM_SEQS"
 export TRAIN_BATCH_SIZE=16 PPO_MINI_BATCH_SIZE=16 ROLLOUT_N=1 TRAIN_MAX_SAMPLES=16
+export ROLLOUT_TEMPERATURE="${ROLLOUT_TEMPERATURE:-0.7}"
 export TOTAL_TRAINING_STEPS=1 TOTAL_EPOCHS=1 VAL_BEFORE_TRAIN=false TEST_FREQ=-1 SAVE_FREQ=-1 RESUME_MODE=disable
 export B800_SHARE_ALIGNED=0 B800_VAL_ONLY=0 B800_INPUT_TRANSPORT=file
 export DUPLEX_REPLY_META_BUILDER=duplex_audio DUPLEX_STREAMING_OBSERVATION_SOURCE=engine
@@ -101,6 +102,8 @@ exec bash "$entry" "${args[@]}" \
     data.custom_cls.path=pkg://verl_omni_ext.plugins.scheme01.b800_context_dataset \
     data.custom_cls.name=Scheme01B800ContextDataset \
     actor_rollout_ref.rollout.calculate_log_probs=true \
+    "actor_rollout_ref.rollout.temperature=$ROLLOUT_TEMPERATURE" \
+    "++ray_kwargs.ray_init.runtime_env.env_vars.DUPLEX_PREFILL_REPORT_TEMPERATURE=\"$ROLLOUT_TEMPERATURE\"" \
     "++ray_kwargs.ray_init.runtime_env.env_vars.DUPLEX_MAX_LIVE_SECONDS=\"0\"" \
     "++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_DUPLEX_LOGIT_DUMP_DIR=\"$HUANYU_DUPLEX_LOGIT_DUMP_DIR\"" \
     trainer.v1.trainer_mode=omni_sync \

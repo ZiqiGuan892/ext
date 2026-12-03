@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
 import os
 from typing import Any
 
@@ -104,19 +105,40 @@ def _logprob_demand(sampling_metadata) -> tuple[bool, int, dict[int, list[int]],
     return wants, num_logprobs, scored_token_ids, max_num_logprobs
 
 
+def _prefill_report_temperature(prefix: str) -> float | None:
+    if prefix != "minicpmo50" or os.environ.get("HUANYU_RAW_ROLLOUT_LOGPROBS") != "1":
+        return None
+    value = os.environ.get("DUPLEX_PREFILL_REPORT_TEMPERATURE")
+    if value is None:
+        return None
+    temperature = float(value)
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"DUPLEX_PREFILL_REPORT_TEMPERATURE must be finite and positive, got {value!r}")
+    return temperature
+
+
 def _report_distribution(self, logits, sampling_metadata, row_idx: int, *, prefix: str):
     """采样时用的行为分布（全词表、惩罚 + 温度），返回 log_softmax 行。
 
     force-listen 行拿到的是 one-hot mask 后的 logits，必须换成 mask 前的快照
     （``prepare_duplex_sampling`` wrapper 保存），否则 logprob 恒为 0。
 
-    ``HUANYU_RAW_ROLLOUT_LOGPROBS=1`` 时改为报告原始模型分布（无重复惩罚、无
-    温度），与训练 actor 的 ``old_log_probs`` 语义一致。它只影响
-    ``rollout_log_probs`` 诊断字段，不影响实际采样；用于把训推一致性指标与
-    「行为分布变换」解耦。
+    x16 smoke 在 raw 模式用 actor 的温度归一化门控前的 logits。
+    其他 raw 调用沿用温度 1。原生采样器已在进入这里之前选好 token。
     """
     report_logits_map = getattr(self, f"_verl_{prefix}_force_listen_report_logits", None) or {}
     report = report_logits_map.pop(row_idx, None)
+    temperature = _prefill_report_temperature(prefix)
+    if temperature is not None:
+        before_gate = getattr(self, "_verl_prefill_report_logits", {}).pop(row_idx, None)
+        if before_gate is None:
+            raise RuntimeError(f"x16 prefill: missing pre-gate logits for sampled row {row_idx}")
+        result = F.log_softmax(before_gate.float() / temperature, dim=-1).squeeze(0)
+        _report_duplex_snapshot_once(
+            "prefill_actor_logprobs",
+            f"[prefill-smoke-logprob] source=pre_gate actor_temperature={temperature:g}",
+        )
+        return result
     report_logits = (report if report is not None else logits).clone()
     if os.environ.get("HUANYU_RAW_ROLLOUT_LOGPROBS", "0") == "1":
         return F.log_softmax(report_logits.float(), dim=-1).squeeze(0)
@@ -152,6 +174,9 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
             }
         except Exception:  # noqa: BLE001 - 标注失败不阻断正常采样
             self._verl_duplex_row_request_seqs = {}
+        actor_report = _prefill_report_temperature(prefix) is not None
+        if actor_report:
+            self._verl_prefill_report_logits = {}
         clones: dict[int, torch.Tensor] = {}
         if getattr(self, "model_stage", None) == "llm" and logits.ndim == 2:
             for row in rows:
@@ -160,6 +185,10 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
                     clones[row_idx] = logits[row_idx : row_idx + 1].clone()
         setattr(self, report_attr, {})
         original(self, logits, sampling_metadata, rows)
+        if actor_report and _logprob_demand(sampling_metadata)[0]:
+            # The native prepare hook can also gate rows with multiple legal tokens.
+            # Keep the pre-gate rows until the sampler returns the emitted IDs.
+            self._verl_prefill_report_logits = clones
 
         token_ids = getattr(self, f"_{prefix}_native_duplex_token_ids")()
         listen_id = int(token_ids.get("listen_token_id", -1))
