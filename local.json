@@ -1,0 +1,2657 @@
+{
+  "format": "python-shell-source-sha256-v1",
+  "files": {
+    "__init__.py": {
+      "sha256": "77b004226eab1dabb0a10224efc1656d533b19f8c89652d0740ebf95cfc523b3",
+      "bytes": 6799
+    },
+    "_patchkit.py": {
+      "sha256": "6f844174b03bb69a5488c6ec636e3370f32f78b1428beb2e77f03a4d7652f728",
+      "bytes": 18116
+    },
+    "algos/__init__.py": {
+      "sha256": "f21cd1d4e582a38979824f2ad5bbafd34b7a680dbb7dc5453bf27d8192267013",
+      "bytes": 616
+    },
+    "algos/adv_est.py": {
+      "sha256": "00f25f0187a81afb21071944fd7495d9123c41edc1430bddf3e9d9dcdc00dbfd",
+      "bytes": 2143
+    },
+    "algos/policy_loss.py": {
+      "sha256": "db3996dab0a99779db6745c5d6d58a4a7ef7d6132639787a86be387553013dc9",
+      "bytes": 2416
+    },
+    "data/__init__.py": {
+      "sha256": "fa414f52fd7396f191cc7c98105d68d4e6b5f6790344eb8943ee44ffd49f7b82",
+      "bytes": 1132
+    },
+    "data/_vendor/ks3_stub.py": {
+      "sha256": "d779b5d156a842ebddd2a7ef57f851aeb88f111019391f3a128f903e07cee051",
+      "bytes": 1198
+    },
+    "data/_vendor/metadata_api_service/__init__.py": {
+      "sha256": "e8c6d86e9256d91f2c32364be10c94a69f28d8e78320134450d9dc4e904081d8",
+      "bytes": 126
+    },
+    "data/_vendor/metadata_api_service/__main__.py": {
+      "sha256": "686b09682495358998d119be30ca14c89b55ab38b63f546582cc350aac9da118",
+      "bytes": 396
+    },
+    "data/_vendor/metadata_api_service/app.py": {
+      "sha256": "bacc7153f3b50d290f6cb2eb16ddf76c570a6d832a284290e5e651cb4ff35cf4",
+      "bytes": 5809
+    },
+    "data/_vendor/metadata_api_service/client.py": {
+      "sha256": "da8c8e39a5d11edda8780c062e065ee26f1413b6565f98172c184bd8d2bd009b",
+      "bytes": 4053
+    },
+    "data/_vendor/metadata_api_service/metadata_store.py": {
+      "sha256": "791c23c3a2283111b1f3d7155276301b46f1d777f1614ccc8c8c3b28f44a582a",
+      "bytes": 14363
+    },
+    "data/_vendor/metadata_api_service/models.py": {
+      "sha256": "c76d1eba38dd2e8c9e270b7a5781bd38a4ea06d87a4d0bd428cde9d98721b1b5",
+      "bytes": 1403
+    },
+    "data/_vendor/metadata_api_service/query_cli.py": {
+      "sha256": "dc79ee67097442df3aafd98e29948954b35cfc47877f8506b791c0d7ae5b9c3f",
+      "bytes": 4997
+    },
+    "data/_vendor/metadata_api_service/repository.py": {
+      "sha256": "d84d1c8e0a1026c36969a3468a9bc7f52e352518de649fb5093a9332d312be61",
+      "bytes": 13899
+    },
+    "data/_vendor/metadata_api_service/start_metadata_api_service.sh": {
+      "sha256": "266c5c5a437124a1c56e4327287c24a9dbc36495ed1647ab764fd988d1f528fa",
+      "bytes": 7664
+    },
+    "data/_vendor/minicpmo_lazy_torchaudio.py": {
+      "sha256": "7064e731fd317a587ff20461886f0df5f6a1cdc026dd69716374c1820fb43966",
+      "bytes": 3025
+    },
+    "data/_vendor/modelbest_audio_dataset/__init__.py": {
+      "sha256": "94b21b73755f01e472b758bbe72bdf1d5541be4927534ed667d0c7bed5727b02",
+      "bytes": 93
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/llm_pipeline/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/llm_pipeline/ctc_align.py": {
+      "sha256": "cd57e46353077e3ec8f81b05c8b1e1a75ab49d92a9a7920654a60e64db6f844c",
+      "bytes": 10318
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/llm_pipeline/punc.py": {
+      "sha256": "771ac1a07cc35e4bb3637b652bd5fe8170805ba54e8e7859e3a94bafc1705a42",
+      "bytes": 1638
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/punc_recover/utils.py": {
+      "sha256": "4db6fcb357a1824a8f0af3f9d73a874e02eefd49c9615b924f6d94f56a9fc67a",
+      "bytes": 3321
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/__init__.py": {
+      "sha256": "f045ac53bc2935ab0a746fe4ba06c1c5c83049dd7c8cb5e840ce556b91dda76a",
+      "bytes": 685
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/asr_schema.py": {
+      "sha256": "3aaa9242c38e4871473d92234ebc8c13a525d570ac375db3d083803de3e45f94",
+      "bytes": 3218
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/sample_level_schema.py": {
+      "sha256": "8cdb934e11a964578b153c8bcbf5a3c87a6dc0317d4549b518e1efef1288fade",
+      "bytes": 15554
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/segment_processor.py": {
+      "sha256": "174ab08f2744eb76d5ddc20d11c6b26689c5ef5bcf24b03222cd3bbda37b3bcb",
+      "bytes": 5334
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/segment_schema.py": {
+      "sha256": "92e151bfe3d9ea36641b01509cf9535afa2817c40bdc4ebaa4bc2eb8a6f04020",
+      "bytes": 11344
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/sense_voice.py": {
+      "sha256": "27327909d7c76c8a6bff4cee2216184165aa3b176dd68a0c1f48020f3917d54f",
+      "bytes": 32616
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/text_align_sense_voice/tokenizer_util.py": {
+      "sha256": "f579520a439f99c807eef2755ec8b63a0ff7b1881c3403941922f2e4a490c3c1",
+      "bytes": 4403
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/vad/__init__.py": {
+      "sha256": "fad5d3871c6bb5b103954509a4bf492879444da45eae0fd8c3aca084f3ae905a",
+      "bytes": 61
+    },
+    "data/_vendor/modelbest_audio_dataset/algorithms/vad/vad_schema.py": {
+      "sha256": "6dde11f8184a60ae744afff3442bb4c185b7022af833c7e7706c5b3bc2b5b65d",
+      "bytes": 11668
+    },
+    "data/_vendor/modelbest_audio_dataset/core/__init__.py": {
+      "sha256": "1147b56956401ce1d12d5653621d7f7388142a852cda36fc6887f4266e44dbbb",
+      "bytes": 84
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/__init__.py": {
+      "sha256": "3821df5084a6fc069fcb4fca094f695e47c3750985ea546e14ec5c34923b2d91",
+      "bytes": 393
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/constructor.py": {
+      "sha256": "61cdc9e5ab873d996953173a0ebb4bfe45ceae6402681a969b294f64d5dec424",
+      "bytes": 16194
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/dataset_info_adjuster.py": {
+      "sha256": "a07b48825b5806e18cc41ead5afa4d9af2a7dba17d21b307f3b139e42fc1ebe2",
+      "bytes": 16940
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/dataset_info_yaml.py": {
+      "sha256": "779ae4a6e45eb0190fc89d0550cf6f56d819d5c4f29fb9298c4c1f2d2491b7eb",
+      "bytes": 12039
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/magic_range.py": {
+      "sha256": "e3bf56c4a0ac83633e9012c23331cb9a9fbf8fd9efb1b21b09637a1568949bac",
+      "bytes": 31529
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/mb_dataloader_segment.py": {
+      "sha256": "30d5ffb6f03783af2002c166cdcaad925b76ac02a072f8bd8dd50be85d587607",
+      "bytes": 14585
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/multi_list_pool_iterator.py": {
+      "sha256": "425b07796fcaadeea272b3bb6a63809ed298c71506bbb610bd86d98276323182",
+      "bytes": 12335
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/other_dataset_info.py": {
+      "sha256": "399e1704ef62c722f746dec73a40e5efabf00fd0d38308427125bb2601734c2c",
+      "bytes": 3562
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/register.py": {
+      "sha256": "360d7c5f3c4d2a48ed826c43eb5834b221de932ebf69d6e065c44e6122e93749",
+      "bytes": 6425
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/registered_dataset_info.py": {
+      "sha256": "ecb05e0db8451254d4b19fa10d02b23169f267722c479e095b0ee0b760575463",
+      "bytes": 6937
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/segment_utils.py": {
+      "sha256": "6fb6527f7dd59aeef492c69a97cf5f127011f07ffba722a185b729d3e4163678",
+      "bytes": 6513
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/stats_client.py": {
+      "sha256": "734cca5585546f50c68fb6670852704e65afdf677b34e454f909a56f81a59987",
+      "bytes": 12570
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/stats_server.py": {
+      "sha256": "59fb3bb7a7032c873363940d3959a95f4f3d452c9a56b9d7324a0d48631cf92f",
+      "bytes": 25032
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/validate_datasets.py": {
+      "sha256": "2b7e686953b53e01adb67f79b871a9801293be9ddcbdb5aac7b99bfdfaf93938",
+      "bytes": 40231
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/weight_adjuster.py": {
+      "sha256": "6bc86b46cc50ca1a64c808cc192553bbe2c9b5664a2d339261f76be2e2ac66a1",
+      "bytes": 21190
+    },
+    "data/_vendor/modelbest_audio_dataset/core/dataloader/wrapped_extra_info.py": {
+      "sha256": "c925721d6a2111e62b805ec20598747bfe8010f1cf51a8ef05df1a62a515e222",
+      "bytes": 727
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/__init__.py": {
+      "sha256": "73e0a2c2f6bbd98e084b18f7576c0c9e2125565692c0f0ee73a897b834963e7d",
+      "bytes": 363
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/base_multi_columns_processor.py": {
+      "sha256": "3bcb8d7dd9a564706256b20c39a70ad5409af62ba655fd8f69bc61cc70264168",
+      "bytes": 2824
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/base_processor.py": {
+      "sha256": "2e5a22bac818b52d6d0317628c4018d11c68a09b19056fc5fa0bce362e17da1f",
+      "bytes": 1018
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/__init__.py": {
+      "sha256": "fc30ddd3052ed38c2aa966208d80fed04b3fbb43ea4ee8d248c31edec697e3bd",
+      "bytes": 2268
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/example/__init__.py": {
+      "sha256": "d8fd0a501e2e86c42a75a42fb6cdbf347bce614a6f332f88cf5fb9f4035cb2b2",
+      "bytes": 285
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/example/demo.py": {
+      "sha256": "f9ef2c2085bcb28d1774643f4744b4c649401a8f68434cc982045723b55560fe",
+      "bytes": 9513
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/example/demo_gpu.py": {
+      "sha256": "5deec14131163fece7d268b02047aeecde4575f0f489f0e8177b98d565ab9a00",
+      "bytes": 8712
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/example/demo_processors.py": {
+      "sha256": "60554f5e873b90d30e4ff308232e4771ec632064837f904c8a6ab4ad0af66390",
+      "bytes": 3004
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/example/viewer_demo.py": {
+      "sha256": "3f74c4bb096e51e9e55a2c801c802147bb6e7cc550b7448cb07c5fee76585ed8",
+      "bytes": 8613
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/__init__.py": {
+      "sha256": "88c0fd9dfe35ded92f7984af36a5d114a0615306cf22ca53c39fdca102cfef79",
+      "bytes": 835
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/executor.py": {
+      "sha256": "4a278cb4e703e95bf5cb8324abfe8309f989d868a4bd7740b9e1c133279f0053",
+      "bytes": 11431
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/parallel_executor.py": {
+      "sha256": "be3dc25dcf0a249e0e208e01fb82eb37a2d301cb4f04e71a02c488ba10c09ba1",
+      "bytes": 15311
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/plan.py": {
+      "sha256": "86cb5c814e3c0bbc9c379fdf7b355495cd46aac21d1b647dc2134e8ae7c1dfef",
+      "bytes": 1456
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/planner.py": {
+      "sha256": "d66362e7f3e865789af62c61784ac3f0aac5c91f553018a25af4499eebc8588a",
+      "bytes": 4037
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/processor_runner.py": {
+      "sha256": "33b18c360d912bc6fe7f730cfc03737c6b0541f408da72b3952a6b5b615c2b4b",
+      "bytes": 50819
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/subprocess_worker.py": {
+      "sha256": "c777a02f1ad7d062083b772b3db07049886ef0415a484e32c426e02ec4e4e08e",
+      "bytes": 9215
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/execution/subprocess_worker_persistent.py": {
+      "sha256": "3bd74b203e6d21d559fc822350c15b61aab4a7d66fb5656ecbffd9d84b272b9b",
+      "bytes": 12850
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/graph/__init__.py": {
+      "sha256": "5f6694d22764b70c204f0e7cf153824d7e7b33e21a4460a8773e0358bdb7f2e0",
+      "bytes": 931
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/graph/builder.py": {
+      "sha256": "b16e9de8466e72870eb5d200ab6636fd25eb27475c1f3c7c36fb14944cb985fa",
+      "bytes": 3052
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/graph/computation_graph.py": {
+      "sha256": "fc67fcd4cb991dd9ac1644094575f8b6ba49046db4f958d8bdc3d750f30023a8",
+      "bytes": 2611
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/graph/nodes.py": {
+      "sha256": "35c889d06a2bd607490a6c1f272d88e2fdae2847cc8b3a06d700305c6e481a40",
+      "bytes": 3286
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/graph/validator.py": {
+      "sha256": "7e8ad57eaa557662d25e0e46a3cfdaeb3241a946d978004a349cd9c423582a66",
+      "bytes": 3931
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/metadata.py": {
+      "sha256": "21097b77059aa1a0cdf24be23fee55fe94c084ba901540a0826a26a510a2fd6a",
+      "bytes": 7878
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/__init__.py": {
+      "sha256": "5ac4bfb8a15c404b4c2ed0cd0e36ec72e5983051925700a7fb98795ba83eb43f",
+      "bytes": 1232
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/dataset_definition.py": {
+      "sha256": "2b6ce957b91adfcf8ff9c5937935d2a1b3ec42feeda1a5602d0c7a23c33bdab0",
+      "bytes": 6246
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/feature.py": {
+      "sha256": "a86eb75963c9702b6754da3212139197402faf1c51a984ea3b8e88ab6a1e269f",
+      "bytes": 9188
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/metaclass.py": {
+      "sha256": "fd232930eb32ab0f1e5cc713b15a0edd368485f3d67e026196af934ca03f851b",
+      "bytes": 24760
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/processor_call.py": {
+      "sha256": "d9621122c6d8218e0c48d6c8c54c21098aeb89351c4041fab9c0112280fd5527",
+      "bytes": 3015
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/recording/wrapper.py": {
+      "sha256": "e0129ac20765dea1fe5e4d2c3d0fcd0e864b5967b7acd8b25c36cab6e5236ddc",
+      "bytes": 19739
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/storage/__init__.py": {
+      "sha256": "dc2d70ac2ecd9996050c581a700a858f8e2930ae34e4aed04d1adb1c987e0f82",
+      "bytes": 951
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/storage/file_manager.py": {
+      "sha256": "fd5f3b4318b40c4b6319693407cfbb4e8efc32823d5ab4e3075e88ca866f6ff9",
+      "bytes": 5425
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/storage/serializer.py": {
+      "sha256": "2543be8a9cbcd2494565b0a0575f9f892d1886434a202bd61614386e6e930749",
+      "bytes": 11777
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/validation/__init__.py": {
+      "sha256": "b01ad5d1d26c4924dc942e0f3d3a4d2d7bb8b195832dde401618dcfc5c4edcca",
+      "bytes": 677
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/validation/config_merger.py": {
+      "sha256": "963b7175d3c1590a78136303d63f96a9059c7211eaba1611266d2dafeb48fe2f",
+      "bytes": 3392
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/blueprint_driven_production/validation/definition_validator.py": {
+      "sha256": "38d0d1ffb280471a457f414719ff5beccfe2a8fcbc6ecc2e843aaff794ef50ca",
+      "bytes": 7239
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/log_info.py": {
+      "sha256": "d47e7834d7ddcdbf79bb50420087a35c645eaf144c56baf9748cdb6abc962b28",
+      "bytes": 7832
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/parallel_ray_manager.py": {
+      "sha256": "78c284dbf5bb2d444051f6a484bcfcab43ccbda32103e1a25f2882ed9ff057ff",
+      "bytes": 4834
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_manager.py": {
+      "sha256": "7ba6fdb72703415ffa191c2c2a8141888a4f0c894a9d82953b48735d6c93f5bd",
+      "bytes": 19863
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_multi_partition_benchmark_task.py": {
+      "sha256": "b825c2d06448b4e3bf8f3be566ad3ac3a141380bc578cac68eaadd7dbe66bf39",
+      "bytes": 4821
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_multi_partition_task.py": {
+      "sha256": "6359ba23808b86a507468814fb79dca6fbfb6c9a5b0e051514d932faf8bafb47",
+      "bytes": 12410
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_partition_task.py": {
+      "sha256": "5c3f3ac9d861b14a21f8d0880d17abd149d094e4d57aeeca6764f7c61ca5f32b",
+      "bytes": 17081
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_utils/__init__.py": {
+      "sha256": "06b8a3440db3d5de53c89398a271a62e8d54f8eb152d2d464255a263705514f9",
+      "bytes": 459
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_utils/core_ray_wrapper.py": {
+      "sha256": "ec18ba0223b844968de44bfb0fb5cbe9434f7e0156e1ade4e8f70c9b95ad84f9",
+      "bytes": 9918
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_utils/ordered_tag_queue.py": {
+      "sha256": "9a0cc98a874f8dde62f58da83d4ced83771861b1377fab02933f03633971f364",
+      "bytes": 15713
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_utils/ordered_task_scheduler.py": {
+      "sha256": "58622524cb0a8eb927a4d7cf90e4b7d7172b428fcafe8fc49695459845cabfdf",
+      "bytes": 46537
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/ray_utils/ray_wait_and_get.py": {
+      "sha256": "bf9a9688266e7c115106f370af08fca260e8c2c0ae6889c44850ab55b8eb6c8b",
+      "bytes": 1966
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/sample_based_production/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/sample_based_production/core.py": {
+      "sha256": "683650ae660e3655824f3e50f8bfef87d742d0c0d75a304ab8eec7ca312f4597",
+      "bytes": 8506
+    },
+    "data/_vendor/modelbest_audio_dataset/core/production/sample_based_production/features.py": {
+      "sha256": "94da89d481d998e25803098660d27743e41d71834b8a50c960352a36df203eeb",
+      "bytes": 4842
+    },
+    "data/_vendor/modelbest_audio_dataset/core/scripts/__init__.py": {
+      "sha256": "e9bef676dd70a6225439afad55975d3e3bdb24dbdd8bc17d44e10372eb486ded",
+      "bytes": 67
+    },
+    "data/_vendor/modelbest_audio_dataset/core/scripts/dataset_structure.py": {
+      "sha256": "8ef5c47b6bb3fb7f776955b1caf05cd59840468f03269095d36e34c2937943c6",
+      "bytes": 2496
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/__init__.py": {
+      "sha256": "c7f8719235db0b559baf94243dba7c864d6fbeacbddb490a3e6096ae84d9aa84",
+      "bytes": 626
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/base_dataset_group.py": {
+      "sha256": "4969a3052ffbb29fbd7ef0145655acdb28d1b5c1120b06e7f179f0cefa597f7d",
+      "bytes": 27143
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/base_dynamic_column.py": {
+      "sha256": "7dad2e85df817d6363a312b7a60f6b4dfc916f9a361dcff6fb219af064cfe87f",
+      "bytes": 9948
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/base_static_column.py": {
+      "sha256": "73e9ee17d7adca3cfc1e4e080edcbbdfc1f61b184adb835d7539e44155d3cc3c",
+      "bytes": 45564
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/base_train_unit_iterator.py": {
+      "sha256": "c42de8887d54a9e4919096f5af7d484871317da3de2bedb613438fd3a019e005",
+      "bytes": 12659
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/iterator_availability_stats.py": {
+      "sha256": "f006efaa77ed10b1eca550cc48e37ffafd338d6c10b041af5dd466fe934005d3",
+      "bytes": 6620
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/mb_dataset_center.py": {
+      "sha256": "d7180226b9a722ffe9a183933a8c1efd1338033cd31612628176d11ac3a8bdb6",
+      "bytes": 5686
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/metadata.py": {
+      "sha256": "f1804792b5ce120f273d361ecab113db2a64b99bc373254cb3d393f94a13a29e",
+      "bytes": 3724
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/schema.py": {
+      "sha256": "7733e41dbb58e51cf7e58653ea19812455f2dc7c8770efb6ae1a3de8a2687af0",
+      "bytes": 4414
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/static_columns_dict_data.py": {
+      "sha256": "98fb9e743bb602a10ff6083e6919ce51da94c2dbab82b7fb21e51688d0a95ff8",
+      "bytes": 2331
+    },
+    "data/_vendor/modelbest_audio_dataset/core/shared/stats_models.py": {
+      "sha256": "6fb4f445e14f8c882d0bea5a1b4eae24dd403641376478e7fc836f4b23915d6a",
+      "bytes": 608
+    },
+    "data/_vendor/modelbest_audio_dataset/core/stats.py": {
+      "sha256": "2f241e8352a5e1c675efda3bf77c2b2dadc6474435dbe3506dc305201bbbd4d5",
+      "bytes": 20161
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/__init__.py": {
+      "sha256": "bab5fe9b7a76e3f31252aa820ccaa79e2f302d1201a07e81d02355a8b9600767",
+      "bytes": 532
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/pipeline.py": {
+      "sha256": "90403a540128877a4b45e4e46acf173ccb825cc5c4b2cef7c861a0eac618ca4d",
+      "bytes": 1202
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/result_manager.py": {
+      "sha256": "892290aa7284b08c1cb3e66386aab2201b7847a88fcb6a4d54bc161d8c77c1a3",
+      "bytes": 1978
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/single_column_validator.py": {
+      "sha256": "ffbb496f0c4c11c98048e30cee93e5884933fa97a4f452202932213bd38d5cb4",
+      "bytes": 23269
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/sstable_parallel.py": {
+      "sha256": "1572df863736207e56399a827e39b022fe0cd255fdbd5d6661c62bc53e3cabf1",
+      "bytes": 6705
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/steps.py": {
+      "sha256": "19d2b39b3445484b13ffeca781591e8241be3d9735b3d69cb28ea04a1659dca6",
+      "bytes": 7019
+    },
+    "data/_vendor/modelbest_audio_dataset/core/validation/validation_schemas.py": {
+      "sha256": "800817eff91f6286ce86defb7fc169c63c0b6b40c20f969f39821ed55399f06f",
+      "bytes": 8553
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/__init__.py": {
+      "sha256": "2015062078e059691d4effda01ede463b12c1409d1783bc11c29d1eeea485050",
+      "bytes": 827
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/__init__.py": {
+      "sha256": "519859257c7299896298398627ee80dbc76e7891ea5fe7d3dd96005a5d620819",
+      "bytes": 561
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/dialect_group.py": {
+      "sha256": "fa59e2967995a290053e8b498483d7a7bb55857618bb43a7cbfe8cf7b62f6e8a",
+      "bytes": 360
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/dynamic_columns/__init__.py": {
+      "sha256": "afd235b720b5016a26c5751b01acd35185f3f91b1f28f319767b87e0e00cf28c",
+      "bytes": 65
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/dynamic_columns/dialect_column.py": {
+      "sha256": "8d29065c2a19d2934b0fc79ad0c0f173b7e0bfe496107b2be84b06b130c09f5b",
+      "bytes": 3165
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/iterators/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/iterators/asr_filter.py": {
+      "sha256": "167a574b3f3daa7a9f0cf97dc7c483aa356ce2a5f11b146b7c5f4a22b9048f13",
+      "bytes": 215
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/iterators/asr_iterator.py": {
+      "sha256": "e6513a1a3f548dc04af87ef663dffc663cd86e3f8b8e0e83477d58a2cf87aa6f",
+      "bytes": 197
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/iterators/dialect_tts_iterator.py": {
+      "sha256": "0a5b734889865a8a2be9a8224c7972fa5a6e339f9b409c72dc2b480da9ac8361",
+      "bytes": 1167
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/static_columns/__init__.py": {
+      "sha256": "4ca861d31ee51e7bbe86c23d9773bf1cb21c9269477a13864ff9a39b71911237",
+      "bytes": 1590
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/static_columns/asr_stepaudio2.py": {
+      "sha256": "0ac0bd37ac87ba9e8c341335ebdf3c59fb9efcae20e296d51f3aa266479280f1",
+      "bytes": 5516
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/dialect/shared/static_columns/audio_bytes.py": {
+      "sha256": "d611c33d1cf7f59920b682cc2c9c1ce4b3a0d515265c77165cb8df2488342b5d",
+      "bytes": 5657
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_conv/__init__.py": {
+      "sha256": "568e9a94573004e982f935c9635aa86fe91219396b5c255ef96c2d11385153e9",
+      "bytes": 205
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/__init__.py": {
+      "sha256": "c2fc6edef1d689d7058486b3015996914476f0558ee399b41b1e34dc87b664f8",
+      "bytes": 46
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/mm_sstable_group.py": {
+      "sha256": "b9d9cc65a3976c48e845549103fe96c2da38bece5cd346756dd3a20106432bfd",
+      "bytes": 372
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/dynamic_columns/__init__.py": {
+      "sha256": "748ed39878319acd2f30a73c3df45b80a1943a7116312ea3c3bfc10a66316f7a",
+      "bytes": 97
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/iterators/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/iterators/iter_func.py": {
+      "sha256": "241edb8ac44d2a089c572467c3cb6418047d9dfc4a7b69c6beb6b2ea1c8b8c63",
+      "bytes": 638
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/iterators/utils.py": {
+      "sha256": "8e206b340a3d4d265ea3e44cb1fd45bc743c6cdccebc9754e1a1920759d41c1a",
+      "bytes": 35353
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/static_columns/__init__.py": {
+      "sha256": "78a422e2d0248559d24249721bc2fa56e04774bf50a3ba7395aa4cb9ac8092df",
+      "bytes": 91
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/static_columns/audio_processed.py": {
+      "sha256": "d762e084573af42d22ccb2b0bd0e1cead6adc59735ed3d0e2547d0ebe2f31f83",
+      "bytes": 3533
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/mm_sstable/shared/static_columns/mm_message.py": {
+      "sha256": "00da7199116e0b84f01fca45cb69b608ef8ca13d0b709e9aedef644ad93ef774",
+      "bytes": 3005
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/__init__.py": {
+      "sha256": "c2fc6edef1d689d7058486b3015996914476f0558ee399b41b1e34dc87b664f8",
+      "bytes": 46
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/omni_duplex_group.py": {
+      "sha256": "b8c842f89439c00f38ede47b9ed567c6296d19529fc5340268cc6febfa6d9e1c",
+      "bytes": 378
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/converters.py": {
+      "sha256": "7da762ce01f8a3b0a061dc731c65940391be814789a4858d1489044746b36d22",
+      "bytes": 521
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/data_quality/__init__.py": {
+      "sha256": "d208a8fb56d37a406d8f4481be6cc9d50a471265ef48a47870f71775e7a2df0d",
+      "bytes": 74
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/data_quality/bh_quality.py": {
+      "sha256": "67024d9d2ecd253b53c84c4c2ccdc19ce2cee238d9dbc1cb8d75076e0824f3c8",
+      "bytes": 2283
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/dynamic_columns/__init__.py": {
+      "sha256": "155d95399b46fbedf4e5daa916ce0b9de3768526744897b8f5d5b21cdae64202",
+      "bytes": 123
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/dynamic_columns/omni_duplex_column.py": {
+      "sha256": "db386c21b192af6b72783fa535f418c46e98a33b6a676a813a1915931f11cc2e",
+      "bytes": 7576
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/ensemble.py": {
+      "sha256": "288d66b2d29557603624daacd0baf412636e224adc744d0893cba90d9eb68b66",
+      "bytes": 6676
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/get_ref_audio.py": {
+      "sha256": "6fe89b60d6083a197d23df1520f392a7b5e4e9d0035ba13319ce63e3e09b682b",
+      "bytes": 4907
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/iterators/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/iterators/omni_duplex_streaming_conv_iterator.py": {
+      "sha256": "ea3cfd21e60d5085e9f4f519ab7fcada15603bb25184ce01a01f02385153ee14",
+      "bytes": 132
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/omni_chat_messages.py": {
+      "sha256": "4d6281ec45eff4aba91f4acfab9f44760db0a9bc451d87d312a14e886ef1d4ce",
+      "bytes": 5895
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/omni_duplex_type.py": {
+      "sha256": "c0827c1a31fbc3b1f11ea0b6be43402df89f74b8058136a7c59ec34d5c3fac11",
+      "bytes": 1904
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omni_duplex/shared/static_columns/__init__.py": {
+      "sha256": "c361b4c11fe3d25e618866e464c4d35f05bb13b410cb7c70aac0cfc3c01a2d6e",
+      "bytes": 598
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omnisft/__init__.py": {
+      "sha256": "5924ce9540005b6fb6476b3af34e393a62764bf66159b8ca239816bdb3027de6",
+      "bytes": 176
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omnisft/omnisft_group.py": {
+      "sha256": "63d30fa905d411ea76d6dc74c6c8734b5e5722fac38ed65307ede91fd6e2cc2f",
+      "bytes": 361
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/omnisft/shared/__init__.py": {
+      "sha256": "1ab439e1aa366c9db3764c690ef1f0e3df60803d14fb0e1000a342d4bca32a12",
+      "bytes": 89
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/__init__.py": {
+      "sha256": "ca9e1d2778950138248b05f1cc65e8af826f6296a301abd7132d279a857a0c56",
+      "bytes": 1311
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/passage_level_group.py": {
+      "sha256": "44671c6ab9035a5e3deb2a08f9da9267f2d038195c30128a026767709b2ae827",
+      "bytes": 387
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/dynamic_columns/__init__.py": {
+      "sha256": "4e0ba2fcfba8117237b2be282e3cdb963688d158f4eb4d61c2c9f5060cf68480",
+      "bytes": 866
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/dynamic_columns/audio_with_annotations.py": {
+      "sha256": "573d1c747834d925464d3b6c4176c774408c664b9331983bbc2492f1bcdc746d",
+      "bytes": 55964
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/dynamic_columns/video.py": {
+      "sha256": "85ff4a1c0a46761b0c7687723ab4ef4c8359013a17508c87df43f6132917dad3",
+      "bytes": 5230
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/asr_filter.py": {
+      "sha256": "1ec39fb05bfdd31309af7f59bf450efc8f9f40986c5afd2815cc6818ccf17289",
+      "bytes": 310
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/asr_iterator.py": {
+      "sha256": "7ece633c52a6fe9e5feb1f9d61aade47e609edb327dd7faba953a5a75782b3d1",
+      "bytes": 121
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/omni_conv_iter_v3.py": {
+      "sha256": "ea3cfd21e60d5085e9f4f519ab7fcada15603bb25184ce01a01f02385153ee14",
+      "bytes": 132
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/raw_conv_iterator.py": {
+      "sha256": "7bb201056546984cd469580e2f2749ffa29bbf9090df73933a09e41318770326",
+      "bytes": 184
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/iterators/tts_iterator.py": {
+      "sha256": "6f6091e7e156a5763bdea7a70089d23f4e0eda66f7f878a88900a320d7e84df4",
+      "bytes": 224
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/static_columns/__init__.py": {
+      "sha256": "92565ab93229d72075aa6b69d4bcaa2181e87dda06a0d16378e2ff039854d131",
+      "bytes": 893
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/static_columns/asr_paraformer_from_vocal_align_whisper_from_raw.py": {
+      "sha256": "04811d8a8cbc0ea2e3a129c9873ae68ef8a947994aefb7a06ebf395fa4250a53",
+      "bytes": 12804
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/static_columns/asr_whisper.py": {
+      "sha256": "aac92d5d2e274578fc4cc9f99818cf603e1d82ba1fb034296340317df354c333",
+      "bytes": 10036
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/passage_level/shared/static_columns/text_align_sense_voice_from_asr_whisper_vocal.py": {
+      "sha256": "09842873cb251aee474fb6ae057f944502256148b3ff155bea74647a9a425dc9",
+      "bytes": 4414
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/shared/train_units/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/shared/train_units/duplex_type.py": {
+      "sha256": "78ca59a5516359dc87ec8aa7f0c13d8681ebd9e091eff9fde88fd422d3152f02",
+      "bytes": 173605
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/shared/train_units/mm_iter_type.py": {
+      "sha256": "32372266018a9d81be3fcb7005dca1e4804c9de19aada830e9eb0a407bc00b3c",
+      "bytes": 205905
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/shared/train_units/sliding_window.py": {
+      "sha256": "8de48e2acfcc494a5a2371b9aa4762d8229497532d91d65594c9364e431679e4",
+      "bytes": 34372
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/__init__.py": {
+      "sha256": "e202c65466b691ea2afb83ddcd5404671373b00e3f92d2095d1e53279ae46579",
+      "bytes": 756
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/shared/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/shared/iterators/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/shared/iterators/sk_mimick_iterator.py": {
+      "sha256": "163c62c502d558985cfd6b09a7bee1929a7afedb4223d0fc2019f93fda7171ec",
+      "bytes": 689
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/shared/iterators/sk_raw_iterator.py": {
+      "sha256": "0de866ecdc5ca7d2519e6c3e4597a0553f9782f0224c915785a46dfc64df4304",
+      "bytes": 1299
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/shared/iterators/sk_voiceclone_iterator.py": {
+      "sha256": "f54592e54463ac18b88007c02691f28eed9572b4b471d77f2758d67ce3abfae3",
+      "bytes": 421
+    },
+    "data/_vendor/modelbest_audio_dataset/datasets/single_sk/single_sk_group.py": {
+      "sha256": "fdfd53584912ee0480d0e4806baf0ae1c7b11b439a1dcae3070b5130ce40240a",
+      "bytes": 367
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/__init__.py": {
+      "sha256": "5d64322b02d9b78bd65f6da266fad0bb6b540fa258742501b15807b1c231b0f0",
+      "bytes": 2064
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/cached_mbtable_partition.py": {
+      "sha256": "8e4342db23404cbea02f7e7543f4bfe93bc97705a1b663577b6daee80be07a72",
+      "bytes": 10379
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/idx_trace.py": {
+      "sha256": "85246817959a8da63bae4a5bc60746fe3c39098a1243d54a0988476e4936a14a",
+      "bytes": 2087
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/json_bytes_model.py": {
+      "sha256": "78515aa179d3b72f50c8d1ed8e29c57fe97c6ae7673dc7cec1299ee81fa87f46",
+      "bytes": 5140
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ks3_mbtable_iterator.py": {
+      "sha256": "dc44348083ee622ca1634c2a7a0890d5706e8d5b41b4c4ed6204bdbcf9efb5e9",
+      "bytes": 3207
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/parallel_sstable_writer.py": {
+      "sha256": "27a5215ceaadbef49873871a1c79f6fe86a7fea8e99357e22bd042f9b46b252b",
+      "bytes": 15138
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/process_pool_reader.py": {
+      "sha256": "14d29d71a9728ba5679d992d5df721f1c8f726b005736e5ef1ebb2b105cbfcee",
+      "bytes": 13408
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ranged_dataloader/__init__.py": {
+      "sha256": "9d6aac392007ebb97837245f36d1ed00ffec209a8963194d62c4a33522d43e10",
+      "bytes": 290
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ranged_dataloader/ranged_modelbest_dataloader.py": {
+      "sha256": "3912ec1acd7949e8ec760f07c8055f9a01e7b14915416b64ab93fa500d211154",
+      "bytes": 11718
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ranged_dataloader/ranged_prefetch_chunk_dataset.py": {
+      "sha256": "939d36a43c0673f5e9a77ac0e8cfad1d0e4732d18b6c7f5f929890bcd958ec5e",
+      "bytes": 40059
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ranged_dataloader/ranged_segment_dataset.py": {
+      "sha256": "01d90286163d2929de4c48c5cfe3acbe6c42bbff610139ece31c09eaf890a81b",
+      "bytes": 6485
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/ranged_dataloader/ranged_weighted_dataset.py": {
+      "sha256": "78d8d8acf912c437d7ed7787019cce327ee9cc201c6a951396620902226be818",
+      "bytes": 47267
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/schema/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/schema/aishell_mesh.py": {
+      "sha256": "5a6b5f9b16765f1fdde1606f74633a2db2140d085fffb9b60caae9bf7afe0fb2",
+      "bytes": 7129
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/schema/audio_asr_segment.py": {
+      "sha256": "d1d9fa369294b2cdacb26eb509c49f859f7e2f48e9ebe872517093a987733b67",
+      "bytes": 2160
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/schema/raw_audio_sample.py": {
+      "sha256": "f3d59cb53cd93c90cfc6a0ebd2e2322872800a5754fc72222c703e56959d2e58",
+      "bytes": 1919
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/schema/raw_video_sample.py": {
+      "sha256": "1447fe09ddddd0e3efdeeec6133ac11e864cc83b1774842413e79e4864319423",
+      "bytes": 3103
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/sstable_folder_writer.py": {
+      "sha256": "79ab84291886f2bcf9aba09573ef640f3d95ce5d0bde6f13c1b83e858f31765a",
+      "bytes": 11010
+    },
+    "data/_vendor/modelbest_audio_dataset/modelbest_sdk_toolkits/zip_mbtable_partition_iterator.py": {
+      "sha256": "12a5e810ea0953830c5067ab3f344b5e5723561a32bd417c6f6f20ace3d0a848",
+      "bytes": 4100
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/__init__.py": {
+      "sha256": "cc2f27851342cb171b2dd0cb1bf0916ac2ac2384f18fdc960dc9df2b46289586",
+      "bytes": 1349
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_duplex/__init__.py": {
+      "sha256": "d02937b34a33567bbdc4f98d1d604e06e30ed2790fab6330ef33f326251a6c41",
+      "bytes": 860
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/__init__.py": {
+      "sha256": "2e56963e4cc3a4ae6427de7f84afb82f6d54377376f0494f80562cd31d1093ba",
+      "bytes": 1211
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/configs/__init__.py": {
+      "sha256": "307479fc707a60af4599c729503c0a7e62a2af1c91a29c11d20cabf47be9cab0",
+      "bytes": 741
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/__init__.py": {
+      "sha256": "b75ecfc99cf9717f9e262d36eae6e094f16760dd433cd943e350021ce42122b0",
+      "bytes": 1656
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/column.py": {
+      "sha256": "0f23bd24317a9903e246550da3bc7c583f3261c8ebeb033a11e8068b5a1091f6",
+      "bytes": 4597
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/group.py": {
+      "sha256": "d843ae194f8e37f295435fac8f470ae3baa2af1f206752cbd80077d1012c19e1",
+      "bytes": 1010
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/iterator.py": {
+      "sha256": "0469ba84eb0fa1596caad058e6f609dcaf00b6b6bbcf120896ccd382bfdecbee",
+      "bytes": 30835
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/lufs_normalizer.py": {
+      "sha256": "6a5ab846222f4e6e47046cdc72941dc0a082c3ba811ca065be40a84d742c9f7d",
+      "bytes": 21548
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/system_prompt_strategy.py": {
+      "sha256": "53d0ebed8cfe052e0071bb29b5c22af5e48e19e5f8489e5fbb56207b26315e03",
+      "bytes": 31455
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based/shared/train_unit.py": {
+      "sha256": "1a758dbcfa7aa83717844c10c30d1bd5125bb598e9d948cfe70e2b21007459fd",
+      "bytes": 1162
+    },
+    "data/_vendor/modelbest_audio_dataset/single_column_datasets/audio_turn_based_sft/__init__.py": {
+      "sha256": "33c6daea5f8ed345a444eb5c0bd185b3cb5546ed7c57a2011429730924570f43",
+      "bytes": 1544
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/__init__.py": {
+      "sha256": "5fa9633fe059e7fe79acb508a0fe97d0b103a608d75b65bf5d7ccdf0791bb1f0",
+      "bytes": 205
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/__init__.py": {
+      "sha256": "41f0110ec61acf194a9df6cdb5c2c4fb5b4b353f44c06fc638fe8a50ff021af1",
+      "bytes": 1235
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/adapters/__init__.py": {
+      "sha256": "6e205e79d39e029aced0a7449dace5cd3aab8d1d9d9f89f659c813af87d57263",
+      "bytes": 315
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/adapters/sensevoice_adapter.py": {
+      "sha256": "312274816d6ef96043a6b24d0dccdc805adcf8bd5f334945bdf892ccade9f32f",
+      "bytes": 1596
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/ensemble.py": {
+      "sha256": "8a9a8c1dc3c60836cc90601c7dbf9073b47ac967c9b66973089bba7c9fce6531",
+      "bytes": 792
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/__init__.py": {
+      "sha256": "ab4da36077b2ac9736583f9a0ef39b05c603a47a44adfb568b2fd2a10ea29872",
+      "bytes": 997
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/base.py": {
+      "sha256": "7cf52c2b0818e73cb448e68046f465da5d714be6033cf1848a202e436de0762d",
+      "bytes": 4120
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/ctc_track.py": {
+      "sha256": "17908acf4985183f2648e44dd551c7e3efa430b67772013d393614cd74947aec",
+      "bytes": 17751
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/speaker_track.py": {
+      "sha256": "f91d02ba15a3da106332ee543cb8f48b2b8db7d3fe4777f33a0f6e56479b7175",
+      "bytes": 896
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/vad_ctc_track.py": {
+      "sha256": "69258fe37c61a63907f7a7e987cb2e0587abe45d1457cebb104ca006315cbdc2",
+      "bytes": 10843
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/tracks/vad_track.py": {
+      "sha256": "31320af3a8e8d461531a830cd02a82907827110407d61de1752d02f480de22db",
+      "bytes": 860
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/train_unit/__init__.py": {
+      "sha256": "338069947ea1a4ed4a2e14735dac74c89e5bf2a282cc76a0bd1c0497d6c344cb",
+      "bytes": 1076
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/train_unit/audio_chat_duplex.py": {
+      "sha256": "9c8a196b0b794d5b1e97867cd35471a5d7ddee25a5cb4bb8dfce0c2472c00328",
+      "bytes": 13264
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/train_unit/audio_chat_turn_based.py": {
+      "sha256": "bfc67a2d0b012330d8d56a3ab7f3613ae8f87a4ca0d8cf7a0aacf29200134796",
+      "bytes": 13201
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/train_unit/content_item.py": {
+      "sha256": "2dbf7cf3ca42821d80cb4bceedd41a314394c08d4fadb856bdcf6d460f212be5",
+      "bytes": 11531
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/audio/train_unit/metadata/__init__.py": {
+      "sha256": "0e22761a09570a2c187859ff47641e7b1761648fb8fc3a5782a0d4cfeecdcb81",
+      "bytes": 663
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/__init__.py": {
+      "sha256": "19e5d475cd94b95bd4d7a9723181e3f5f4375b6a55bcd045c3757890a3452046",
+      "bytes": 1287
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_ht/__init__.py": {
+      "sha256": "b29cfc6ec511287c1bc5fe3ebfebdd6c2d6445062552872f9fc7950eb56ec0c1",
+      "bytes": 1768
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_ht/ref_audio.py": {
+      "sha256": "e44e36a5789c12195ef312bcf1478485871ad466902e90aae7d2c4abafc682dd",
+      "bytes": 10477
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_ht/speaker.py": {
+      "sha256": "7b48507959638b37187b4320def56e3357e0867ae56e960b7708a2e238137e6f",
+      "bytes": 3847
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_ht/system_prompt.py": {
+      "sha256": "dd44a77bba3e58e9fd444e7565e1ae39227ed404870274ba37895c474c3737ef",
+      "bytes": 6255
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_mb/__init__.py": {
+      "sha256": "0cacc5c0de69aaf687fa8a9b1946ead5d24c2b7064bb69eb72a4f90d41a865ee",
+      "bytes": 2418
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_mb/character_prompt.py": {
+      "sha256": "b5273ae686e01ed74f69aeb003be0a81a986aba272bbdc12ddae6d110752edf2",
+      "bytes": 15566
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_mb/quality.py": {
+      "sha256": "a8c0e7b8327a5f32efb3fbc92867a05c441fb0f6fe7a47bc6b232872cf4f4350",
+      "bytes": 7933
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/bh_mb/ref_audio.py": {
+      "sha256": "1e570e83d7f4102883ed85f113b5c8e21737fd513184b2068b626e6e3d178601",
+      "bytes": 6696
+    },
+    "data/_vendor/modelbest_audio_dataset/unified_data/dataset_specific/ref_audio_router.py": {
+      "sha256": "bf5f01c92e389c541e587c6d96628b8a2d0a79a8ccfa87735911c05c1b6a928c",
+      "bytes": 3775
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/__init__.py": {
+      "sha256": "e525ae5e5265d7d0c3722b371a7dfab7e07f6f691b398b2fd9de72eefe64b3dd",
+      "bytes": 96
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/__init__.py": {
+      "sha256": "5bde52d0368966d1d9a3ea26e34d20bd1f84e84b519878524a9dd4fa93ec3e24",
+      "bytes": 3518
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/benchmark_metadata_speed.py": {
+      "sha256": "c80a1ba610bdd3da6c39e94f2412d0f6b0f1ea3b5d10e89cb264b247c8f64b7e",
+      "bytes": 7967
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/ffmpeg_processor.py": {
+      "sha256": "02ca63d3c452e1fada0d8c02024bc8faa23ef839806c81e1a4fb60b3cc32e706",
+      "bytes": 16877
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/benchmark/build_performance_model.py": {
+      "sha256": "a23033679e80e4d7e895f72c9f3a59fbcbce6db1a6b42140b7aae7947f43a999",
+      "bytes": 8311
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/benchmark/config_schema.py": {
+      "sha256": "95bdd6c22d9530ac3947b81bbb07adc1aa0201ae3ed7841d49d395fb2e78b46c",
+      "bytes": 1283
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/benchmark/framework.py": {
+      "sha256": "c7b63151b41a9b023678de0eeb7e12d922db8fc9adee789c96a83d829e0949ff",
+      "bytes": 19126
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/benchmark/loader.py": {
+      "sha256": "16a477ef522bb9914d9592e6a30f1a909e788184348fe5d4d6b706c8ead8c0ea",
+      "bytes": 3391
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/benchmark/report_performance_model.py": {
+      "sha256": "15b4347b6cf2d2cb14657347644e75cfeaf10f7f31e4931b30f2cfb323b1eaf7",
+      "bytes": 3835
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/datatypes/base.py": {
+      "sha256": "0be2c25886f5fe3f3de6d16f1f1e03ac5fb0c89743e80b56edd3902f74ee31c3",
+      "bytes": 2365
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/datatypes/carriers.py": {
+      "sha256": "8bf498b2fb28aa8374963da670965c9da264d17e28588252e54b0ad5f921f68d",
+      "bytes": 2057
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/base.py": {
+      "sha256": "1e24db60bb6903b0ad6e06e0fdda4702a822461f2809b380cfb9aa28873c72f3",
+      "bytes": 6294
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/from_bytes_to_tensor.py": {
+      "sha256": "193e9bd4688da4c7f906c0efb6dcfc800dc0d50e027fbb4abf587712c7d37e78",
+      "bytes": 4478
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/from_tensor_to_numpy.py": {
+      "sha256": "28976c0dfb12e458d2fcf2f89372c3e6eca7bacbc1ecb11bdec2f6f92d33f555",
+      "bytes": 1422
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/mp3_info_parser.py": {
+      "sha256": "a65f59b9851b72e7b1a7ce02184318d18346d8866da1a9c85f654719f0121c14",
+      "bytes": 44148
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/noise_generator.py": {
+      "sha256": "a42e8d68bd43bb264ff06b9791390e95db7d1ee93373af031c4f399d6059a45e",
+      "bytes": 8196
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/pydub_conversions.py": {
+      "sha256": "95e41498ac5fa1b792f1cf9ab9d08bbf6b740039fd744b727f8c0cfddb806fa7",
+      "bytes": 5181
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/internal/operators/transformations.py": {
+      "sha256": "7c70b77ab89b17f915d4fd16e1363ba1498eafc881f6d21add3f614469d334db",
+      "bytes": 3473
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/lazy_audio.py": {
+      "sha256": "033ac80a33831588a731abf7eaaa90c76fd7bde60b90814b3a1bb38c8d79a8d0",
+      "bytes": 14665
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/legacy.py": {
+      "sha256": "1e6af641f062a2e8efafb91699b0b20c6203a6005ed960b98a9bdf52fc7ac97e",
+      "bytes": 32817
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/legacy_reimpl.py": {
+      "sha256": "8fa70c51af7ef654e95b360c4d411162eaf4e0abeeafc5deec5d86799fe44f8c",
+      "bytes": 30870
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/misc.py": {
+      "sha256": "d6f0d07e762ec95d3e4c26a438414033f6f02d3b8cb03e9cdac0435895e6063c",
+      "bytes": 36453
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio/schema.py": {
+      "sha256": "58da0e57593a43d53e1fe0655766fdde8d80f7484a25a21529e6badd0c3ba827",
+      "bytes": 10322
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio2omni.py": {
+      "sha256": "c6bc860e4703e70b40e9f7759e917b63dd966022cbb86ed481550c61d37d12bc",
+      "bytes": 76942
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio_prompts.py": {
+      "sha256": "470967f1b9826d92b0b18384579c895240f55a73dd8e54cb28b0f5a72d6bce50",
+      "bytes": 2286
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/audio_tensor.py": {
+      "sha256": "dbf153bc19b9ce6e4532092cb28393d736354fe48cacc68c49bec8a5f470af0d",
+      "bytes": 21002
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/batch_iterator.py": {
+      "sha256": "db2a4d696e26b1f4e7638c0079c23df34ac324a11d4b7cd88ae4d416858cc557",
+      "bytes": 724
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/benchmark_framework.py": {
+      "sha256": "a824adb26f2b43029d01e23a9c36c6ccd9431756f68611bf0de336f3b8cd4729",
+      "bytes": 6014
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/benchmark_plotter.py": {
+      "sha256": "5dbcc5d07c8f3ab7259a1722390c51d24df5f57c335a73c767c60392c626910e",
+      "bytes": 3570
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/chinese.py": {
+      "sha256": "fed3236aee4f9d478eb204570b14e6da9ba9e81d11ee28dd3a36306099d6b90b",
+      "bytes": 334
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/consecutive_grouper.py": {
+      "sha256": "9560efd0ee3728353d5d470ca10b3bc4656ae004a926468948ed2d5b5d6fa0bf",
+      "bytes": 2376
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/conversation_utils.py": {
+      "sha256": "f7e2ac8fc15bc2b975c5531a2677009824903bf81a50e9b4938341d2a9326cf3",
+      "bytes": 77997
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/count_file.py": {
+      "sha256": "aa362adfb89d5a867b7e348873c8012d864eeaedb3cd3761b7469592a69353b8",
+      "bytes": 1722
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/cpu_monitor.py": {
+      "sha256": "3a399d0f9fbcdcca9bf7138d660dc3eb8e45fd9787adc0c592654eb59b560b55",
+      "bytes": 1625
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/__init__.py": {
+      "sha256": "fb35a359c66fef20532ed60815601957c599e6ed5c0eb49410f4813b4b697362",
+      "bytes": 500
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/demo.sh": {
+      "sha256": "4dedfd100c675b9a1e69dc0a6721e44add78b50ffdca68040c5aa72dd965b356",
+      "bytes": 1786
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/demo/__init__.py": {
+      "sha256": "e242c7994ea0bf4be39847fdae473294c74a08ae4056c343c8e776be80a8bae7",
+      "bytes": 182
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/demo/demo.sh": {
+      "sha256": "2bd96bcc2eacab31f7298c2a3e549dc38d0b2e43e672990b97b13888b3cc3751",
+      "bytes": 489
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/demo/demo_dataset.py": {
+      "sha256": "4a7c00c457c935e6ff5f72be9812e0ce185fc7cc77d7c3a8560f200af570fb3d",
+      "bytes": 6314
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/demo/run_demo.py": {
+      "sha256": "43f1a50b10e54dce3cce00a717a013f92e2aff107b10d3d22a395f865b0e9625",
+      "bytes": 3235
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/example.py": {
+      "sha256": "b5adeeecf28bf8850019cf770028313024d508ea4405c33b6bad3db39460594a",
+      "bytes": 5836
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/protocol.py": {
+      "sha256": "81dc1b42ca5a05caa76eb575a182f21dba3df97b78a8fc3bd2b6044c382bfecb",
+      "bytes": 5420
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dataset_viewer/server.py": {
+      "sha256": "6fba159205b492a2596186d3988bc5ab1d0af20272db9b289024e10cf34f2e56",
+      "bytes": 33333
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/dup_text.py": {
+      "sha256": "8d074576eed9b9ee24ffed56b48ed25842624e7be0c2cb46daec65045901ee7e",
+      "bytes": 7232
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/edit_distance.py": {
+      "sha256": "1dd9e7fdd51ac68081fe3fe0d29e2fb520e178bf6e8f3a7a221314ebf3eee120",
+      "bytes": 1620
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/file.py": {
+      "sha256": "5e1ced836b062a7debc72e7b0a090f57ec9348e4713260a796b72d52abedd558",
+      "bytes": 1898
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/file_lock.py": {
+      "sha256": "af7ed04ddcee7a5d5645a9a7e505868fcdef5cd187cb6ddb2bd68de1e69bda2e",
+      "bytes": 4852
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/fix_matplotlib_chinese_font.py": {
+      "sha256": "67226417166a8a5363da516baf9217b5c15491f63ad1c233f8d0398c9d7a2ea3",
+      "bytes": 10500
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/fold_distribution.py": {
+      "sha256": "64237c59bd7b88c50e1c6bf2c4b2af03a9d23027bc15bc359d6e6b7bc83b1495",
+      "bytes": 3393
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/frame_tensor.py": {
+      "sha256": "db0938d669d85e45abe4968b7a788679ccb0ff730aea8d87e761df9493580db2",
+      "bytes": 14581
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/generic_graph.py": {
+      "sha256": "67ae5fc48c7cedf74277e3232d9498a40002c2e6eb2a37763f630d9b7ec52314",
+      "bytes": 6131
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/html_visualize/common_audio_annotation.py": {
+      "sha256": "dae4bbcda260577f30562f3af818fe32dd8d9180f971cc8ab83937e9ecafb18e",
+      "bytes": 10190
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/interval_tree.py": {
+      "sha256": "64b4626731a1a24ab48bbc9251f84583f83c7aa1da61a159334b45c0b5f5f273",
+      "bytes": 4725
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/is_markdown.py": {
+      "sha256": "15a350df227c4eb088dfbe503d49f4bcead9863108af6eca8199abf078743646",
+      "bytes": 5758
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/iterator_audio_cache.py": {
+      "sha256": "277cc360c6e5d13f81f71361970dc63e97a02dd0ed61cb90cb4cdf8b9a931765",
+      "bytes": 6834
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/ks3_tool.py": {
+      "sha256": "c5cb55d2ed99495e9fb07d63271454ab1cf1804a38517a5397638f73ac5dee96",
+      "bytes": 9919
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/ks3_tool_cyb.py": {
+      "sha256": "9293657b8b13ac19954eafd0f057d188561483ebb50b7369c864be6e1e620f1a",
+      "bytes": 9354
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/lang.py": {
+      "sha256": "af2a11e135f38ba31c9ebd0c6a96e796bd690a041de027c63d9c6bb424d34b75",
+      "bytes": 9326
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/metrics_common.py": {
+      "sha256": "09750c2f532d36b9c3812e4ee426b33b2aa6db2ae6e7b01b8c6fe6e6d79635f3",
+      "bytes": 1717
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/parallel_processor.py": {
+      "sha256": "2cfd4abb4e6a282ead3213c0ac762cdf4c19412955b0bbabb33fdd05443d95ec",
+      "bytes": 14216
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/path_proxy.py": {
+      "sha256": "ecfa6c065df0c80fc5c1989a3e3dbed1185705c15571ef86c68d2c315bb3ba2a",
+      "bytes": 9694
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/pinyin.py": {
+      "sha256": "dacef8e67a815a4268e0dbe66a9ec0ef70ef142f78a147adc8c5fdb7dbc1e05f",
+      "bytes": 1777
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/process_pool_fold_processor.py": {
+      "sha256": "a8f0d07a7d1dcf7b46bb5843a18082a683a40a7374df68a37ddb0f9f5753b54d",
+      "bytes": 2582
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/punc.py": {
+      "sha256": "df36be9e2c6247917bdac3d1330a5ce9e10226ada32183c6711cddd24df0e196",
+      "bytes": 5023
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/reporting/experiment_reporter.py": {
+      "sha256": "9be7289287694ff11d3a2ff75f16102960d7625109ccecdd02576575669dd199",
+      "bytes": 18026
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/semantics_augmentation_utils.py": {
+      "sha256": "cc0b902ff74457a5cbab09752f4005cc36fe717443fbe32e896ad77d956ab4a0",
+      "bytes": 7857
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/singleton.py": {
+      "sha256": "25c43feed5adc03fe27553881f736bea7dc7737236e692670761b58102139edb",
+      "bytes": 1817
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/stats_heartbeat.py": {
+      "sha256": "3f97efbef5897544072659635307a5b5124a352d1916ef481c1dcf67af36ceb9",
+      "bytes": 12098
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/string_util.py": {
+      "sha256": "ccc63e5de03a3575a86081224b03c24964df876f8bf6a8f1380a0f41b7708902",
+      "bytes": 14746
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/tensor.py": {
+      "sha256": "13c6029e11657b4cb0e306eb7cbbd4f319544040dabbd742106ea852dcca91f4",
+      "bytes": 2955
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/text_norm.py": {
+      "sha256": "d789c91c6987a72be4c208b33a39fba60f0d7cc235bca678d5c9e06d37f4316b",
+      "bytes": 4434
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/timeout_wrap.py": {
+      "sha256": "8ffcf36b67833b6c2248d05c7b00ff09954f860858b24f6b59ffe3ba2b0afde6",
+      "bytes": 1252
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/tmp_iter_convs.py": {
+      "sha256": "ffa63dbc3194479290a9c6f5ff08e5e1af82eb394273b229cafe8c3a03c26e8a",
+      "bytes": 113331
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/video.py": {
+      "sha256": "2d78fb9437de54c4105bbd757c1e506e1f91c6caccfd94b8a6ebcb7b83300b78",
+      "bytes": 5226
+    },
+    "data/_vendor/modelbest_audio_dataset/utils/video_clip_ext.py": {
+      "sha256": "239e07b4f2d68ae64fe8c7ab3bf11faa9b01ff14481bb561d5b6f6f63eadaa77",
+      "bytes": 60327
+    },
+    "data/_vendor/modelbest_audio_dataset/version.py": {
+      "sha256": "1d8f8a78deef948f026eb20dc40a3d4c5dcb90d4339d951605c3371cfe0daf12",
+      "bytes": 57
+    },
+    "data/_vendor/multimodal_common/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/multimodal_common/dataset/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/multimodal_common/dataset/audio/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/multimodal_common/dataset/audio/_omni_audio_frontend.py": {
+      "sha256": "677d36a4ae8762da443a3aae51c37628172ebde1d43865a6d99309608a4e62c3",
+      "bytes": 5191
+    },
+    "data/_vendor/multimodal_common/dataset/audio/aduio_itembuilder.py": {
+      "sha256": "5c925b63c4d6b82ff7a95c43074933cce7f4025829dff87b4236768491988d79",
+      "bytes": 307807
+    },
+    "data/_vendor/multimodal_common/dataset/audio/data_processors.py": {
+      "sha256": "9c9e5962e43aeca1ba4fde3bff3f38cc19d9b5891e91a29a34102ccd3892ec68",
+      "bytes": 194462
+    },
+    "data/_vendor/multimodal_common/dataset/audio/data_register.py": {
+      "sha256": "d55c9e7f1bd2274b5f4f48cfe24cd5e13b46a812ed79c4df1a87aaf0e5910282",
+      "bytes": 6437
+    },
+    "data/_vendor/multimodal_common/dataset/audio/frame_visualization.py": {
+      "sha256": "479a09ec66694981be483608dd711840b2d8da519795723fa4b4b875553849c4",
+      "bytes": 27903
+    },
+    "data/_vendor/multimodal_common/dataset/audio/ls_handler.py": {
+      "sha256": "3b24150eb2e7e9c6eeeb07ad0f2592c834c91879b765919cd0336209c3d6770c",
+      "bytes": 31289
+    },
+    "data/_vendor/multimodal_common/dataset/audio/ls_handler_v2.py": {
+      "sha256": "3f317ea30b2802886914d2dea654d60f7f29955c87965fe804fdbb7d9e922537",
+      "bytes": 32433
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v2/calc_all_samples.py": {
+      "sha256": "62e087bd427f32dd81497634208597d47d774cdb9c58588c2d68dbbbab8070b2",
+      "bytes": 13023
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v2/mb_audio_data_register_v2.py": {
+      "sha256": "c86895844c23a37addcbf6f7a120fed92d59603f4f99da7fe6ac620fe52464cc",
+      "bytes": 12195
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v2/mb_audio_dataset_v2.py": {
+      "sha256": "e183a59d73cb2fe1191ba5e2e54d59ad74d09b49f59a572c26872f8229914e62",
+      "bytes": 125261
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v2/mb_audio_processor.py": {
+      "sha256": "dd6100c30ef8d732c5dfa0292d4c2b4b832b2151516403c8a195ff8165d15ed8",
+      "bytes": 5991
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v3/mb_audio_dataset_v3.py": {
+      "sha256": "4df869dc5a0d1312f6e0d65c7296cf890293d52551d17775a7df01f0f888efc6",
+      "bytes": 17471
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v3/packer.py": {
+      "sha256": "1f1ca1413aae1f504a1e5d6cdb3596ffe6723de5a7a804f256302d0b21f2314b",
+      "bytes": 95074
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v3/processors.py": {
+      "sha256": "2f5bf7d4d195fdb6a8ffc0db1a1999c3597f6b332bd138f3c1144d68fe97978a",
+      "bytes": 65965
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mb_audio_dataset_v3/utils.py": {
+      "sha256": "449662ba7a669ee697a8d9301f7a7e3ee565f3624df3534a8ecd1d56582df9ba",
+      "bytes": 85716
+    },
+    "data/_vendor/multimodal_common/dataset/audio/mbtable_dataset.py": {
+      "sha256": "55f128805ee7a52b89daa8a6cb25a13361a64ccc3ad10a3635adb03bbbe6283b",
+      "bytes": 16487
+    },
+    "data/_vendor/multimodal_common/dataset/audio/omni_whisper_fbank.py": {
+      "sha256": "aa323177961267cdb05c8020f85d32b8ed592b796424603e73dda6d03cafc55d",
+      "bytes": 2958
+    },
+    "data/_vendor/multimodal_common/dataset/audio/qwen35_dataset_progress.py": {
+      "sha256": "cc52332853a8f9417337ca79c4bec2aea9013839ac87f9fb258aabed13c68fee",
+      "bytes": 13544
+    },
+    "data/_vendor/multimodal_common/dataset/audio/qwen35_materialization_contract.py": {
+      "sha256": "b89f6d68ef50d2f1a8cf74e82c93206be49f84d3db761d97b0d017fc790650f9",
+      "bytes": 3410
+    },
+    "data/_vendor/multimodal_common/dataset/audio/qwen35_mock_ref_audio.py": {
+      "sha256": "de6c4346d0db1ccd8751fa2bcd7bfae5e5f3892808b7ec028f934a7d91d5c9b2",
+      "bytes": 1770
+    },
+    "data/_vendor/multimodal_common/dataset/audio/qwen35_sample_filter.py": {
+      "sha256": "d514542b92b748f82e4551a3da750f9d9580608b0a48ffeb5b2ee4e79a1e2435",
+      "bytes": 1313
+    },
+    "data/_vendor/multimodal_common/dataset/audio/sdk_private_random_chunks.py": {
+      "sha256": "af7cea5758b2db86209c3c707ff4fd3e6da615649fc518e234da2d6f5a7ff8df",
+      "bytes": 3522
+    },
+    "data/_vendor/multimodal_common/dataset/audio/tools.py": {
+      "sha256": "e515310a80b9ac9bf375560ef39c40dd67be1a3edc1c4cf2a6620735f2b98f89",
+      "bytes": 3226
+    },
+    "data/_vendor/multimodal_common/dataset/audio/visualization_utils.py": {
+      "sha256": "ee2bb0502c54f8e261fedba03c460580728d194c9a40ca8a011255222eecd8b3",
+      "bytes": 40041
+    },
+    "data/_vendor/multimodal_common/dataset/build_then_collate.py": {
+      "sha256": "bd9f9e37cac41d260c91a380d8ab7b436fed0250c5fb13f6bcce1ef997835b8d",
+      "bytes": 15137
+    },
+    "data/_vendor/multimodal_common/dataset/caterpillar.py": {
+      "sha256": "532c9d4b231ef06a06d195f6adf0b921cbfd314122d351b2a2b607b8f8d7fc4a",
+      "bytes": 3945
+    },
+    "data/_vendor/multimodal_common/dataset/cpu_preprocess_pool.py": {
+      "sha256": "31563e7a9aae055de18d34eecb346243ed9d0524e1cc0ed5fe00fde43b341548",
+      "bytes": 3353
+    },
+    "data/_vendor/multimodal_common/dataset/cpu_preprocess_worker.py": {
+      "sha256": "561de7bfd4e4dddc41c83151879dd2ac57a483730220b5bdf83a2dfcbc891607",
+      "bytes": 3495
+    },
+    "data/_vendor/multimodal_common/dataset/dataloader.py": {
+      "sha256": "12d0c36e118eed54429551978466a9a18524976ad2ddd8bce01196eafc82d38a",
+      "bytes": 21533
+    },
+    "data/_vendor/multimodal_common/dataset/dataloader_audio.py": {
+      "sha256": "7d3446428e1f65fea6267f123e8d8f8e4d52b761215e7b88fe4dbd9887056606",
+      "bytes": 63093
+    },
+    "data/_vendor/multimodal_common/dataset/datapipe.py": {
+      "sha256": "72102b5fa9f46a95c890a11172086a8cad5beb05e79172085253f0fbbc1741e9",
+      "bytes": 17074
+    },
+    "data/_vendor/multimodal_common/dataset/itembuilder.py": {
+      "sha256": "e9f6847803195e16efbbcea349a136276758bc68f86bf85cabe144c5b2eb348f",
+      "bytes": 120006
+    },
+    "data/_vendor/multimodal_common/dataset/packing_targets.py": {
+      "sha256": "7e764dd5c8d1c047afbe61624fb566633c1dfb5cf04aaab029de95b20a6cb1d3",
+      "bytes": 5027
+    },
+    "data/_vendor/multimodal_common/dataset/parquetdataset.py": {
+      "sha256": "d333b036ce1f06ca2b244f729c7d5946a3986e49ff59c854d50f42ed0eab41f2",
+      "bytes": 3223
+    },
+    "data/_vendor/multimodal_common/dataset/qwen35_vision_process.py": {
+      "sha256": "0ac10c530275863aea4b7e5abeb87d2825650c10938cad065396bc97ae74fac2",
+      "bytes": 26283
+    },
+    "data/_vendor/multimodal_common/dataset/utils.py": {
+      "sha256": "f1861ba50e0ab7c00e14a78b18788baa9919216f9016a5396d6337ef172c798b",
+      "bytes": 56330
+    },
+    "data/_vendor/multimodal_common/qwen_omni_tokenizer.py": {
+      "sha256": "7d8c38cfedd49a2c5ccb53c18d9b7ea04bd8c35d9618897186dcc29099670d3c",
+      "bytes": 4617
+    },
+    "data/_vendor/multimodal_common/tokenizers/__init__.py": {
+      "sha256": "d8283ccba1ee6c2157a7baa269f30cc5724709616bf49ec9f0e53286d1abe099",
+      "bytes": 224
+    },
+    "data/_vendor/multimodal_common/tokenizers/caterpillar_tokenizer.py": {
+      "sha256": "d57497eb95c08e47279fc2387bcf3f0c5359350578f8fc247aafb3795ef0b9a9",
+      "bytes": 13643
+    },
+    "data/_vendor/multimodal_common/tokenizers/omni_tokenizer.py": {
+      "sha256": "247f33ef93b5496ced29f98125d66245f269c39497a0f82ea5ba15b0c8b9c064",
+      "bytes": 2588
+    },
+    "data/_vendor/multimodal_common/tokenizers/tokenizer.py": {
+      "sha256": "2f8fe78b9a23b2b4bd7b225b8e4c998cbe9f41eae8597144688ca7b2ef60da3e",
+      "bytes": 3775
+    },
+    "data/_vendor/multimodal_common/utils/__init__.py": {
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f",
+      "bytes": 35
+    },
+    "data/_vendor/multimodal_common/utils/_omni_audio_aug.py": {
+      "sha256": "46441999591925fdb5ee2441b1e654aca4a3ba170db98ed51a439fcceea92b73",
+      "bytes": 2894
+    },
+    "data/_vendor/multimodal_common/utils/_ta_resample.py": {
+      "sha256": "c1c288c5819a218f63368dd38e67d212754a74691ad9d1d942d01d5ed952da3a",
+      "bytes": 4182
+    },
+    "data/_vendor/multimodal_common/utils/audio_aug.py": {
+      "sha256": "40913aff026ce5619cc9b0853d1a625416bd1409b4fc7c4df50750421dedd221",
+      "bytes": 34775
+    },
+    "data/_vendor/multimodal_common/utils/constants.py": {
+      "sha256": "28e8cb0f2755125437165454daea4870a6185b9b6af9406cc53a9618ff946b77",
+      "bytes": 409
+    },
+    "data/_vendor/multimodal_common/utils/drop_stats.py": {
+      "sha256": "a4199b61d762f5208cbd78cb77c8bcdfd0e05ed97d2dd8f3fe06cd8089a16340",
+      "bytes": 4562
+    },
+    "data/_vendor/multimodal_common/utils/logger.py": {
+      "sha256": "a450251a23d12df03b43d6b2967d8905529379225e8160161fb240a81f9b402d",
+      "bytes": 4272
+    },
+    "data/_vendor/multimodal_common/utils/prompts.py": {
+      "sha256": "94fcffcb363399547ff6d477b9190394245f765a7b622f2c61324f605f4ffe1b",
+      "bytes": 3809
+    },
+    "data/_vendor/multimodal_common/utils/qwen35_tts_failure_consensus.py": {
+      "sha256": "cd9fcdd0cdf78c8cd8bad3bc42317f38bc98d02962f95c961a058e85ba7f154a",
+      "bytes": 4052
+    },
+    "data/_vendor/multimodal_common/utils/qwen35_visual_plan.py": {
+      "sha256": "68def86cf321fbac19db700c0d251d4d78e0bb56aaa3d2ca6f32729d0496e617",
+      "bytes": 20766
+    },
+    "data/_vendor/multimodal_common/utils/utils.py": {
+      "sha256": "8cf0a8f7ba4151f4dd0ceafad19996c23acfce8b97e820264a4579234764a541",
+      "bytes": 42702
+    },
+    "data/_vendor/multimodal_common/utils/vision_tokens.py": {
+      "sha256": "6b9c282b7d8ad9a43517e7f519aec351ebfbaf823e33c24873408f02e1b05302",
+      "bytes": 4062
+    },
+    "data/_vendor/train_unit_storage/__init__.py": {
+      "sha256": "36e38412f4a0a8d9b37bce31dfb0ca6414690c2d870ecd2e39888348dcbc78ee",
+      "bytes": 1807
+    },
+    "data/_vendor/train_unit_storage/bootstrap.py": {
+      "sha256": "7fdc397d2ff7580d52049186768f1afde2f46ee18b6ba4d1d4ff4e01c3d36dec",
+      "bytes": 7429
+    },
+    "data/_vendor/train_unit_storage/column.py": {
+      "sha256": "7f480a18238ba7b762b9bd77651de0fce078993b6e03ee00081af8014175ee6b",
+      "bytes": 13393
+    },
+    "data/_vendor/train_unit_storage/dump_packer.py": {
+      "sha256": "2d88674c8d61d3d658b12771ef37b2c089e3e9f36c296a2823e522ea62543232",
+      "bytes": 3940
+    },
+    "data/_vendor/train_unit_storage/external_audio.py": {
+      "sha256": "0e657e6b4374245dbd4d69198efb3b3a9c85e498c8aa1fb9f1e42fa205c34f9d",
+      "bytes": 5532
+    },
+    "data/_vendor/train_unit_storage/group.py": {
+      "sha256": "cd59d6a2e532934dc6841a16b5b989e2b6d740355a72a066f8c9c8266d8f1bb4",
+      "bytes": 741
+    },
+    "data/_vendor/train_unit_storage/itembuilder_helper.py": {
+      "sha256": "96810d9245c1a38ae0b52f5bd4a55d07441f355f43d61bc8b8d76378fd14d1c8",
+      "bytes": 10244
+    },
+    "data/_vendor/train_unit_storage/iterator.py": {
+      "sha256": "127d47aab50dea9bb5ee7a44e102fb96f4950a07c8806442cf13b48ba99321cd",
+      "bytes": 5196
+    },
+    "data/_vendor/train_unit_storage/serialization.py": {
+      "sha256": "a9088fc8e3f65e7b04bd30f85d8c029772f66ae0ded1ebe05d9ae27d1cceb037",
+      "bytes": 6453
+    },
+    "data/_vendor/train_unit_storage/startup_caches.py": {
+      "sha256": "911f44f1d2faf73283df96ca5cb40fc937c87a57c8e39542d37dec867171ba60",
+      "bytes": 8492
+    },
+    "data/_vendor/train_unit_storage/token_estimator.py": {
+      "sha256": "00cc7b1163c35b1dc7f48d7b9b25597ca97069f4933dafb4fe6646321f388d53",
+      "bytes": 825
+    },
+    "data/check_duplex_nqna.py": {
+      "sha256": "c0f159f3719e92ca701cb3e9984be058c1ce109a457bf7872a137224ae52502b",
+      "bytes": 13114
+    },
+    "data/duplex_b800_dataset.py": {
+      "sha256": "cc9d38f7df2f7189a2515b5087b7cfca06fd91e435142794e933867d9e9bdef6",
+      "bytes": 7352
+    },
+    "data/duplex_nqna_adapter.py": {
+      "sha256": "27231692abf483bcaa6bc9a4155442b3be486c9f9c8e1e82ace59f413d9530e0",
+      "bytes": 7938
+    },
+    "data/duplex_nqna_dataset.py": {
+      "sha256": "6816ed1f10355ac5c9e7ad3a46889d832f8a0d9ef5d912b3b2da704e2e990238",
+      "bytes": 15677
+    },
+    "data/duplex_rollout_dataset.py": {
+      "sha256": "1e4d7517dd05fc4cfacb2d47bd71ccd3a50121c0a8a468b665db080864ed8d63",
+      "bytes": 6955
+    },
+    "data/duplex_sstable_reader.py": {
+      "sha256": "87d96571fe458e3aedd587c307f6ace715509506c9d85aa790e881e8980a43be",
+      "bytes": 24619
+    },
+    "data/vendor_bootstrap.py": {
+      "sha256": "27cd12948ec0de20532340dd50e635df205da9db97acdd416d9d4b359d713fe7",
+      "bytes": 3097
+    },
+    "duplex_head.sh": {
+      "sha256": "9d314c33984406187523c8bdec231b0852439e5e96911cb57ad429b29983c61b",
+      "bytes": 2215
+    },
+    "features/__init__.py": {
+      "sha256": "0a13a035cf75dde7906e3321abea5f04b2c6b4e0c089b4a91a7224bfd9316ad1",
+      "bytes": 527
+    },
+    "features/fullduplex/.ipynb_checkpoints/streaming_assembly-checkpoint.py": {
+      "sha256": "70f4c37c9c7aeac165ee3ffc694bb7783f1a3a87b7a90b9997657c0c08a969f9",
+      "bytes": 45530
+    },
+    "features/fullduplex/__init__.py": {
+      "sha256": "25a702eecb2509bd96ae227cfad77cd695c4919dfcfa1da10e95bcc0bd28a1ae",
+      "bytes": 780
+    },
+    "features/fullduplex/agent_loop_tq.py": {
+      "sha256": "701986356192c1311dfb1071ad88c211034531eeb870eb5805ef997a3248d48d",
+      "bytes": 20247
+    },
+    "features/fullduplex/async_worker.py": {
+      "sha256": "be3b6e1961ef73166d50fb7e1c75f423532a2e882b6f9d63cef8921d7bad882c",
+      "bytes": 3259
+    },
+    "features/fullduplex/b800_worker_buffer.py": {
+      "sha256": "271dc1ccdf3970744f823276ad465f6feb1b5ee358e2870f9b883d774826211f",
+      "bytes": 4093
+    },
+    "features/fullduplex/rollout/.ipynb_checkpoints/config-checkpoint.py": {
+      "sha256": "7f472cc40aa17dbe121e8e408695c29392d4cd17495496a88becf68b86b787db",
+      "bytes": 4969
+    },
+    "features/fullduplex/rollout/.ipynb_checkpoints/driver-checkpoint.py": {
+      "sha256": "af74dc70d1224cdad6f618eaa9d7eb3773d95f78baf4e0b0aa4e45f2e2a364d5",
+      "bytes": 46519
+    },
+    "features/fullduplex/rollout/.ipynb_checkpoints/strategy-checkpoint.py": {
+      "sha256": "ed655ef52682bc068bd3b4d65f09f2c1372f1431f410b48956aa5fdf36784e41",
+      "bytes": 60950
+    },
+    "features/fullduplex/rollout/__init__.py": {
+      "sha256": "0ef5628d45a8bc30d00d41a761f4ec7d42243f8666cf56a677cc1bacc7982712",
+      "bytes": 2458
+    },
+    "features/fullduplex/rollout/_server_patch.py": {
+      "sha256": "a479ea84d5a3a9fa9060738773f033e91e4ebe5559962adfc241273afb2443d2",
+      "bytes": 18565
+    },
+    "features/fullduplex/rollout/audio_rope.py": {
+      "sha256": "96ca1f0e34e87761e27a3ee4ea4501ee81e74ad17762dae834e434bda6d57521",
+      "bytes": 1444
+    },
+    "features/fullduplex/rollout/config.py": {
+      "sha256": "7a75be2e3d7a7b777062a8fd645991ae4c5cfdc33ab41409ebb72e983c04af2d",
+      "bytes": 6368
+    },
+    "features/fullduplex/rollout/deploy_profiles.py": {
+      "sha256": "51371dc237a4f3a9333b7d43cf8b9f2c127569382df0621fed6b0e1535e842c0",
+      "bytes": 3600
+    },
+    "features/fullduplex/rollout/driver.py": {
+      "sha256": "b0723b8b6d82485e3f5c6537dcdd7691ef8be0385367cdadc12e93133da9bca0",
+      "bytes": 91663
+    },
+    "features/fullduplex/rollout/duplex_rollout_report.py": {
+      "sha256": "a2385b72660f9945af5852d12aa42bb4c37846a2d7be625a66d8f506c8ff8215",
+      "bytes": 4913
+    },
+    "features/fullduplex/rollout/mrope_positions.py": {
+      "sha256": "6cb4ae16bf160d190ffdde6f02e0e52a89f109d7eb5ca1ca855e910159eb2b4d",
+      "bytes": 5374
+    },
+    "features/fullduplex/rollout/policy.py": {
+      "sha256": "2d05075a74bda725681b1c21e216c3499211bc7758fb5a49b024a6e6152e9ba3",
+      "bytes": 10550
+    },
+    "features/fullduplex/rollout/prior_units.py": {
+      "sha256": "dc8f1be3abf2f46f558ee8e911fe73ec649b48de688f2ea5ac69ab496f741f39",
+      "bytes": 17784
+    },
+    "features/fullduplex/rollout/reply_meta.py": {
+      "sha256": "f1de7c459130e553a6fddd240d21d284b23b86f240c3efac9ffb02f8a460a8fa",
+      "bytes": 24216
+    },
+    "features/fullduplex/rollout/response_mask.py": {
+      "sha256": "e7201a6855845de570787fc3b2f486889bcd496285997d7a6d9ce6666629c50d",
+      "bytes": 3117
+    },
+    "features/fullduplex/rollout/rollout_corr_dump.py": {
+      "sha256": "3e56399612022d47fc67a1ac02e54efaf563fb74a2596b0e24881b0e18f69bbe",
+      "bytes": 9420
+    },
+    "features/fullduplex/rollout/smoke_duplex_rollout.py": {
+      "sha256": "fe9e5cda00fd9bb6e656f5a45c92d346de7e5d1719d1321f15e20a727fe118b9",
+      "bytes": 42209
+    },
+    "features/fullduplex/rollout/strategy.py": {
+      "sha256": "6a5cf45ebfce1cbdb79107d031e9bdee735c8a92dfd262a29ce7ba11e32c0fee",
+      "bytes": 67355
+    },
+    "features/fullduplex/rollout/vllm_omni_compat.py": {
+      "sha256": "2351c80728bcdcbff9b6df521f24fd8b9433c78ac6605a1478b6f90b4ff022d2",
+      "bytes": 15621
+    },
+    "features/fullduplex/rollout/vllm_omni_plugin.py": {
+      "sha256": "094fd60e5bcdae89bd981f28b41b20f1c9d16abc560ef2dc8b33c5730245a1a4",
+      "bytes": 3083
+    },
+    "features/fullduplex/rollout/vllm_omni_worker_patch.py": {
+      "sha256": "67472e30d15cef52f72e9bad407a0dd10433f5b9f27d6cb698686548fffeba4e",
+      "bytes": 50878
+    },
+    "features/fullduplex/scheme01_audio.py": {
+      "sha256": "727ff7d476c9fff49a8d641769eef839c0fe2ee6f94e6e7b97b50e4573e8c41e",
+      "bytes": 3138
+    },
+    "features/fullduplex/scheme01_prefix.py": {
+      "sha256": "512557d5003fe16f8a00539206cb09dbd3ae669128cbb4d8bde5092778677547",
+      "bytes": 4387
+    },
+    "features/fullduplex/scheme01_ready.py": {
+      "sha256": "6160904ace0fddec5a3ddabb6558827c1ce74c1a55d992fd34fa2b447f2c854a",
+      "bytes": 3285
+    },
+    "features/fullduplex/scheme01_reference_audio.py": {
+      "sha256": "b57f4c7b48d8f35e42072ce7bba153ff122757d8719a7b94eecdba31da88f371",
+      "bytes": 5916
+    },
+    "features/fullduplex/scheme01_sampler.py": {
+      "sha256": "457e7e8db7d7da35f8a45ccd4d483c082bbcb0e5f94ff9cc02605212c47ffe48",
+      "bytes": 14073
+    },
+    "features/fullduplex/scheme01_worker.py": {
+      "sha256": "1547d3ad6e539c80af3b1c55bfd3c25365a4ff416887eb56dbbbc4e32d628635",
+      "bytes": 10611
+    },
+    "features/fullduplex/streaming_agent_loop.py": {
+      "sha256": "3114b99c66c400d9f71c6d14d6ebce0950e2e204e7957be4d608cfb614fc3982",
+      "bytes": 23721
+    },
+    "features/fullduplex/streaming_assembly.py": {
+      "sha256": "0c67d6a120f7d62d625e7fa18d80a7aea8c77bef1215ea4dc842e9e41c91270c",
+      "bytes": 60096
+    },
+    "features/fullduplex/trainer.py": {
+      "sha256": "c075efe8319b757afe597b326a8d67903d0e2a3199867bb7f7dedc3a340fe327",
+      "bytes": 12345
+    },
+    "features/opd/__init__.py": {
+      "sha256": "1ec52f36880e68c6dc414590c046029012d28c64309de167bf476faec7abaf5c",
+      "bytes": 3251
+    },
+    "features/opd/_server_patch.py": {
+      "sha256": "9563f8f573f7f61aa78f1dfc0b94ee89c957fe12c9da310588f8a48f3b577df6",
+      "bytes": 4670
+    },
+    "features/opd/agent_loop.py": {
+      "sha256": "df1c05beecb2b73eaa344e7fd8ada3707d742f48fc25045a76f791d4a48961aa",
+      "bytes": 17809
+    },
+    "features/opd/config.py": {
+      "sha256": "b6e275877d8d810e05d1acf0f4bc38c147abc1ac3fc39f94f6a28621b60151fb",
+      "bytes": 17232
+    },
+    "features/opd/lm_head.py": {
+      "sha256": "38a242057d2082cd60e10975d764bde566655db9531a4cc59218d5ca33c1b734",
+      "bytes": 5370
+    },
+    "features/opd/losses.py": {
+      "sha256": "3ffd2c45cf74774261d39a190f3fa2cb6a8dde597a69379e041cd75e9446e097",
+      "bytes": 14425
+    },
+    "features/opd/model_config_patch.py": {
+      "sha256": "f578c369b1a4f5dd93f68f3f508088902e5366b80ba69f48a9dbfd14258a9622",
+      "bytes": 5077
+    },
+    "features/opd/nitrobrew_loss.py": {
+      "sha256": "556a2ac2341fe8aac2148c4a0275ff1776fdfaafa642373d74ede8c9b4d1518a",
+      "bytes": 17370
+    },
+    "features/opd/process_hidden_states.py": {
+      "sha256": "005bbf30af5caf6be039c222a15fd86ec71ff1075ee38a996ede8822e4727b6a",
+      "bytes": 11887
+    },
+    "features/opd/teacher_verify.py": {
+      "sha256": "18a7dd72137d0dd1a0483cfdccfc4299941ac7c41c4372b4c6e7195efcd726a9",
+      "bytes": 13899
+    },
+    "features/opd/trainer.py": {
+      "sha256": "46fdc2d0687948059c29c57d49dd90141b1c4f97f426e9327219ff94938364dc",
+      "bytes": 5001
+    },
+    "features/opd/worker.py": {
+      "sha256": "779e33c0c17f7347b7a664e478c437b3af578bc041b6787eab24d66c3e7167ac",
+      "bytes": 4238
+    },
+    "features/opd/worker_extension.py": {
+      "sha256": "201baf7edb114a12b82049577c4451f76aaf681d7e994855588ecf3048185c22",
+      "bytes": 3768
+    },
+    "gates/apply_patches.sh": {
+      "sha256": "c4a2a090ef89dd5dc45051b7b6aa8bae4309ba05d2ababec21a61304d76e4c1b",
+      "bytes": 1825
+    },
+    "models/__init__.py": {
+      "sha256": "196f003382f6c85797dc2a43f1118e2836ba0ec77e5a0dca8204fbd463ab34f2",
+      "bytes": 61
+    },
+    "models/common.py": {
+      "sha256": "19106458265c9a90ceae64adb983aa4f6aa0db5148e4c8cfcfd93d136075214c",
+      "bytes": 5661
+    },
+    "models/minicpmo_4_5/__init__.py": {
+      "sha256": "cf36e43364fddd68f75911363fc4865949766eeadafdb090384a05bcb865bd1a",
+      "bytes": 543
+    },
+    "models/minicpmo_4_5/duplex_runtime_ext.py": {
+      "sha256": "2cd33f60ad2b382f42ab1bd2c86789940ec48a319fec8bac86559f99f78e58d6",
+      "bytes": 6768
+    },
+    "models/minicpmo_4_5/rollout_adapter.py": {
+      "sha256": "a1c3ab7d31a2a43fa74ee3f1c67099c35c4030160f1ea379346426f94a48c4e1",
+      "bytes": 15207
+    },
+    "models/minicpmo_5_0/__init__.py": {
+      "sha256": "27be355c37cf36890cb978cb24b3ba461e11ccd9132249420616e35b8e4cda6a",
+      "bytes": 7449
+    },
+    "models/minicpmo_5_0/canvas_position.py": {
+      "sha256": "15dd3f87d464e56371ad3439e79691679cf437c18018dcdc5901506c9e7ed4f7",
+      "bytes": 1550
+    },
+    "models/minicpmo_5_0/dataset.py": {
+      "sha256": "109cfe7aa5b3b1927f20b3f3dfe64350e2f1e8e47d930cddefe71b06c6149af6",
+      "bytes": 33774
+    },
+    "models/minicpmo_5_0/entropy.py": {
+      "sha256": "11b3d20ab084097a7466219dfb6eee7a1098a4fdf9e6378e04e034816aeadfdd",
+      "bytes": 1281
+    },
+    "models/minicpmo_5_0/forward.py": {
+      "sha256": "ea74a876e8dfe0002b1e99c3e83241dbcdca788e3b980dff261027cbb880be96",
+      "bytes": 30976
+    },
+    "models/minicpmo_5_0/fsdp_cpu_offload_pin.py": {
+      "sha256": "2cc5d0a7b78e513d57044e6a4c3d076b70637fddeaf9b23db3263ac2056e67b5",
+      "bytes": 12840
+    },
+    "models/minicpmo_5_0/gdn_precision.py": {
+      "sha256": "7679a3b2d862c3f05be3d76d9eb6be4f5b94a72be6ce13eb9f4ca5917445560d",
+      "bytes": 5044
+    },
+    "models/minicpmo_5_0/minicpmo_5_0_video.py": {
+      "sha256": "0b2998b780563c67cc8e57d4f7a55a5e21d9ed5d782afc177d6954e08801c2f9",
+      "bytes": 20397
+    },
+    "models/minicpmo_5_0/mm_batch.py": {
+      "sha256": "94aacf616e7b7047456b08aef3f3ac3f58a8e1ccb91b76002c9475a1b9f6a961",
+      "bytes": 1981
+    },
+    "models/minicpmo_5_0/mm_inputs.py": {
+      "sha256": "8184befb8dc59efce469b7e974a36f152f083b0894e9125c5973f9804d41c8ad",
+      "bytes": 21729
+    },
+    "models/minicpmo_5_0/packed_mm.py": {
+      "sha256": "0caf74bac9a6f0137c0e5a0f44ec6fc6a893bf83696492e492aba33e4fef3b43",
+      "bytes": 6511
+    },
+    "models/minicpmo_5_0/patches.py": {
+      "sha256": "f9265a36ac5a2ee84fe28676856ba9f63c06bf5dbd879453b7535de20686b9e5",
+      "bytes": 7009
+    },
+    "models/minicpmo_5_0/precompute.py": {
+      "sha256": "ea31deb55e241c1a48a3e1dca135d8ecc289b7c47474a7c198f95a9549d66a86",
+      "bytes": 21377
+    },
+    "models/minicpmo_5_0/processor.py": {
+      "sha256": "2cc2ebd2a819f30086af3f6909029b943436ec90a43b066f5b55d45bba70ff79",
+      "bytes": 48024
+    },
+    "models/minicpmo_5_0/rollout_adapter.py": {
+      "sha256": "29df6eb5bc4b8e7e07d53025b1c447142d1008817201bf38fb268f43a007e58b",
+      "bytes": 6946
+    },
+    "models/minicpmo_5_0/rollout_sampling.py": {
+      "sha256": "67fd2bfc568a4ed127b15dea83076ca1daeabf676e11d66824ffac3504054934",
+      "bytes": 17833
+    },
+    "models/minicpmo_5_0/thinker_adapter.py": {
+      "sha256": "8d4fcc3b60988b077181047321295d903f8ce175c4da973991eca93b1140c422",
+      "bytes": 17904
+    },
+    "models/minicpmo_5_0/training_gdn.py": {
+      "sha256": "23e90b60e2598d9c16706b2ea891be80ff22da291c783e94d4b2867b6e0bbecb",
+      "bytes": 1169
+    },
+    "models/minicpmo_5_0/vision_attention.py": {
+      "sha256": "c197dd5c660b2f6e0118d4c70268e80c2cf583e86e91d0aead27cbaee362266b",
+      "bytes": 2478
+    },
+    "models/minicpmo_5_0/vllm_omni/__init__.py": {
+      "sha256": "752bfef1762d398d3470de11c21fe0a9758b4bfe955e8c12d7d3e0d223477603",
+      "bytes": 2007
+    },
+    "models/minicpmo_5_0/vllm_omni/native_backend/minicpmo_5_0_omni.py": {
+      "sha256": "02cce28c1ee01198fd386d7aa2c28c7b7d0661208c1fdc2dc5a9a8f3a18603fc",
+      "bytes": 23162
+    },
+    "models/minicpmo_5_0/vllm_omni/native_backend/minicpmo_5_0_omni_llm.py": {
+      "sha256": "d6b145188ddc670f88ae555ee20b81d543bd3d099d997a49fc8802f6f52eaf32",
+      "bytes": 204893
+    },
+    "models/minicpmo_5_0/vllm_omni/pipeline.py": {
+      "sha256": "ee1dc5ffeb9c20e1983fb4b9fd49446c0138e56f6f9bd58c8f5c02e1be42305c",
+      "bytes": 1572
+    },
+    "models/qwen3_5_dense/__init__.py": {
+      "sha256": "0a8e59f00a3ab7e937a9e8eb3c8b30504e04d6b48ac8acb586f2d7245ef5b4d1",
+      "bytes": 357
+    },
+    "models/qwen3_5_dense/patches.py": {
+      "sha256": "4c8947095b024f6d7ef8b0d0217a24319e146e958b47fccef183370eab42108d",
+      "bytes": 541
+    },
+    "models/qwen3_5_dense/rollout_adapter.py": {
+      "sha256": "baf6cf8b6c8a50e9df86406f62dda8869e935a9b765650e790aff4bd847a8e62",
+      "bytes": 838
+    },
+    "models/qwen3_5_dense/thinker_adapter.py": {
+      "sha256": "659ed515acd4eac303dd3b760919a86626cb46d78ac92ba135667a36484e9fc7",
+      "bytes": 1280
+    },
+    "models/qwen3_5_dense/vllm_omni/__init__.py": {
+      "sha256": "182084f0381486b7ea69709e85ab7640a3c27d2e0dc53eb9ddf6ed566c0b26ed",
+      "bytes": 1061
+    },
+    "models/qwen3_5_dense/vllm_omni/pipeline.py": {
+      "sha256": "7a1aa6de0767b34c7804abbbfbc539ae0a4f503423d75cda8970a3aa25ae9087",
+      "bytes": 1118
+    },
+    "models/qwen3_5_moe/__init__.py": {
+      "sha256": "e42770ed23f4e4ad120ec39b0162360a4157a9ba76ac8b8338b5df6d745a86f5",
+      "bytes": 202
+    },
+    "models/qwen3_5_moe/dataset.py": {
+      "sha256": "4a0ff6b9cf4246026b40002c86fe09e6a0ad23330067d2cd26f4aa9bf29e3edf",
+      "bytes": 262
+    },
+    "models/qwen3_5_moe/patches.py": {
+      "sha256": "b0428ba79e5fab302405e0d26d57ecfaa45e225d002c57a0d4d1c453ae0e8d9e",
+      "bytes": 3787
+    },
+    "models/qwen3_5_moe/rollout_adapter.py": {
+      "sha256": "8939cf8b88a2d61ac71e33260b34414f58d777f17360e84f24268ab548a0b9ce",
+      "bytes": 4206
+    },
+    "models/qwen3_5_moe/thinker_adapter.py": {
+      "sha256": "0c484cdeb428f5684608499f4c9ee860962337884575cfba32ba3f33ad0b81a9",
+      "bytes": 2041
+    },
+    "models/qwen3_5_moe/vllm_omni/__init__.py": {
+      "sha256": "3147fc52c843be26041ef86d309176d799eb37d44dcdb2a0ebefbcde46364901",
+      "bytes": 1605
+    },
+    "models/qwen3_5_moe/vllm_omni/pipeline.py": {
+      "sha256": "465ba05c56d857e4889b29dbc435767a9efb76e2e1256b0d56792df2bf690d11",
+      "bytes": 1588
+    },
+    "models/qwen3_6_huanyu/__init__.py": {
+      "sha256": "c7d8844e29ac6a1451be119b48ffe702bec2b0f4d47273f0d19aa382a3c8efc9",
+      "bytes": 403
+    },
+    "models/qwen3_6_huanyu/ab_determinism.py": {
+      "sha256": "5f5bfc97e885218f277de4754be7fd0ba4ce19f9210e61cfc0d8e32c9b4e0150",
+      "bytes": 4275
+    },
+    "models/qwen3_6_huanyu/agent_loop_opt_memory.py": {
+      "sha256": "c532e9e437f72ceed68d9d297e8cd0ef9a27d87149724c47a4edab10ab938fec",
+      "bytes": 3494
+    },
+    "models/qwen3_6_huanyu/alignment_capture.py": {
+      "sha256": "d3f000c8957ceeabeafaf8af0249ad34a59c9ad31b28c7d7fbb2bbbb68981e6e",
+      "bytes": 5671
+    },
+    "models/qwen3_6_huanyu/alignment_replay.py": {
+      "sha256": "5ed464991c524198e71c2a04f0f39b521c872889eadc860f2d1f79fe2086c93c",
+      "bytes": 2814
+    },
+    "models/qwen3_6_huanyu/aqa_position_ids.py": {
+      "sha256": "8b9b5ac06076e2c792b756617c001d125e6f9dfa50d41902aa7e5e009ac51a71",
+      "bytes": 6377
+    },
+    "models/qwen3_6_huanyu/audio_alignment.py": {
+      "sha256": "a4ce3fdd54c79de8e1524f4d63383a1267e04624b03087f6c6ad119fdb514c58",
+      "bytes": 6777
+    },
+    "models/qwen3_6_huanyu/audio_chunking.py": {
+      "sha256": "557eddfdef306cf2b20e45d90b0024bd375e35f7c4ba556d3eb2cc2f65673b56",
+      "bytes": 4550
+    },
+    "models/qwen3_6_huanyu/audio_frontend.py": {
+      "sha256": "26abb31247d4cd7486f0cc0418a8312dfe9ffd7c77368697a285beeca284d1d4",
+      "bytes": 7651
+    },
+    "models/qwen3_6_huanyu/audio_reload_guard.py": {
+      "sha256": "97117336284edb5e9d931dee2857debbaf01ee5d1fcd5d3aa10d9875f3d38c1a",
+      "bytes": 6622
+    },
+    "models/qwen3_6_huanyu/audio_rollout.py": {
+      "sha256": "9a33775db135566fd95c8ba6a26b1e2b0f25ea7e73203c840a8679562bf0dd58",
+      "bytes": 3066
+    },
+    "models/qwen3_6_huanyu/audio_runtime.py": {
+      "sha256": "cc17b082118d2eab60edbf521f0b798f4602f7af25704be40ec49f3abfa5b32b",
+      "bytes": 14347
+    },
+    "models/qwen3_6_huanyu/audio_schema.py": {
+      "sha256": "53a7ae4b963b4c0f6955dc85702049553a20b8a9b1e8ba26594bffc085ea1a51",
+      "bytes": 2524
+    },
+    "models/qwen3_6_huanyu/audio_training.py": {
+      "sha256": "dead89430c70888019baf5737364fab1d6c28953a5458792334e2b2a851b1863",
+      "bytes": 12957
+    },
+    "models/qwen3_6_huanyu/audio_weights.py": {
+      "sha256": "96da697025a05c997d200fe93f6377f41a4bd22817d4463057dc3f7f166f9867",
+      "bytes": 2287
+    },
+    "models/qwen3_6_huanyu/b800_policy.py": {
+      "sha256": "e2d52f1629ebc1b6196bfd649b44f216d24ba1872a9304477916129e8aaa9b04",
+      "bytes": 6039
+    },
+    "models/qwen3_6_huanyu/bulk_expert_load.py": {
+      "sha256": "fc6c1f75e3a928afffea4dc69fc9635260494bfb61e86f49bba714145ef55c7e",
+      "bytes": 4656
+    },
+    "models/qwen3_6_huanyu/cache.py": {
+      "sha256": "b86fe24b969bc8a4c72aed36f2f7d3747a718bfd77cfc11a96841ec5afd727e2",
+      "bytes": 18390
+    },
+    "models/qwen3_6_huanyu/cache_precision.py": {
+      "sha256": "5113de49e30bf636b960fdd8c7d33d3a15b0110fc0f49ac220d58d26e85de1eb",
+      "bytes": 7301
+    },
+    "models/qwen3_6_huanyu/check_video_contract.py": {
+      "sha256": "8ace9312927ec53400238a61270d089597908589ee426ee7d36f771b43f00519",
+      "bytes": 8388
+    },
+    "models/qwen3_6_huanyu/dataset.py": {
+      "sha256": "a0e544ab0820165167fd88af2ef3cacd78dbe92de0d6c8362ecaa28ced49bcad",
+      "bytes": 12917
+    },
+    "models/qwen3_6_huanyu/duplex_runtime_ext.py": {
+      "sha256": "ffdb10c76898dd08c8a30cc2a6a85bef7d856371be7cbe1cd5b589e0970a69e7",
+      "bytes": 6136
+    },
+    "models/qwen3_6_huanyu/duplex_vision_pixels.py": {
+      "sha256": "630bd07ea55cd395e831c6d6d90f2218c0b22e008ca358e37b624a2898d357b9",
+      "bytes": 2306
+    },
+    "models/qwen3_6_huanyu/engine_cache.py": {
+      "sha256": "cf4ad967bdffb3ab40ef08c578e698034ccd2b0be1e925b960a50d46f8d16778",
+      "bytes": 5176
+    },
+    "models/qwen3_6_huanyu/engine_hooks.py": {
+      "sha256": "5923e698922cb3eb06bb7c5b3d3dac8046504d19626e93878461ccfc2f076f40",
+      "bytes": 1777
+    },
+    "models/qwen3_6_huanyu/entropy.py": {
+      "sha256": "60807b57759828b901b846cc6f68841e347a3263b1831ace06d0d3ce38312e02",
+      "bytes": 6732
+    },
+    "models/qwen3_6_huanyu/extract_aqa.py": {
+      "sha256": "a66b8d75bafdbeb5aca581b91392f3772c9f9ed85417f54197a7f59e3f77c69b",
+      "bytes": 3875
+    },
+    "models/qwen3_6_huanyu/forward.py": {
+      "sha256": "c25359b2288b6ff36c5a0de39ef3b2917c464f06bcd03d1868c445c4854fec36",
+      "bytes": 20784
+    },
+    "models/qwen3_6_huanyu/forward_probe.py": {
+      "sha256": "e6302309970c779aa83abeb571a5f72705be877c116db6876849e4330ad35788",
+      "bytes": 9002
+    },
+    "models/qwen3_6_huanyu/forward_profile.py": {
+      "sha256": "dab837c8ab8a47724d8c50f6282370dd7aa815fb942f2329fd15000beb3c2a65",
+      "bytes": 13989
+    },
+    "models/qwen3_6_huanyu/fsdp_offload.py": {
+      "sha256": "5e5f7f1148f9ab8ac85e1263fb43911fecd678186e39503140112379f177d48e",
+      "bytes": 2910
+    },
+    "models/qwen3_6_huanyu/full_weight_audit.py": {
+      "sha256": "09274aee2991cac3f8d4d3799475c7a9dcac9b26483a6ce5eaf9757d6bcef26e",
+      "bytes": 24648
+    },
+    "models/qwen3_6_huanyu/gen_timing.py": {
+      "sha256": "b87300c2d808d570fe4ee15dd82c71513113ece6a31fdb43c8df12ac375d42cf",
+      "bytes": 11162
+    },
+    "models/qwen3_6_huanyu/gen_timing_engine.py": {
+      "sha256": "295361efa43bd85fcb9fec9e8c0bab6cdbf18c45ca41474bec69b793b5572f37",
+      "bytes": 9316
+    },
+    "models/qwen3_6_huanyu/gen_timing_report.py": {
+      "sha256": "46ebf24906e29a413a1b78d46d55b4a833e86fc62d749047127e6376e71ce40a",
+      "bytes": 12172
+    },
+    "models/qwen3_6_huanyu/graph_runtime.py": {
+      "sha256": "14d28972aee572e1f6069af157782c558e2c5ea6b97d0f980db59177a7121133",
+      "bytes": 1237
+    },
+    "models/qwen3_6_huanyu/inspect_cache.py": {
+      "sha256": "ce102084b2b9ae026fd2bd6eeebc66c9cbd9d12f5e17cf653df0d89f41546c77",
+      "bytes": 2118
+    },
+    "models/qwen3_6_huanyu/job_determinism.py": {
+      "sha256": "568702c7b3d88475c14cdd52ddfcf826aaec465785cf2110d6121c294e4b3cd7",
+      "bytes": 3079
+    },
+    "models/qwen3_6_huanyu/logits_probe.py": {
+      "sha256": "f8ce575fba20ff6a9dd3005c4445734285fdf225cc113fa706dd72f9cf13d3bf",
+      "bytes": 26572
+    },
+    "models/qwen3_6_huanyu/logprobs.py": {
+      "sha256": "9759fcc32972ccf9701a50397407dd2690d3f4cc2d16c3ef22d99d8aaef3650e",
+      "bytes": 5308
+    },
+    "models/qwen3_6_huanyu/microbatch_sync.py": {
+      "sha256": "e4e6fea72c8fc981ef14ccc8044f097bc80ba27151c13aca916848e1ba822456",
+      "bytes": 9017
+    },
+    "models/qwen3_6_huanyu/padded_outputs.py": {
+      "sha256": "beac249f1f142a67adf8b143962055a4c75bbfbade07cbe8fa12a26f2d66d756",
+      "bytes": 3043
+    },
+    "models/qwen3_6_huanyu/position_batch.py": {
+      "sha256": "f7409fba0a888ece7e31f0adcc274837865a7cb3b7e73e5609a35d936884b8d6",
+      "bytes": 3023
+    },
+    "models/qwen3_6_huanyu/precision.py": {
+      "sha256": "96b87afdfad80a91b05aafa4fbef2f36c8eb38595229723a49245694c6d67772",
+      "bytes": 8079
+    },
+    "models/qwen3_6_huanyu/precision_policy.py": {
+      "sha256": "d476fb93131e2d6fa3f3ef922492de8fd58f9219a2fbbeefa733765ac18b636a",
+      "bytes": 4090
+    },
+    "models/qwen3_6_huanyu/precompute.py": {
+      "sha256": "4e77a9a43fad05998bf26048fbb2b73cbede3fe573961cda00b8a614ce26a265",
+      "bytes": 17209
+    },
+    "models/qwen3_6_huanyu/precompute_parallel.py": {
+      "sha256": "652292ed093000d2e8a9cf5f1ad3cc42db05c967fe48eb1ae95d1eca7b6c4ff6",
+      "bytes": 11939
+    },
+    "models/qwen3_6_huanyu/processor.py": {
+      "sha256": "f169e4c7ac984fa4831cb1cec9e6db2fbabb7fcabe5dc77e5803f89a5117df75",
+      "bytes": 36371
+    },
+    "models/qwen3_6_huanyu/processor_compat.py": {
+      "sha256": "1847f664994e6cfbeca5868de4887928c55a2ed80d1c5b6b52f018779e5c3209",
+      "bytes": 3439
+    },
+    "models/qwen3_6_huanyu/prompt_embedding_probe.py": {
+      "sha256": "8d936b35afb61ed806295650c8de08ada8f03f67fa175ad891948449eceda968",
+      "bytes": 22280
+    },
+    "models/qwen3_6_huanyu/prompt_expansion.py": {
+      "sha256": "afa0332b6a637ea235cb1b7428547b1cb6773b50c106e49b4ba85ec22eb5d332",
+      "bytes": 3711
+    },
+    "models/qwen3_6_huanyu/prompt_filter_cache.py": {
+      "sha256": "653a96beebc261b6546ce52fe42250c1dc14c61fc3bfe060424890cd3be9a976",
+      "bytes": 3688
+    },
+    "models/qwen3_6_huanyu/prompt_updates.py": {
+      "sha256": "8702555d8e70bd0298b4a14e8c8d1ca8236bc6b3b89590fb54fd42796040b019",
+      "bytes": 2464
+    },
+    "models/qwen3_6_huanyu/qwen_precision/__init__.py": {
+      "sha256": "3bf655c7876cf5fd7ef2a19de7500ed4dd2d6f2b09cec06db3145a3650e0c195",
+      "bytes": 679
+    },
+    "models/qwen3_6_huanyu/qwen_precision/cache_precision.py": {
+      "sha256": "ad8fc5b7a27bd3cca5e4a3b01e2eb2d545903ca9494e6fdccb97c7b11151c714",
+      "bytes": 3972
+    },
+    "models/qwen3_6_huanyu/qwen_precision/gdn_precision.py": {
+      "sha256": "f3debb33b58cf50484c5fe5af3b337819c5c17cc4f0b15d9f218d64575c53778",
+      "bytes": 22784
+    },
+    "models/qwen3_6_huanyu/qwen_precision/gdn_triangular_prefill.py": {
+      "sha256": "d18005fda55dcc1c1b93da142d294694c9c9c0135c7d7912ec990ee9b3c7ba38",
+      "bytes": 2018
+    },
+    "models/qwen3_6_huanyu/qwen_precision/linear_precision.py": {
+      "sha256": "206ca0f274fc759f1d28d51c1da71ce11d778899773cb474f68a104e7a3915e2",
+      "bytes": 9270
+    },
+    "models/qwen3_6_huanyu/qwen_precision/media_precision.py": {
+      "sha256": "a32522ce991e122b535163d248afda6fd195167df78a9cffed7e16ecda2d002b",
+      "bytes": 2149
+    },
+    "models/qwen3_6_huanyu/qwen_precision/moe_precision.py": {
+      "sha256": "afae4b9cd1ff9579228c5cb98e5d911166128a2f9fc2441daa635afebac6bd84",
+      "bytes": 1999
+    },
+    "models/qwen3_6_huanyu/qwen_precision/moe_tp_reference.py": {
+      "sha256": "06d9017114cf05733127fed56456ca4206b1b8ccedd4572da6904c27e0e89f75",
+      "bytes": 4315
+    },
+    "models/qwen3_6_huanyu/qwen_precision/native_sdpa_precision.py": {
+      "sha256": "f93cf6bfd887d9d28ef4df45e6869212b87c3401406b2c0f2eeb666a66536919",
+      "bytes": 5399
+    },
+    "models/qwen3_6_huanyu/qwen_precision/norm_precision.py": {
+      "sha256": "10c0035e4a7e568ac93e073b03dca0e28011a87df5d2b4cae5c4d949adc9e3b1",
+      "bytes": 4899
+    },
+    "models/qwen3_6_huanyu/qwen_precision/packed.py": {
+      "sha256": "b783ab3ff78363783bf6bc2b1701ac4ad13578ca39e738c929cf1c40ec6ad7b3",
+      "bytes": 3660
+    },
+    "models/qwen3_6_huanyu/qwen_precision/rollout_tp.py": {
+      "sha256": "309a5910617ea0c0f6e5c9c6c501bc6f9ad83cdb23113806a3b26c5da39ad1e6",
+      "bytes": 923
+    },
+    "models/qwen3_6_huanyu/qwen_precision/router_fp32_precision.py": {
+      "sha256": "15f3503ec1c60aad4fdc3474bea3a1a4f43f11c351e524c0ad75390632f39020",
+      "bytes": 8531
+    },
+    "models/qwen3_6_huanyu/qwen_precision/router_precision.py": {
+      "sha256": "48e46ae627f41160c38ad0de3d727931f9c72a68b3ad565321911941082ee78e",
+      "bytes": 2332
+    },
+    "models/qwen3_6_huanyu/qwen_precision/row_fp32_precision.py": {
+      "sha256": "b47769ac62865fbd7f59873e25b29621b3f94e1ee423e7a10e02cb5d28cc3779",
+      "bytes": 6990
+    },
+    "models/qwen3_6_huanyu/qwen_precision/row_tp_reference.py": {
+      "sha256": "b5d433b79142efb553f5c0c96b37914d2de6060dc3103bf9b362c9c09f84bdc9",
+      "bytes": 1706
+    },
+    "models/qwen3_6_huanyu/qwen_precision/streaming_gdn_precision.py": {
+      "sha256": "d0cea02db075ea8b4c6442e20d1ca1d66921bf61a7107a5e4f8c8795df960c3e",
+      "bytes": 11835
+    },
+    "models/qwen3_6_huanyu/qwen_precision/streaming_sdpa_precision.py": {
+      "sha256": "345f8c3059cc29136fe10128a11029ac95d9f38593e2fa16d342be758d6a1ea8",
+      "bytes": 7408
+    },
+    "models/qwen3_6_huanyu/qwen_precision/text_rope_precision.py": {
+      "sha256": "97c391ea9b0efd2ed80cb1d6079bc747993c0b40e7f677f6a1b99625e9685548",
+      "bytes": 6050
+    },
+    "models/qwen3_6_huanyu/qwen_precision/vision_position_precision.py": {
+      "sha256": "d0ee594f827ea4de07b52e30ea48a5b68de86443a4fb146536c256a159ad685d",
+      "bytes": 3803
+    },
+    "models/qwen3_6_huanyu/repeat_determinism.py": {
+      "sha256": "a9d9d1a5b18caf58d1f1548b563c1251feea32f899b2c95ad56e868678034dbf",
+      "bytes": 3569
+    },
+    "models/qwen3_6_huanyu/rollout_adapter.py": {
+      "sha256": "13828b880e6c9de6f10dce643f968c9b4e1424bfa95282814599effac489e989",
+      "bytes": 6198
+    },
+    "models/qwen3_6_huanyu/rollout_inputs.py": {
+      "sha256": "b467d0e055c64238a086b7a2529a55d5339baebe333db4e74a21330ed1777dd2",
+      "bytes": 20101
+    },
+    "models/qwen3_6_huanyu/rollout_precision.py": {
+      "sha256": "c2ac7a7cc2db1e61124ded753d7ab5974b0144a348c3816270c34c9cca82c586",
+      "bytes": 9316
+    },
+    "models/qwen3_6_huanyu/rule_based_reward.py": {
+      "sha256": "ce2495e72cc30ea43c3f7d0bd75ee0767fadcf986dcf0768e3517c63c8a26e0b",
+      "bytes": 5194
+    },
+    "models/qwen3_6_huanyu/runtime_imports.py": {
+      "sha256": "1545c82cd6172a9642c6122145bae8ec357e6b040d1124630f828fb458efbd86",
+      "bytes": 8444
+    },
+    "models/qwen3_6_huanyu/text_ab_capture.py": {
+      "sha256": "62399af31cb89967815a15a40422076e9034f507a231dcd61a2b31fc6880e12d",
+      "bytes": 15445
+    },
+    "models/qwen3_6_huanyu/thinker_adapter.py": {
+      "sha256": "a44528d41d2cd5d5d7aca90aaeea2d31bdea307b9defdf33a8edda1b95f1c573",
+      "bytes": 12037
+    },
+    "models/qwen3_6_huanyu/training_logging.py": {
+      "sha256": "272678048a1bb81b0482aeb4e11603654330f1b80e81e3a916ee06d2e93113f5",
+      "bytes": 970
+    },
+    "models/qwen3_6_huanyu/video_decode.py": {
+      "sha256": "8bbb4ec9afcc45d493dd7fcf6186c61d203d414b16b2e4b7499f7c91ad6f7051",
+      "bytes": 16166
+    },
+    "models/qwen3_6_huanyu/video_frontend.py": {
+      "sha256": "e378a272f0cc1870cf99a906d13892bb7e6c912c2e80c364a98349d137d61c78",
+      "bytes": 7531
+    },
+    "models/qwen3_6_huanyu/video_rollout.py": {
+      "sha256": "754b0f8047c4efcddca9ac8d1ba31106f29e2ba03d130415dd37cee247247627",
+      "bytes": 14104
+    },
+    "models/qwen3_6_huanyu/vision_attention.py": {
+      "sha256": "f8de017e001734823c54c53af499196e6cea7700f7a457de5b74343ab07cab48",
+      "bytes": 4213
+    },
+    "models/qwen3_6_huanyu/vllm_omni/__init__.py": {
+      "sha256": "77fecbdc89ae994f6b41b82200e28dbbdaf71ba87e41267abf04c7f974b0947c",
+      "bytes": 63
+    },
+    "models/qwen3_6_huanyu/vllm_omni/pipeline.py": {
+      "sha256": "edd23774e5a1d6df9b78030eaa3e2445b0e1a125b09d728ee63d80bd9d576e83",
+      "bytes": 2552
+    },
+    "models/qwen3_6_huanyu/weight_reload.py": {
+      "sha256": "46538e47e6712617d59b5b15a207198786b419111a2b25832f1900bdeb608f00",
+      "bytes": 19342
+    },
+    "models/qwen3_6_huanyu/weight_sync_audit.py": {
+      "sha256": "05b2087715d17e8717ee9d7cd2358ea634e18a72d457cde1ff2a808d45ed8e90",
+      "bytes": 8423
+    },
+    "models/qwen3_6_huanyu/worker_extension.py": {
+      "sha256": "18e1096f5508284adfca8c3d4cb2e075ab7e7a808d8b99294209b87740af552f",
+      "bytes": 3189
+    },
+    "models/qwen3_6_whisper/__init__.py": {
+      "sha256": "030c34df697215bac233843e335a7a0826e835a3d7d9603609c6bea5571b02e5",
+      "bytes": 45416
+    },
+    "models/qwen3_6_whisper/align_guard.py": {
+      "sha256": "eed80c8598ab35ba5bdcd86156308773428d27ec33edcdd690bf6f4082808b0a",
+      "bytes": 3525
+    },
+    "models/qwen3_6_whisper/ascend_sleep.py": {
+      "sha256": "b19f9aa976e904153cedff027fb0691f990431c9457588b471809a52c5bfd06a",
+      "bytes": 2349
+    },
+    "models/qwen3_6_whisper/audio.py": {
+      "sha256": "193e66e433aadbffbf9eeaf86920b6da92dfc580c3ebfdd9169ac502368e53e7",
+      "bytes": 7512
+    },
+    "models/qwen3_6_whisper/cache_precision.py": {
+      "sha256": "a1a9e4c85399a51131311b2c43d168ba6e68137cda58baab561d48e09544c131",
+      "bytes": 6416
+    },
+    "models/qwen3_6_whisper/coll_probe.py": {
+      "sha256": "c5da93d19df73c2f6ae7e5e4f57dad84bccf88864765d8719b538bd24682f992",
+      "bytes": 20709
+    },
+    "models/qwen3_6_whisper/dataset.py": {
+      "sha256": "b1f706893bb625ee56958bee1a6e8bc9b74c630624f9ae783f3601fcfcb0916d",
+      "bytes": 19244
+    },
+    "models/qwen3_6_whisper/forward.py": {
+      "sha256": "8178e1e22c4b78cdfbfd0b0880673c79b85adcdede73ebc1c9a5a3b1f31a33cc",
+      "bytes": 60488
+    },
+    "models/qwen3_6_whisper/fsdp_backward_prefetch.py": {
+      "sha256": "6360e8b57db5b367eb1993c909628878ecd115a8a5245b0248080588e5c21bbd",
+      "bytes": 11858
+    },
+    "models/qwen3_6_whisper/fsdp_cpu_offload_pin.py": {
+      "sha256": "7311d55ed30aec4d6938970704c00c69a914599ed1eb9dc489ab6437eba37177",
+      "bytes": 15660
+    },
+    "models/qwen3_6_whisper/fsdp_safe_cpu_transfer.py": {
+      "sha256": "e3d018e612f580a977e4791ba00d638b853b6772bc0eb4bf8c87cdab3dbccac1",
+      "bytes": 1779
+    },
+    "models/qwen3_6_whisper/gdn_precision.py": {
+      "sha256": "178f74561cbf558dbb221428a1477e028899a9383a5e0c3f71d91072b2317c4f",
+      "bytes": 14444
+    },
+    "models/qwen3_6_whisper/geometry.py": {
+      "sha256": "3658372299287c1e4609a5ad06d95a8e39831dc782a7491997f39612c54fb28b",
+      "bytes": 19429
+    },
+    "models/qwen3_6_whisper/linear_precision.py": {
+      "sha256": "b373fceaec222d9a8fd14f834a5575a2adc1c385a11d97b92ee24e5ffcc927d5",
+      "bytes": 4760
+    },
+    "models/qwen3_6_whisper/media_precision.py": {
+      "sha256": "ca25241c8c6622dd759148367c897f04ae357db7c180cc844fa8a4fc5bd4b9e1",
+      "bytes": 4887
+    },
+    "models/qwen3_6_whisper/minicpmo_5_0_video.py": {
+      "sha256": "0b2998b780563c67cc8e57d4f7a55a5e21d9ed5d782afc177d6954e08801c2f9",
+      "bytes": 20397
+    },
+    "models/qwen3_6_whisper/mm_inputs.py": {
+      "sha256": "5d952350e2ec95eb9d8d903d29965319f7496a5d445de2ab5f120821b3c8c0b9",
+      "bytes": 45135
+    },
+    "models/qwen3_6_whisper/moe_precision.py": {
+      "sha256": "75331b78e8cc37c912cd18f44d52c3cca7129b00bf6a16f85cba69092db0bd26",
+      "bytes": 2000
+    },
+    "models/qwen3_6_whisper/moe_tp_reference.py": {
+      "sha256": "ceba273aa090ee375320380a5c5020c95fe3d01bea838c5ed2e2eeeb859c89eb",
+      "bytes": 3876
+    },
+    "models/qwen3_6_whisper/norm_precision.py": {
+      "sha256": "ad7ef82fe6aa5b4551dc2d1ac24a690314be2073e52fbbedc2eb086fdba19a62",
+      "bytes": 3940
+    },
+    "models/qwen3_6_whisper/packed.py": {
+      "sha256": "770faf3efc91ccdcd55a0861e2dd104d346411c16674def78dd18b6995cf5f1b",
+      "bytes": 2389
+    },
+    "models/qwen3_6_whisper/packed_attention.py": {
+      "sha256": "11f49d4f6d763a294933ea1b89eb101c2f3c397e21d1b43bfc5766d5c09e0771",
+      "bytes": 2492
+    },
+    "models/qwen3_6_whisper/patches.py": {
+      "sha256": "f9265a36ac5a2ee84fe28676856ba9f63c06bf5dbd879453b7535de20686b9e5",
+      "bytes": 7009
+    },
+    "models/qwen3_6_whisper/position_ids.py": {
+      "sha256": "42e3b3d81980723a529bc76b02db76a45475eaee51decaf75ba577e088f37be8",
+      "bytes": 6000
+    },
+    "models/qwen3_6_whisper/precompute.py": {
+      "sha256": "6556e5c150a9e1232d3ac423264aeec25f34f6aee9decdf63b6675369cb1055b",
+      "bytes": 22982
+    },
+    "models/qwen3_6_whisper/processor.py": {
+      "sha256": "9f426408d26e8c67a01f106362e770accce079cccd4a5dd312e9fe7a84848ec6",
+      "bytes": 57594
+    },
+    "models/qwen3_6_whisper/prompt_alignment.py": {
+      "sha256": "75638b36f9ae7960c05eebc549ba4867862ea70f28985da3f2bd3e1d89b59ec9",
+      "bytes": 2048
+    },
+    "models/qwen3_6_whisper/rollout_adapter.py": {
+      "sha256": "312659ac2d9f67e2a532bbe1da4f448067d19973822ee037632c685d198bb5c9",
+      "bytes": 3938
+    },
+    "models/qwen3_6_whisper/rollout_sampling.py": {
+      "sha256": "67fd2bfc568a4ed127b15dea83076ca1daeabf676e11d66824ffac3504054934",
+      "bytes": 17833
+    },
+    "models/qwen3_6_whisper/router_precision.py": {
+      "sha256": "755544074d033e197014c14f69db5e7885c885e530e94ca689602deb7207ea0f",
+      "bytes": 2333
+    },
+    "models/qwen3_6_whisper/row_tp_reference.py": {
+      "sha256": "19cac5eba9bd74666abafeae469d163437759024874c5a81683b8d7a5d161009",
+      "bytes": 1707
+    },
+    "models/qwen3_6_whisper/text_rope_precision.py": {
+      "sha256": "c14a9546ebcd2af1b33761702a8215688616eec7b79a76b2d323ca9c97be01b5",
+      "bytes": 3594
+    },
+    "models/qwen3_6_whisper/thinker_adapter.py": {
+      "sha256": "bd02df2273c7efa33204c975955a2fc00b88d836749d0ef62cf2bb382f19a60d",
+      "bytes": 33241
+    },
+    "models/qwen3_6_whisper/tune_policy.py": {
+      "sha256": "5478d8e8a23952450025266f075325015fc336f2e352c62d02ca16f4ee28f3c9",
+      "bytes": 6948
+    },
+    "models/qwen3_6_whisper/vision_position_precision.py": {
+      "sha256": "fed32086c629ceff7598e2fc23552a92cb7066f057b04c90292dca128d511300",
+      "bytes": 3804
+    },
+    "models/qwen3_6_whisper/vision_precision.py": {
+      "sha256": "3e27a30951a7db6a77007e96fb0fc53b1c72c1f8df9ce1b88b73c7a4e27f7356",
+      "bytes": 5404
+    },
+    "models/qwen3_6_whisper/vllm_omni/__init__.py": {
+      "sha256": "c36f2f141901eeb6db680901bb6c698db661c59e3147de7a90b2c18a535645ef",
+      "bytes": 1553
+    },
+    "models/qwen3_6_whisper/vllm_omni/pipeline.py": {
+      "sha256": "31f7e9c26f7583ecd93b657d3efcc14f278013db6ffd7c9d020d070c63846a66",
+      "bytes": 1379
+    },
+    "models/qwen3_6_whisper/weight_reload.py": {
+      "sha256": "1212a3759e91a1a04a76703c4903bdca1f410e9720a9d4ddf230e6ec1ce42c22",
+      "bytes": 3074
+    },
+    "models/qwen3_6_whisper/worker_env.py": {
+      "sha256": "7a60212a5edaaf9564bec91444987f02bcfbcdba20b237dbe80c484412dbbe05",
+      "bytes": 4301
+    },
+    "openai_compat.py": {
+      "sha256": "9502e83d33fde22c9ada5989e4079f24ec899c7f43365b33eb5508b5488596ac",
+      "bytes": 1498
+    },
+    "plugins/__init__.py": {
+      "sha256": "d6cdfb1f86cb62510f4b0f2740f72a862a0ad86bee0987473cb5b8d2d1797638",
+      "bytes": 58
+    },
+    "plugins/scheme01/__init__.py": {
+      "sha256": "6df9fa0f128f30420e79cc5832900a811a0647a091c7bcaeff321d3695abf777",
+      "bytes": 84
+    },
+    "plugins/scheme01/b800_dataset.py": {
+      "sha256": "7dc86185a4391451ba2d45a016bbc0fb3d95eb8a20c34a4b141f82476bd7d518",
+      "bytes": 2309
+    },
+    "plugins/scheme01/mask.py": {
+      "sha256": "caced332ed54f195b662bc8e7e9f57a92ab84b6cddddcf5f093340132a82bc8f",
+      "bytes": 1822
+    },
+    "plugins/scheme01/meta.py": {
+      "sha256": "71248b29e7e9ec61b435f326258b9c82b2d47536570bd25f0431e9e954507cc9",
+      "bytes": 784
+    },
+    "plugins/scheme01/reward.py": {
+      "sha256": "87247ff5f9ad9853cfa9e9fddfc2104b718ddd1e7876daa6d6f36879e4a60233",
+      "bytes": 19485
+    },
+    "plugins/scheme01/system_prompt.py": {
+      "sha256": "35e4d92c7baac323aefbf498b3071483df6aba69258e78a0f669e98f3bdc899a",
+      "bytes": 659
+    },
+    "plugins/scheme01/trainer.py": {
+      "sha256": "b71a87ef9c540efcf21fe27bfdc6eb678ef2b5535cecc1e8edc7f8533010f9e8",
+      "bytes": 2452
+    },
+    "probes/__init__.py": {
+      "sha256": "72eddc21b92b615a611bdb9331ddcce19c797c972de71eafafa16281374ccdfe",
+      "bytes": 349
+    },
+    "probes/forward_signature.py": {
+      "sha256": "a4dca3c3c72fb4c63c4b1559e1c857288854f2b3808612e5543b150716e7952c",
+      "bytes": 2679
+    },
+    "probes/processor_whitelist.py": {
+      "sha256": "caa2d5765f9c0663566043a554ec1104e46077316380566e8f1413119289025c",
+      "bytes": 2998
+    },
+    "reward/.ipynb_checkpoints/streaming_reward-checkpoint.py": {
+      "sha256": "2de620e8a0059364331b20f764ca6d9814edbb286174e23a81e5d31627605e9a",
+      "bytes": 57912
+    },
+    "reward/__init__.py": {
+      "sha256": "1de1646541533092be609eb53614c7584dc1de26cfd29d06d968e98143900d91",
+      "bytes": 1130
+    },
+    "reward/agent_loop.py": {
+      "sha256": "ea8e462524195411028c7ba400743bf8b8bc8712868d6f1e0432b2ea260468f0",
+      "bytes": 6353
+    },
+    "reward/duplex_audio/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "reward/duplex_audio/reward_availability.py": {
+      "sha256": "cc1f6f639e8795534e58c458d63119cef018af9156cbc2ee3b59c3ae734a3d76",
+      "bytes": 3412
+    },
+    "reward/duplex_audio/reward_metrics.py": {
+      "sha256": "19fc36eb9e0e16ee956fdad43ee7cf6611db5250d525b196796b18380d9ec369",
+      "bytes": 3414
+    },
+    "reward/duplex_audio/reward_plugin.py": {
+      "sha256": "42f9bcf2c9e8ef25d65ea866273668fb2315bab296185ccc4637df175be2baa1",
+      "bytes": 957
+    },
+    "reward/duplex_audio/scheme01_b02.py": {
+      "sha256": "e4ef9979db9951f7a3ae29e894d4159d7981164ddb5ff4dc2ac025bf7079d5a6",
+      "bytes": 7983
+    },
+    "reward/duplex_audio/scheme01_b1.py": {
+      "sha256": "de3eb59a1ace7b3db083586f05c8c05d63898a4c9c55aec16d3c5219d07cee9d",
+      "bytes": 5443
+    },
+    "reward/duplex_audio/scheme01_c.py": {
+      "sha256": "7cd91efe63de12a3da208f627be4e07d7cd947adb1b3a965b0b6b4005472c51d",
+      "bytes": 2383
+    },
+    "reward/duplex_audio/scheme01_http.py": {
+      "sha256": "5975eec3af60d12cd84b386db9587bf01d25ca6d46272cced53640a0766833be",
+      "bytes": 4871
+    },
+    "reward/duplex_audio/scheme01_reward.py": {
+      "sha256": "127c889ae7da70291cbfc652cb785f2a16cab5585cdd74613063829076353dea",
+      "bytes": 13867
+    },
+    "reward/duplex_audio/scheme01_stop.py": {
+      "sha256": "fe8ca7aae276976b44e16bf91230b3c3906c5a01313e425d10678b773778e3c8",
+      "bytes": 2387
+    },
+    "reward/functions.py": {
+      "sha256": "27bb9e52352d5ef1b87414e9734118c66bae59658ec3b2726c44471767ab19e3",
+      "bytes": 5403
+    },
+    "reward/genrm_ocr.py": {
+      "sha256": "77debe013dc75a239a2a7069e5a4e8073caaf7053a48a4ba57acf2bcb95fe289",
+      "bytes": 7961
+    },
+    "reward/genrm_verifier.py": {
+      "sha256": "ff38540e8df828ed6039f9a6a9a653f826ddcc89ca1334dd09622f4e845f314b",
+      "bytes": 88191
+    },
+    "reward/managers.py": {
+      "sha256": "0ecf7fa6a775a08251b1579e83daad39c42d335e0b7ff6f440c29e3bdf939b2a",
+      "bytes": 15004
+    },
+    "reward/router.py": {
+      "sha256": "34c75c273093ac81d7a32985f5069e392d4cf74ec2fd739762add29dc1a0973f",
+      "bytes": 2564
+    },
+    "reward/streaming_reward.py": {
+      "sha256": "11f565e681bdf118db946f7ab761fe84f8d18fe66b0b8d05a3c5f48e2fe6debb",
+      "bytes": 57838
+    },
+    "reward/video_r1.py": {
+      "sha256": "290ecf2b77f3bff0211fd47ce54238bb284c2f1e0a96cec20eba4e6edf16564e",
+      "bytes": 5030
+    },
+    "run_b800_share_aligned_4x16.sh": {
+      "sha256": "7c176508bf849b10221c29e51e96a75c7bd76039ee7da60022cf82dd1c6e76b4",
+      "bytes": 2919
+    },
+    "run_duplex_audio_train.sh": {
+      "sha256": "022e5fda4146762b79d67a9fec696765456fb8bba108bedf7ca5abab8fcd964d",
+      "bytes": 53162
+    },
+    "run_duplex_train_head.sh": {
+      "sha256": "0db9b5dccdec77a122b949e6e1350baf68fe4239b4c4ca54fe5e0937f005a05f",
+      "bytes": 54134
+    },
+    "tools/entry.sh": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "tools/mtp_receiver.sh": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "tools/node_train.sh": {
+      "sha256": "2b3b834d0de8ca997d56d1eae3742cb57e44eef516cc09e7740ea4f6e4ef4148",
+      "bytes": 9502
+    },
+    "tools/supervisor.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "tools/train_duplex_gspo.py": {
+      "sha256": "4e461cb8d2441373b4a971af03f4962787d430852be971c7932f559014d4b42e",
+      "bytes": 11099
+    },
+    "tools/train_schema01.py": {
+      "sha256": "4351f416c79df103106c625e488852a5641fe332243d0272308317679bc53f15",
+      "bytes": 10253
+    },
+    "trainer/__init__.py": {
+      "sha256": "5ca6132fd4b72e5f09184492ce50a28c3623e097725e94c49b169e0de910e40e",
+      "bytes": 5895
+    },
+    "watch_duplex_train.py": {
+      "sha256": "234b56c6e962c3875b3c355e7d605544fd876dfaec878271c9728f11c7855176",
+      "bytes": 9839
+    },
+    "workers/__init__.py": {
+      "sha256": "91da0d032d3858ab665697ae05db984a123b246770eab73edd5faf607437c0f6",
+      "bytes": 136
+    }
+  }
+}
