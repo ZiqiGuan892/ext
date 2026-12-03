@@ -69,7 +69,6 @@ from verl_omni_ext.features.fullduplex import scheme01_audio
 from verl_omni_ext.features.fullduplex.rollout.prior_units import (
     attach_chunked_prior_units,
     coerce_prior_turns_payload,
-    normalize_prior_turns,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,6 +151,8 @@ def _truncate_timeline(timeline: Any, limit: int) -> list[Any]:
             continue
         cut = copy.copy(row)
         cut.token_ids = list(row.token_ids[:remaining])
+        if getattr(row, "log_probs", None) is not None:
+            cut.log_probs = [float(v) for v in row.log_probs[:remaining]]
         cut.cumulative_token_count = used + remaining
         kept.append(cut)
         break
@@ -689,9 +690,17 @@ class DuplexStrategy(ARStrategy):
 
         # 引擎音频 embedding 缓存的内容 key：user audio 用 dataset 已校验的指纹
         # （engine 与训练两侧同一个值），ref audio 用 agent loop 对 trim 后波形的哈希。
-        if isinstance(expected_audio, Mapping) and isinstance(expected_audio.get("sha256"), str):
+        # context-prefill 路径的 agent loop 会把同一份 fingerprint 以
+        # ``waveform_sha256`` 传进来；dataset sidecar 没有 audio_fingerprint 时
+        # 也用它，否则 per-unit cache 会静默关闭。
+        waveform_sha = None
+        if isinstance(expected_audio, Mapping):
+            waveform_sha = expected_audio.get("sha256")
+        if not isinstance(waveform_sha, str) or not waveform_sha:
+            waveform_sha = duplex_meta.get("waveform_sha256")
+        if isinstance(waveform_sha, str) and waveform_sha:
             runtime_config["duplex_waveform_sha256"] = scheme01_audio.embedding_cache_identity(
-                duplex_meta, expected_audio["sha256"]
+                duplex_meta, waveform_sha
             )
         ref_audio_sha = duplex_meta.get("ref_audio_sha256")
         if isinstance(ref_audio_sha, str) and ref_audio_sha:
@@ -730,32 +739,21 @@ class DuplexStrategy(ARStrategy):
         if initial_user_text:
             runtime_config["initial_user_text"] = initial_user_text
         # chunk context prefill：数据集可携带上一轮上下文，两种形态互斥——
-        #   * ``duplex_meta["prior_turns"]``：穿插历史 turns（每 turn
-        #     ``{role, audio?, text?}``）。audio 接受任意波形 item（np 数组 /
-        #     dict{data|array|audio, sample_rate} / list），本层归一化 16k
-        #     单声道 f32 + base64；assistant turn 可同时带音频与文本——
-        #     chunked 计划把文本按 1 s unit 分派，每个 append = 音频 embeds
-        #     + 该 unit 的文本区（纯语音 unit 无文本区、纯文本 turn 单
-        #     append），即官方的「纯语音 / 文本+语音 / 纯文本」三种 append
-        #     形态；user turn 带音频时忽略 text（官方 wire 语义）。
+        #   * ``duplex_meta["prior_turns"]``：**已归一化**的 wire payload（每
+        #     turn ``{role, audio_data: base64 pcm_f32le, audio_samples,
+        #     text?, text_start_s?, text_end_s?}``）。归一化全部发生在 agent
+        #     loop（唯一的归一化点），引擎注入与训练 prompt 是同一段字节；
+        #     本层只做 wire 形态校验并直通（``coerce_prior_turns_payload``），
+        #     raw audio 条目在这里是契约违约，直接 raise。
         #   * ``duplex_meta["prior_text_chunks"]``：上一轮模型输出文本
         #     ``list[list]``（外层 = chunk 序列、内层 = 该 chunk 文本片段），
-        #     归一成单条 assistant 文本 turn。
-        # 归一化成 ``prior_turns_payload`` 后锁 prior-unit 预算并钉进
-        # runtime_config，driver 开会话后在 live 流之前逐条 pump（见
-        # ``attach_chunked_prior_units`` / ``driver.pump_prior_units``）。启用
-        # chunked 时不再走一次性首 append context 预留。
-        raw_prior_turns = duplex_meta.get("prior_turns")
-        if raw_prior_turns:
-            prior_turns_payload = normalize_prior_turns(
-                raw_prior_turns,
-                # chunked plan 固定 1 s = 16000 样本（chunk_samples），prior
-                # 音频必须归一到 16k——与 serving adapter 的
-                # normalize_ref_audio(target_sr=16000) 同口径；用 live 输入
-                # 采样率会在非 16k 配置下把音频样本数算错。
-                lambda item: self._normalize_utterance(item, _DEFAULT_INPUT_SAMPLE_RATE_HZ),
-            )
-        else:
+        #     agent loop 会先转成 wire payload；此处仅兜底直接调用方。
+        # wire payload 锁 prior-unit 预算并钉进 runtime_config，driver 开会话
+        # 后在 live 流之前逐条 pump（见 ``attach_chunked_prior_units`` /
+        # ``driver.pump_prior_units``）。启用 chunked 时不再走一次性首 append
+        # context 预留。
+        prior_turns_payload = coerce_prior_turns_payload(duplex_meta.get("prior_turns"))
+        if not prior_turns_payload:
             prior_turns_payload = coerce_prior_turns_payload(duplex_meta.get("prior_text_chunks"))
         if b800:
             runtime_config["duplex_first_append_context_tokens"] = len(runtime_config["scheme01_prefix_ids"])
@@ -766,7 +764,6 @@ class DuplexStrategy(ARStrategy):
                 instructions,
                 initial_user_text,
                 prior_turns_payload,
-                unit_state_wrap=duplex_meta.get("prior_unit_state_wrap") is True,
             )
         else:
             # 必须在参考音频和首句用户输入都挂好之后跑：预留量要等于 worker 实际
@@ -972,7 +969,7 @@ class DuplexStrategy(ARStrategy):
                 driver.response_length_capped = True
                 return
             record = await driver.feed_unit(
-                unit.pcm.tobytes(), scheme01_unit=unit, final=False, is_speech=False, max_units=max_units,
+                unit.pcm.tobytes(), scheme01_unit=unit, final=False, is_speech=None, max_units=max_units,
             )
             if record is None:
                 return  # The driver's existing unit or context limit was reached.
@@ -1052,6 +1049,16 @@ class DuplexStrategy(ARStrategy):
                 "token_ids": list(row.token_ids),
                 "input_token_ids": list(row.input_token_ids),
                 "cumulative_token_count": row.cumulative_token_count,
+                # driver 按 poll 采集、按 unit 拼接的引擎原始解码 logprob；
+                # 与 token_ids 逐位配对。None = 本会话校验失败，装配侧整体丢弃。
+                "log_probs": (
+                    [float(v) for v in row.log_probs]
+                    if getattr(row, "log_probs", None) is not None
+                    else None
+                ),
+                "reinject_unverified": bool(
+                    getattr(row, "reinject_unverified", False)
+                ),
                 # 快照错位标记：决策先于快照到达的行没有可用观测，exact-stream
                 # 装配用它从引擎真实流回填。
                 "snapshot_pending": bool(getattr(row, "snapshot_pending", False)),
@@ -1076,9 +1083,16 @@ class DuplexStrategy(ARStrategy):
             "[reply_meta_probe] strategy received duplex_meta keys=%s scheme01_source=%s",
             sorted(_probe.keys()), 'scheme01_source' in _probe,
         )
-        # scheme01 打分身份真源：member 由 agent-loop worker 注入 sidecar；
-        # group_size/policy_version 在本层取真源（rollout.n / global_steps-1）。
-        _src01 = duplex_meta.get("scheme01_source") or {} if isinstance(duplex_meta, Mapping) else {}
+        _src01 = _probe.get("scheme01_source") or {}
+        group_size = int(getattr(self.server.config, "n", 0) or 0)
+        policy_version = int(_probe.get("global_steps") or 0) - 1
+        validation_step = _probe.get("scheme01_validation_step")
+        if validation_step is not None:
+            policy_version = int(validation_step)
+            # Training-format smoke rows still require G >= 2 in the scorer.
+            evaluation = _src01.get("evaluation") or {}
+            if evaluation.get("schema") == "scheme01_validation_v1":
+                group_size = int(self.server.config.val_kwargs.n)
         extra_fields["reply_meta"] = builder(
             timeline,
             tokenizer,
@@ -1090,9 +1104,9 @@ class DuplexStrategy(ARStrategy):
             request_meta={
                 "sample_id": _src01.get("sample_id")
                 or getattr(params, "sample_id", None),
-                "member": duplex_meta.get("member"),
-                "group_size": int(getattr(self.server.config, "n", 0) or 0),
-                "policy_version": int(duplex_meta.get("global_steps") or 0) - 1,
+                "member": _probe.get("member"),
+                "group_size": group_size,
+                "policy_version": policy_version,
             },
         )
         # rollout 实际推进到的音频时刻（最后一个已消费 unit 的结束时间），与参考
@@ -1122,6 +1136,18 @@ class DuplexStrategy(ARStrategy):
         _stream_tokens = list(getattr(session_result, "stream_token_ids", None) or [])
         if _stream_tokens:
             extra_fields["duplex_stream_token_ids"] = _stream_tokens
+        # chunk context prefill：prior append 的引擎真实 prompt token（pump 时从
+        # worker 快照采集）。训练侧 agent loop 用它把历史拼进 prompt；空 list =
+        # 本样本未注入历史。放在 extra_fields 而不是 TQ 张量字段：它只服务同一
+        # agent-loop 内的装配，之后可丢弃。
+        _prior_tokens = list(getattr(session_result, "prior_token_ids", None) or [])
+        if _prior_tokens:
+            extra_fields["duplex_prior_token_ids"] = _prior_tokens
+        extra_fields["duplex_prior_token_count"] = len(_prior_tokens)
+        extra_fields["duplex_prior_unit_count"] = int(getattr(session_result, "prior_unit_count", 0) or 0)
+        extra_fields["duplex_prior_prompt_tokens"] = int(
+            getattr(session_result, "prior_prompt_tokens", 0) or 0
+        )
         # GSPO 需要与 response_ids 对齐的 on-policy logprobs。只有 data plane 真的
         # 带了 per-token logprobs 时 driver 才填；None + 存在标志让 trainer 自己决定
         # 走 rollout 侧填充还是重新 forward。

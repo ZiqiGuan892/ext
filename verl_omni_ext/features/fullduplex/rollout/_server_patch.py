@@ -283,6 +283,12 @@ def _write_deploy_config(self, engine_kwargs, pipeline_name, adapter_cls, pipeli
         for stage in deploy_dict["stages"]:
             if stage["stage_id"] == policy_stage_id:
                 stage["gpu_memory_utilization"] = float(self.server.config.gpu_memory_utilization)
+                if os.environ.get("HUANYU_GRAPH_MODE") in {"1", "true"}:
+                    stage["enforce_eager"] = self.server.config.enforce_eager
+                    logger.warning(
+                        "[huanyu-graph] deploy stage=%s enforce_eager=%s",
+                        policy_stage_id, stage["enforce_eager"],
+                    )
 
     yaml_str = yaml.dump(deploy_dict).strip()
     logger.info("Generated deploy config:\n%s", yaml_str)

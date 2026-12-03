@@ -109,14 +109,12 @@ _UNIT_FRAME_TOKENS = 4
 # unit 至多 +50ms。
 _PROBE_POLL_TIMEOUT_S = 0.05
 
-# 引擎输入快照磁盘 cache 的子目录（写侧 = vllm_omni_worker_patch 的
-# ``_DUPLEX_SNAPSHOT_SUBDIR``，同根 ``HUANYU_ENGINE_EMBED_CACHE_DIR``）。
-_SNAPSHOT_CACHE_SUBDIR = "duplex_input_snapshots"
 # close 后最后一个 append 的 prefill 常晚 0.3-1s 落盘（收尾竞态）。短轮询捕获
 # 在途快照，把「已处理但文件晚到」的 unit 也算进观测；真正未处理的 append 不会
 # 出现，仍由装配侧收口裁剪。
 _SNAPSHOT_WAIT_S = 2.0
 _SNAPSHOT_POLL_S = 0.2
+_DECODE_ORDER_SUBDIR = "duplex_decode_order"
 
 
 def _snapshot_cache_root() -> str:
@@ -129,15 +127,61 @@ def _snapshot_cache_root() -> str:
         return os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
 
 
-def _strip_reinjected_terminator(content: list[int]) -> list[int]:
+def _reinject_unmatched(content: list[int], previous_output: Optional[list[int]]) -> bool:
+    """leading terminator 是否无法与上一行输出后缀对账。
+
+    与 ``_strip_reinjected_terminator`` 使用同一套帧算术；返回 True 表示
+    引擎 re-feed 了上一行并未输出的 token（deferred/旧 pending terminator），
+    训练序列无法确定它是否已在引擎 KV 中，该 unit 的 logprob 不可信。
+    """
+    if not content or not previous_output:
+        return False
+    audio_id = content[0]
+    audio_count = 1
+    run_id, run_len = content[0], 1
+    for token in content[1:]:
+        if token == run_id:
+            run_len += 1
+        else:
+            run_id, run_len = token, 1
+        if run_len > audio_count:
+            audio_id, audio_count = run_id, run_len
+    if audio_count == 0:
+        return False
+    total_audio = sum(1 for token in content if token == audio_id)
+    unit_count = -(-total_audio // _AUDIO_TOKENS_PER_UNIT)
+    expected = total_audio + _UNIT_FRAME_TOKENS * unit_count
+    if len(content) <= expected:
+        return False
+    max_drop = min(len(content) - expected, len(previous_output))
+    for count in range(max_drop, 0, -1):
+        if content[:count] == previous_output[-count:]:
+            return False
+    return True
+
+
+def _strip_reinjected_terminator(
+    content: list[int], previous_output: Optional[list[int]] = None
+) -> list[int]:
     """去掉本 unit 前被重新注入的上一 unit stop token。
 
     重新注入的 token 是固定 unit 帧之外唯一多出来的东西，所以用帧算术识别它，
     不硬编码任何 MiniCPM-o token id。
 
-    unit 帧 = ``</unit><unit><|audio_start|>`` + N×``<|audio_pad|>`` +
+    unit 帧 = ``</unit><unit><|audio_start|>`` + N×``<|audio pad|>`` +
     ``<|audio_end|>``；音频占位符是帧内唯一的长连跑段，取最长的连续同 id 段
     作为占位符块（不假设末位就是占位符——1126 布局末位是 ``<|audio_end|>``）。
+
+    ``DUPLEX_STREAMING_DROP_LISTEN_OUT=0`` 时 listen 已经属于上一 unit 的
+    response；引擎 deferred 后一次回注多个 stop token，此时必须把所有
+    leading stop/frame 都剥掉，只保留当前 unit 帧。否则训练 response 会在
+    上一 unit 末尾和下一 unit 观测区各带一个 listen，上下文重复。
+
+    ``previous_output`` 是上一行真正写进训练 response 的 token。只有确实等于
+    其尾部后缀的 leading token 才能剥掉：引擎可能回注一个更早的 terminator
+    （例如上一行输出 listen、引擎却 re-feed 上一个 chunk_eos），那个 token
+    不在训练序列里，剥掉会让 actor 少看一个引擎真实输入 token。无法对账的
+    leading token 一律保留，保持训练上下文与引擎一致。
     """
     if not content:
         return content
@@ -154,12 +198,30 @@ def _strip_reinjected_terminator(content: list[int]) -> list[int]:
             audio_id, audio_count = run_id, run_len
     if audio_count == 0:
         return content
-    # 完整 unit，加上 ``final=True`` 冲刷的残尾 unit（占位符少于一个 unit，但帧相同）。
-    unit_count = -(-audio_count // _AUDIO_TOKENS_PER_UNIT)
+    # 一个 append 可能含多个 audio unit；按占位符总出现次数算 unit 数，
+    # 不用最长 run，否则多 unit append 会被误判成一个 unit。
+    total_audio = sum(1 for token in content if token == audio_id)
+    unit_count = -(-total_audio // _AUDIO_TOKENS_PER_UNIT)
     frame_tokens = _UNIT_FRAME_TOKENS * unit_count
-    if len(content) == audio_count + frame_tokens + 1:
-        return content[1:]
-    return content
+    expected = total_audio + frame_tokens
+    drop_listen_out = os.environ.get("DUPLEX_STREAMING_DROP_LISTEN_OUT", "0").strip() == "1"
+    if drop_listen_out or len(content) <= expected:
+        if len(content) == expected + 1:
+            return content[1:]
+        return content
+    # drop=0: leading token 只有确实出现在上一行输出尾部时才是重复回注。
+    max_drop = len(content) - expected
+    if previous_output:
+        prev = list(previous_output)
+        limit = min(max_drop, len(prev))
+        for count in range(limit, 0, -1):
+            if content[:count] == prev[-count:]:
+                return content[count:]
+        # 对不上任何上一行输出后缀：保留全部 leading token（它们是引擎真实
+        # 输入的一部分），装配侧按 starts_refeed 正常收纳。
+        return content
+    # 没有上一行可对账（unit 0 / prior 路径）：沿用旧行为，只保留末帧。
+    return content[-expected:]
 
 
 _DUPLEX_CAPABILITIES = {
@@ -191,6 +253,20 @@ class DuplexUnitRecord:
     # 观测用；exact-stream 装配应改用 ``stream_token_ids``（引擎真实流）重建。
     snapshot_pending: bool = False
     scheme01_unit: Optional[dict] = None
+    # 本行 token_ids 在会话 `_response_ids`（也就是引擎 ``output.token_ids`` /
+    # ``output.log_probs``）中的连续区间 ``(start, end)``。``_ingest`` 按
+    # completion 累积列表的 offset 追加 token，所以 decision 归属的切片天然
+    # 连续；decode-order 重归属后按 seq 组边界重算。装配侧按该 span 直接取
+    # logprob，不再做全局 token-id 对齐（重复 listen/audio pad 会滑移）。
+    response_span: Optional[tuple[int, int]] = None
+    # 与本行 token_ids 逐位配对的引擎原始解码 logprob（per-unit 拼接产物）。
+    # None = 本会话任一 poll 配对失败 / 覆盖不完整；装配侧必须整体丢弃。
+    log_probs: Optional[list[float]] = None
+    # 结构性信号：引擎 re-feed 的 leading terminator 对不上上一行输出后缀。
+    # 说明该 append 的 prefill 尚未消费上一窗口，行首 token 可能是上一窗口
+    # 尾巴采出的（listen 也在 gate 允许集内，无法用 gate 判据识别）；装配侧
+    # 把首 token 排到观测之前，而不是丢弃。
+    reinject_unverified: bool = False
 
 
 @dataclass
@@ -209,6 +285,16 @@ class DuplexSessionResult:
     # 按决策事件时间窗归属生成 token，无法表达引擎流里语音块与 unit 音频的真实
     # 交错顺序（2026-11-17 训推不一致第二层根因）。
     stream_token_ids: list[int] = field(default_factory=list)
+    # chunk context prefill：prior append 的引擎真实 token（worker ``input_token_ids``，
+    # j==0 含 session context、j>0 只有分隔符+unit/文本区）。训练侧把它拼进 prompt，
+    # 让 actor 前向与 rollout 的采样条件一致；空 list = 本样本未注入历史。
+    prior_token_ids: list[int] = field(default_factory=list)
+    # runtime_config 里预定的 prior append 数（0 = 本样本未启用 chunk context
+    # prefill）。训练侧用它区分「引擎没注入历史」与「注入了但快照没采到」。
+    prior_unit_count: int = 0
+    # runtime_config 预算总和（不含 session context）；NPU 的 prompt_token_ids
+    # 只含 append 体时用它判断「快照缺 context」而不是「context 真的不一致」。
+    prior_prompt_tokens: int = 0
     max_units_truncated: bool = False
     context_truncated: bool = False
     engine_failed: bool = False
@@ -241,8 +327,10 @@ def _unit_input_text(tokenizer: Any, token_ids: list[int]) -> Optional[str]:
 def _coerce_token_row(raw: Any) -> Optional[list[int]]:
     """把 ``duplex_prompt_token_ids`` 摊平成一个请求的 token 列表。
 
-    线上形态随构建 payload 的 runner 变化：per-request 的行列表、2-D tensor，
-    或平铺列表。
+    线上形态随构建 payload 的 runner 变化：per-request 的行列表、2-D tensor、
+    或平铺列表。``MultimodalPayload`` 的 tensor 还可能被包在
+    ``[tensor]`` / ``[[...]]`` 中；只判断 ``raw[0] is list`` 会把 tensor 行
+    误判为失败，进而退回 compact ``prompt_token_ids``。
     """
     if raw is None:
         return None
@@ -253,8 +341,21 @@ def _coerce_token_row(raw: Any) -> Optional[list[int]]:
             return None
     if not isinstance(raw, list) or not raw:
         return None
-    if isinstance(raw[0], list):
-        raw = raw[0]
+    # 取第一个请求行：tensor 行、[N] 行、或 [[N]] 行都归一到一维。
+    first = raw[0]
+    if hasattr(first, "tolist"):
+        try:
+            first = first.tolist()
+        except Exception:
+            return None
+    if isinstance(first, (list, tuple)):
+        if first and isinstance(first[0], (list, tuple)):
+            first = first[0]
+        raw = first
+    elif isinstance(first, int):
+        raw = raw
+    else:
+        return None
     try:
         return [int(token) for token in raw]
     except (TypeError, ValueError):
@@ -275,6 +376,25 @@ def _coerce_last_int(raw: Any) -> Optional[int]:
     if isinstance(raw, (list, tuple)) and raw:
         return _coerce_last_int(raw[-1])
     return None
+
+
+def _merged_mm_output(output: Any, decision: Any = None) -> Mapping:
+    """合并 ``multimodal_output`` 与 decision metadata（快照可能在后者）。
+
+    Direct listen 响应把 prompt 快照放在 decision metadata 而不是
+    ``CompletionOutput.multimodal_output``；摄入（``_ingest``）与 prior 快照
+    采集（``_prior_snapshot_from_output``）都走这里，避免两条读取路径看到
+    不同视图。
+    """
+    mm_output = getattr(output, "multimodal_output", None)
+    if not isinstance(mm_output, Mapping):
+        mm_output = {}
+    if decision is None:
+        decision = get_duplex_output_decision(output)
+    metadata = getattr(decision, "metadata", None) if decision is not None else None
+    if isinstance(metadata, Mapping):
+        mm_output = {**mm_output, **metadata}
+    return mm_output
 
 
 def _coerce_audio_array(raw: Any) -> Optional[np.ndarray]:
@@ -396,16 +516,39 @@ class DuplexSessionDriver:
         # 时 worker 逐 forward 发布，取最后一次）。压缩快照 _input_token_ids
         # 保留原职能：per-unit 输入切分。
         self._real_stream_token_ids: list[int] = []
+        # chunk context prefill 的原始快照（每 append 一条）与拼接后的真实 token。
+        # 快照形态与 live 相同：worker ``duplex_prompt_token_ids`` + ``duplex_token_offset``。
+        # prior append 的 forced-listen 输出只在 ``_drain_prior_outputs`` 里可见，
+        # 因此在那里采集；pump 结束后按 append 顺序拼成完整 prompt token 序列。
+        self._prior_snapshots: list[tuple[list[int], Optional[int]]] = []
+        self._prior_unit_budgets: list[int] = []
+        self._prior_token_ids: list[int] = []
         # worker 上报的 ``num_computed_tokens`` 边界：其下是已计算前缀，其余是本 unit
         # 的输入。
         self._input_token_offset: Optional[int] = None
         self._log_probs: list[float] = []
         self._has_log_probs: bool = False
-        self._log_probs_ambiguous: bool = False
+        # per-poll 解码账本：每个 poll 的生成增量与同位置 logprob 一起存，
+        # 不维护跨 poll 的全局扁平列表（旧 `_log_probs` 只在 result 时按 unit
+        # 拼接一次）。记录形如 ``{unit_idx, start, end, token_ids, log_probs}``，
+        # start/end 是会话 `_response_ids` 的偏移；prior pump 的 unit_idx=-1。
+        self._logprob_records: list[dict[str, Any]] = []
+        # 正在喂入的 live unit；`_ingest` 用它给 poll 记录归属。prior pump 阶段 -1。
+        self._current_unit_idx: int = -1
+        self._log_probs_error: Optional[str] = None
         self._audio_waveform: Optional[np.ndarray] = None
         self._audio_sample_rate_hz: int = 24000
         # 事件日志：每个输入 unit 一行。
         self._timeline: list[DuplexUnitRecord] = []
+        # 引擎数据面直接上报的本 unit 输入轨迹（duplex_unit_input_ids）。
+        # 这是唯一能同时包含 chunk_eos / </unit><unit> / audio / speak 的
+        # 完整输入；绝不从累计 prompt 快照猜边界，也不在训练侧裁剪。
+        self._unit_inputs: deque[list[int]] = deque()
+        self._unit_input_snapshot: list[int] = []
+        # 请求 id -> 本 driver 发起的 unit_idx。引擎输出带 request_id，
+        # _ingest 用它把 payload 归到正确的 unit，避免按到达顺序猜边界。
+        self._request_unit_idx: dict[str, int] = {}
+        self._unit_payloads: dict[int, dict[str, Any]] = {}
         self._max_units_truncated: bool = False
         self._last_decision: Optional[str] = None
         # 已看到的 listen/speak 决策计数；unit 节奏等它推进。
@@ -429,6 +572,9 @@ class DuplexSessionDriver:
         # record 会拿着 unit i-1 的快照切片，assembly 端以 invalid framing 暴露。
         # feed_unit 以「快照号 vs 记录号」判断本 unit 的观测是否已落账。
         self._snapshot_seq: int = 0
+        # Data-plane prompt snapshots, one entry per append.  The engine is the
+        # only writer; driver consumes them from the same output stream.
+        self._snapshot_frames: list[list[int]] = []
         # context 上限截断标志：与 ``_max_units_truncated`` 同级，喂下一个 unit 前
         # 预算检查不通过时置位。``result()`` 把它带给 strategy/reward。
         self._context_truncated = False
@@ -473,9 +619,33 @@ class DuplexSessionDriver:
         self._closed = True
         return result
 
+    def _track_stage0_request(self, request_id: Optional[str]) -> None:
+        """跟随数据面请求 id：换请求时重置 segment 基线。
+
+        新请求会重置引擎侧 segment 文本、token 列表与音频；保留旧基线会把
+        过期历史拼接/统计进本轮（与 ``append_audio`` 同口径）。
+        """
+        if request_id is None:
+            return
+        if self._stage0_request_id is not None and request_id != self._stage0_request_id:
+            logger.warning(
+                "[%s] append produced a new data-plane request (%s) for the active drain target (%s)",
+                self.session_id,
+                request_id,
+                self._stage0_request_id,
+            )
+            self._segment_text = ""
+            self._segment_token_ids = []
+            self._audio_waveform = None
+        self._stage0_request_id = request_id
+
     # ------------------------------------------------------------------
     # chunk context prefill（prior units）
     # ------------------------------------------------------------------
+
+    def _scheme01_uses_source(self) -> bool:
+        config = self._runtime_config or {}
+        return bool(config.get("scheme01_source") or config.get("scheme01_input_schema"))
 
     def _prior_unit_count(self) -> int:
         """会话 runtime_config 里预定注入的历史 prior unit 数（0 = 未启用）。"""
@@ -504,6 +674,9 @@ class DuplexSessionDriver:
 
         ``final=False``（历史注入步不是 commit）、``expected_epoch`` 恒等于
         ``fence.epoch``。未启用（count = 0）时直接返回 0。
+
+        抽干后边界数必须达到 ``count``，否则直接 raise：残留 prior 输出会被
+        首个 live unit 的 drain 当成自己的决策，训练 timeline 会静默错位。
         """
         count = self._prior_unit_count()
         if count <= 0:
@@ -512,7 +685,14 @@ class DuplexSessionDriver:
             raise RuntimeError("pump_prior_units requires an open session")
         from vllm_omni.experimental.fullduplex.request_client import DuplexRequestClient
 
+        # 每次 pump 重新采集：这是 per-sample 的一次性状态。
+        self._prior_snapshots = []
+        self._prior_token_ids = []
+        self._prior_unit_budgets = [
+            int(value) for value in (self._runtime_config or {}).get("duplex_prior_unit_budgets") or []
+        ]
         logger.info("[%s] pumping %d chunked prior units before live stream", self.session_id, count)
+        boundary_start = self._unit_boundary_count
         for prior_index in range(count):
             result = await self._engine.append_duplex_input_async(
                 self.session_id,
@@ -532,40 +712,183 @@ class DuplexSessionDriver:
                 collect_outputs=False,
             )
             request_id, _ = DuplexRequestClient.request_info(result)
-            if request_id is not None:
-                if self._stage0_request_id is None:
-                    logger.warning(
-                        "[%s][id_probe] stage0_request_id=%s (prior unit)", self.session_id, request_id
-                    )
-                if self._stage0_request_id is not None and request_id != self._stage0_request_id:
-                    logger.warning(
-                        "[%s] prior-unit append produced a new data-plane request (%s) "
-                        "for the active drain target (%s)",
-                        self.session_id,
-                        request_id,
-                        self._stage0_request_id,
-                    )
-                    # 新请求会重置 segment 文本、token 列表与音频；保留旧基线会
-                    # 拼接/统计到过期历史上（与 ``append_audio`` 同口径）。
-                    self._segment_text = ""
-                    self._segment_token_ids = []
-                    self._audio_waveform = None
-                self._stage0_request_id = request_id
-        await self._drain_prior_outputs(count)
+            self._track_stage0_request(request_id)
+            # 逐条 append 后立即抽干：NPU worker 不写 duplex_token_offset，
+            # 一次收集 44 条输出时完成顺序不保证等于 append 顺序；按单条
+            # 边界抽干把「输出 → prior_unit_index」绑定住，快照才能按序拼。
+            if not await self._drain_prior_outputs(boundary_start + prior_index + 1):
+                raise RuntimeError(
+                    "chunk context prefill: prior-unit drain incomplete at "
+                    f"append {prior_index + 1}/{count}; residual prior outputs would be "
+                    "consumed by the next append or the first live unit."
+                )
+        drained = True
+        advanced = self._unit_boundary_count - boundary_start
+        if not drained or advanced < count:
+            # 抽不干净 = 残留 prior 输出会被首个 live unit 的 drain 吞掉，训练
+            # timeline 与引擎条件错位；这种错位前缀校验抓不到，必须 fail-fast。
+            raise RuntimeError(
+                "chunk context prefill: prior-unit drain incomplete "
+                f"({advanced}/{count} listen boundaries); residual prior outputs would be "
+                "consumed by the first live unit and shift the training timeline. "
+                "Fix the engine prior-append decision contract before training with prior turns."
+            )
+        if len(self._prior_snapshots) < count:
+            raise RuntimeError(
+                "chunk context prefill: prior-unit prompt snapshots incomplete "
+                f"({len(self._prior_snapshots)}/{count}); every prior append must publish "
+                "a full prompt snapshot. Refusing to reconstruct the training prompt from "
+                "a partial trajectory."
+            )
+        self._prior_token_ids = self._assemble_prior_token_ids()
+        if not self._prior_token_ids:
+            raise RuntimeError(
+                "chunk context prefill: no prior prompt tokens arrived on the data plane; "
+                "the engine must publish duplex_prompt_token_ids for every prior append"
+            )
+        self._snapshot_seq = len(self._prior_snapshots)
+        if self._prior_snapshots:
+            self._input_token_ids = [int(token) for token in self._prior_snapshots[-1][0]]
+            if not self._snapshot_frames:
+                self._snapshot_frames = [list(snapshot) for snapshot, _ in self._prior_snapshots]
+        logger.info(
+            "[%s] harvested %d prior prompt tokens from %d data-plane append snapshots",
+            self.session_id,
+            len(self._prior_token_ids),
+            len(self._prior_snapshots),
+        )
         return count
 
-    async def _drain_prior_outputs(self, expected_boundaries: int) -> None:
+    @staticmethod
+    def _prior_snapshot_from_output(output: OmniRequestOutput) -> Optional[tuple[list[int], Optional[int]]]:
+        """从一个 prior append 的输出里取 worker prompt 快照。
+
+        形态与 live 相同：``multimodal_output["duplex_prompt_token_ids"]`` +
+        ``duplex_token_offset``；direct-listen 响应把快照放在 decision metadata
+        里（与 ``_ingest`` 共用 ``_merged_mm_output``）。取不到返回 None。
+        """
+        mm_output = _merged_mm_output(output)
+        unit_input_ids = _coerce_token_row(mm_output.get("duplex_unit_input_ids"))
+        prompt_ids = _coerce_token_row(mm_output.get("duplex_prompt_token_ids"))
+        if prompt_ids:
+            # 完整 prompt snapshot 优先；unit_input_ids 经常只是本 append 的
+            # unit body 或累计内容，不能替代完整 prompt。
+            offset = _coerce_last_int(mm_output.get("duplex_token_offset"))
+            return prompt_ids, offset
+        # thinker-only 单阶段请求不会把 duplex_prompt_token_ids 送进
+        # mm_output（vllm-omni data_plane 的 wire path 在该模式下关闭），
+        # 但 RequestOutput.prompt_token_ids 一定由 output processor 填好；
+        # 这是真机 prior 泵唯一可用的快照通道，必须回退读取。
+        prompt_ids = _coerce_token_row(getattr(output, "prompt_token_ids", None))
+        if prompt_ids:
+            offset = _coerce_last_int(mm_output.get("duplex_token_offset"))
+            return prompt_ids, offset
+        if unit_input_ids:
+            # 最后的 unit-body 回退；offset 不能沿用 unit body 的 offset
+            # （它相对 unit input，不相对完整 prompt）。
+            return unit_input_ids, 0
+        return None
+
+    def _frame_safe_prompt_suffix(self, token_ids: list[int], budget: int) -> list[int]:
+        """按预算取尾部时，不把 ``</unit>`` 从 unit 帧前切断。
+
+        prior prompt 快照是完整 token 序列，但训练侧按 append budget 取
+        ``[-budget:]``。预算边界可能落在 ``</unit> | <unit><|audio_start|>``
+        之间，切出的段就会从 ``<unit>`` 开始，后续 GDN framing 校验失败。
+        这里在需要时把起点左移到最近的 ``</unit>``；只影响结构 token，
+        不改音频 span。
+        """
+        if budget is None or budget <= 0 or len(token_ids) <= budget:
+            return list(token_ids)
+        ids = getattr(self, "_reinject_token_ids", None) or {}
+        unit = ids.get("unit_token_id")
+        unit_end = ids.get("unit_end_token_id")
+        audio_start = ids.get("audio_start_token_id")
+        if not (isinstance(unit, int) and isinstance(unit_end, int) and isinstance(audio_start, int)):
+            return list(token_ids[-budget:])
+        start = len(token_ids) - budget
+        # 逐帧检查，而不是只看第一个 unit。预算边界可能同时切开多个
+        # chunk_eos/unit 边界；每次把起点左移到最近的 </unit>，直到不再
+        # 有新的未闭合 frame 落在窗口内。
+        while True:
+            moved = False
+            for position in range(start, len(token_ids) - 1):
+                if token_ids[position] != unit or token_ids[position + 1] != audio_start:
+                    continue
+                if position > 0 and token_ids[position - 1] == unit_end:
+                    continue
+                previous = position - 1
+                while previous >= 0 and token_ids[previous] != unit_end:
+                    previous -= 1
+                if previous >= 0 and previous < start:
+                    start = previous
+                    moved = True
+            if not moved:
+                break
+        return list(token_ids[start:])
+
+    def _assemble_prior_token_ids(self) -> list[int]:
+        """按 append 顺序拼出 prior 段的完整 prompt token 序列。
+
+        比对账语义（真机待验证）：worker 每个 append 快照是「本次 append 的
+        token 序列」；``j==0`` 的序列额外包含 session context（stage0
+        ``_stage_prior_unit_append`` 的 ``token_ids.extend(state.context_token_ids)``），
+        后续 append 通常只有分隔符 + unit/文本区。因此：
+
+        - 第一个快照整段保留（含 context）；
+        - 后续快照如果带 ``token_offset>0``（可续跑请求给的是整段快照），只取
+          offset 之后的新增段；offset 为 0/缺失时整段保留。
+
+        拼出来的长度应等于引擎实际 prompt 槽数（verl budgets + 引擎 ref 修正）；
+        训练侧用它当 prompt，exact-stream 的 ``lead_slots`` 才会重新对上。
+        """
+        combined: list[int] = []
+        for index, (snapshot, offset) in enumerate(self._prior_snapshots):
+            if index == 0:
+                segment = list(snapshot)
+            elif offset is not None and offset >= len(snapshot):
+                if offset == len(snapshot):
+                    segment = []
+                else:
+                    raise RuntimeError(
+                        "chunk context prefill: prior snapshot offset is outside the snapshot "
+                        f"({offset} >= {len(snapshot)} for append {index}); the snapshot and "
+                        "offset are not from the same prompt view."
+                    )
+            elif offset is not None and 0 < offset < len(snapshot):
+                segment = self._frame_safe_prompt_suffix(snapshot, len(snapshot) - offset)
+            elif (
+                offset in (None, 0)
+                and combined
+                and len(snapshot) > len(combined)
+                and snapshot[: len(combined)] == combined
+            ):
+                # NPU worker 不写 ``duplex_token_offset``，但
+                # ``RequestOutput.prompt_token_ids`` 是累计快照；用共同前缀
+                # 剥离已经拼过的部分，避免把 session context 重复 N 次。
+                segment = list(snapshot[len(combined):])
+            else:
+                segment = list(snapshot)
+            if segment:
+                combined.extend(segment)
+        return combined
+
+    async def _drain_prior_outputs(self, target_boundary_count: int) -> bool:
         """抽干 prior unit 的 forced-listen 输出，把 live 时钟对齐到干净边界。
 
         worker 每个 prior unit emit 一个 listen 决策 → ``_ingest`` 推进一次
-        ``_unit_boundary_count``。抽够 ``expected_boundaries`` 个边界即完成；
-        空轮询达 ``max_empty_polls`` 兜底退出（模型没吐够时只能放弃，残留
-        输出由后续 live drain 接过）。
+        ``_unit_boundary_count``。抽够 ``target_boundary_count`` 个边界即完成；
+        空轮询达 ``max_empty_polls`` 仍未抽够时返回 False（调用方必须 fail-fast，
+        残留输出会被首个 live unit 的 drain 误消费）。
+
+        同时采集每个 append 的 prompt token 快照（``_prior_snapshots``）——
+        pump 的输出不进 timeline，但它们的**输入 token** 是训练侧重建 prompt
+        的唯一引擎真值。
         """
-        if self._stage0_request_id is None or expected_boundaries <= 0:
-            return
+        if self._stage0_request_id is None or target_boundary_count <= 0:
+            return True
         empty_polls = 0
-        while self._unit_boundary_count < expected_boundaries:
+        while self._unit_boundary_count < target_boundary_count:
             outputs = await self._engine.collect_duplex_data_plane_outputs_async(
                 self._stage0_request_id,
                 response_stage_id=self._response_stage_id,
@@ -578,14 +901,42 @@ class DuplexSessionDriver:
                         "[%s] prior-unit drain stalled: boundaries=%d/%d after %d empty polls",
                         self.session_id,
                         self._unit_boundary_count,
-                        expected_boundaries,
+                        target_boundary_count,
                         empty_polls,
                     )
-                    return
+                    return False
                 continue
             empty_polls = 0
             for output in outputs:
+                # 一个 prior append 可能被多次 poll 到（同一条快照重复出现）；
+                # 只在 listen 决策推进 unit 边界的那次记录，且每条 append 最多一条。
+                snapshot = self._prior_snapshot_from_output(output)
+                boundary_before = self._unit_boundary_count
                 self._ingest(output)
+                if (
+                    snapshot is not None
+                    and self._unit_boundary_count > boundary_before
+                    and len(self._prior_snapshots) < target_boundary_count
+                ):
+                    index = len(self._prior_snapshots)
+                    budget = (
+                        self._prior_unit_budgets[index]
+                        if index < len(self._prior_unit_budgets)
+                        else None
+                    )
+                    prompt_ids, offset = snapshot
+                    # 引擎 append 快照可能带左侧 pad（NPU stage0 不写 offset）；
+                    # 每条 append 的新增 token 在尾部，按该 append 的预算裁掉
+                    # pad，拼接总量才会等于 budgets 总和、且首段仍是 context。
+                    if (
+                        budget is not None
+                        and budget > 0
+                        and offset in (None, 0)
+                        and len(prompt_ids) > budget
+                    ):
+                        prompt_ids = self._frame_safe_prompt_suffix(prompt_ids, budget)
+                    self._prior_snapshots.append((prompt_ids, offset))
+        return True
 
     # ------------------------------------------------------------------
     # 用户输入
@@ -600,6 +951,7 @@ class DuplexSessionDriver:
         is_speech: bool,
         video_frames: Optional[list[str]] = None,
         scheme01_unit=None,
+        unit_idx: Optional[int] = None,
         timeout: Optional[float] = 60.0,
     ) -> Optional[str]:
         """追加用户音频（PCM f32le），每次调用一个引擎 unit。
@@ -627,6 +979,8 @@ class DuplexSessionDriver:
             "is_speech": is_speech,
             "final": final,
         }
+        if unit_idx is not None:
+            payload["unit_idx"] = int(unit_idx)
         # 引擎按 base64 JPEG/PNG 接收逐 append 的视频帧，每 emit unit 至多挂 1 帧；
         # 空列表不下发，旧路径 payload 保持逐字节一致。
         if video_frames:
@@ -667,22 +1021,7 @@ class DuplexSessionDriver:
         from vllm_omni.experimental.fullduplex.request_client import DuplexRequestClient
 
         request_id, _ = DuplexRequestClient.request_info(result)
-        if request_id is not None:
-            if self._stage0_request_id is None:
-                logger.warning("[%s][id_probe] stage0_request_id=%s (append)", self.session_id, request_id)
-            if self._stage0_request_id is not None and request_id != self._stage0_request_id:
-                logger.warning(
-                    "[%s] append produced a new data-plane request (%s) for the active drain target (%s)",
-                    self.session_id,
-                    request_id,
-                    self._stage0_request_id,
-                )
-                # 新请求会重置 segment 文本、token 列表与音频；保留旧基线会拼接/统计
-                # 到过期历史上。
-                self._segment_text = ""
-                self._segment_token_ids = []
-                self._audio_waveform = None
-            self._stage0_request_id = request_id
+        self._track_stage0_request(request_id)
         return request_id
 
     async def feed_unit(
@@ -721,14 +1060,21 @@ class DuplexSessionDriver:
             is_speech = _vad_is_speech(pcm_f32le, silence_rms=self._silence_rms)
         cursor = len(self._response_ids)
         snapshot_before = self._snapshot_seq
-        await self.append_audio(
+        unit_idx = len(self._timeline)
+        # 本 unit 窗口内所有 poll 的 logprob 记录归到这个 unit；prior pump 阶段
+        # 该值为 -1（不进入任何 timeline 行）。
+        self._current_unit_idx = unit_idx
+        request_id = await self.append_audio(
             pcm_f32le,
             final=final,
             is_speech=is_speech,
             video_frames=video_frames,
+            unit_idx=unit_idx,
             **({"scheme01_unit": scheme01_unit} if scheme01_unit is not None else {}),
             timeout=timeout,
         )
+        if isinstance(request_id, str) and request_id:
+            self._request_unit_idx[request_id] = unit_idx
         decision = await self.drain_until_decision()
         # 快照与决策分通道到达（collect 单条 break + FIFO 不保证快照先行）。
         # 决策消费后快照未落账（_snapshot_seq 未增长）时本 unit 的观测切片会是
@@ -740,9 +1086,12 @@ class DuplexSessionDriver:
         # 长度不变），继续等待只会空耗 60×2s 的预算后才退化为 pending。直接按
         # pending 交给真实流回填，避免每个 unit 白等 120 秒。
         # synthetic 观测模式下装配完全不读引擎观测：等待快照纯属浪费，全部短路。
-        if scheme01_unit is not None or os.environ.get("DUPLEX_STREAMING_OBSERVATION_SOURCE", "synthetic").strip().lower() == "synthetic":
+        if self._unit_inputs:
+            # 引擎已直接交出本 unit 完整输入；不需要再等累计 prompt 快照。
+            snapshot_arrived = True
+        elif os.environ.get("DUPLEX_STREAMING_OBSERVATION_SOURCE", "synthetic").strip().lower() == "synthetic":
             snapshot_arrived = False
-        elif len(self._timeline) > 0 and (self._input_token_offset or 0) == 0:
+        elif scheme01_unit is None and len(self._timeline) > 0 and (self._input_token_offset or 0) == 0:
             snapshot_arrived = False
         else:
             snapshot_arrived = await self._await_snapshot(snapshot_before, len_before)
@@ -754,21 +1103,83 @@ class DuplexSessionDriver:
                 self.session_id, self._input_token_offset, len(self._input_token_ids),
                 snapshot_arrived, offset,
             )
-        # 快照滞后：unit>0 时 duplex_token_offset 仍为 0，说明本 unit 的快照尚未发布
-        # （内容还是上一个 unit 的完整 prompt）。按 pending 交给装配侧用引擎真实流回填。
-        if len(self._timeline) > 0 and offset == 0 and snapshot_arrived:
-            logger.warning(
-                "[%s] unit=%d snapshot stale (offset=0, len=%d); deferring to stream backfill",
-                self.session_id, len(self._timeline), len(self._input_token_ids),
-            )
-            snapshot_arrived = False
-        if snapshot_arrived:
-            unit_input_token_ids = _strip_reinjected_terminator(list(self._input_token_ids[offset:]))
+        unit_idx = len(self._timeline)
+        payload = self._unit_payloads.pop(unit_idx, None)
+        previous_output = list(self._timeline[-1].token_ids) if self._timeline else None
+        reinject_unverified = False
+        engine_unit_input = payload.get("input_token_ids") if isinstance(payload, dict) else None
+        if engine_unit_input is not None:
+            # 引擎的 duplex_unit_input_ids 差分包含本 unit 的输入槽，
+            # 末尾可能已经带上本次生成的决策 token（listen/speak）。
+            # 训练装配会再把 token_ids 追加到 response，所以这里只剥掉
+            # 与本次输出完全相同的后缀，保留 chunk_eos 等完整输入轨迹。
+            observation = list(engine_unit_input)
+            out_tokens = list(self._response_ids[cursor:])
+            if out_tokens and len(observation) >= len(out_tokens) and observation[-len(out_tokens):] == out_tokens:
+                observation = observation[: -len(out_tokens)]
+            unit_input_token_ids = observation
             snapshot_pending = False
+        elif scheme01_unit is not None:
+            # Use the cumulative prompt snapshot suffix; no per-unit disk or
+            # compact unit fragment is treated as the exact observation.
+            if snapshot_arrived and self._input_token_offset is not None:
+                raw_observation = list(self._input_token_ids[self._input_token_offset:])
+                reinject_unverified = _reinject_unmatched(raw_observation, previous_output)
+                unit_input_token_ids = _strip_reinjected_terminator(
+                    raw_observation,
+                    previous_output=previous_output,
+                )
+                snapshot_pending = False
+            elif self._snapshot_frames:
+                # No explicit offset: use the suffix diff between the last two
+                # cumulative prompt snapshots.  This is the same rule used by
+                # _unit_observations_from_snapshots, but applied to the current
+                # live append only.
+                last = self._snapshot_frames[-1]
+                previous = self._snapshot_frames[-2] if len(self._snapshot_frames) >= 2 else []
+                observation = None
+                if previous and len(last) > len(previous) and last[:len(previous)] == previous:
+                    observation = last[len(previous):]
+                elif self._prior_token_ids and len(last) > len(self._prior_token_ids):
+                    if last[:len(self._prior_token_ids)] == self._prior_token_ids:
+                        observation = last[len(self._prior_token_ids):]
+                if observation:
+                    raw_observation = list(observation)
+                    reinject_unverified = _reinject_unmatched(raw_observation, previous_output)
+                    unit_input_token_ids = _strip_reinjected_terminator(
+                        raw_observation, previous_output=previous_output
+                    )
+                    snapshot_pending = False
+                    snapshot_arrived = True
+                else:
+                    unit_input_token_ids = []
+                    snapshot_pending = True
+                    snapshot_arrived = False
+            else:
+                unit_input_token_ids = []
+                snapshot_pending = True
+                snapshot_arrived = False
         else:
-            # 不用过期快照切片：留空并打标，装配侧从引擎真实流回填观测。
-            unit_input_token_ids = []
-            snapshot_pending = True
+            # 快照滞后：unit>0 时 duplex_token_offset 仍为 0，说明本 unit 的快照尚未发布
+            # （内容还是上一个 unit 的完整 prompt）。按 pending 交给装配侧用引擎真实流回填。
+            if len(self._timeline) > 0 and offset == 0 and snapshot_arrived:
+                logger.warning(
+                    "[%s] unit=%d snapshot stale (offset=0, len=%d); deferring to stream backfill",
+                    self.session_id, len(self._timeline), len(self._input_token_ids),
+                )
+                snapshot_arrived = False
+            if snapshot_arrived:
+                raw_observation = list(self._input_token_ids[offset:])
+                reinject_unverified = _reinject_unmatched(raw_observation, previous_output)
+                unit_input_token_ids = _strip_reinjected_terminator(
+                    raw_observation, previous_output=previous_output
+                )
+                snapshot_pending = False
+            else:
+                # 不用过期快照切片：留空并打标，装配侧从引擎真实流回填观测。
+                unit_input_token_ids = []
+                snapshot_pending = True
+        if not snapshot_arrived:
             logger.warning(
                 "[%s] unit=%d decision=%s arrived without its prompt snapshot "
                 "(snapshot_seq=%d); marking observation as pending for exact-stream backfill",
@@ -777,14 +1188,19 @@ class DuplexSessionDriver:
                 decision or "none",
                 self._snapshot_seq,
             )
+        row_tokens = list(self._response_ids[cursor:])
         record = DuplexUnitRecord(
             unit_idx=len(self._timeline),
             is_speech=bool(is_speech),
             decision=decision,
-            token_ids=list(self._response_ids[cursor:]),
+            token_ids=row_tokens,
             cumulative_token_count=len(self._response_ids),
             input_token_ids=unit_input_token_ids,
             snapshot_pending=snapshot_pending,
+            # decision 归属时本行 token 就是 `_response_ids[cursor:]`，span 天然
+            # 连续。decode-order 重归属成功时会按 seq 组边界覆盖。
+            response_span=(cursor, len(self._response_ids)),
+            reinject_unverified=bool(reinject_unverified),
         )
         self._timeline.append(record)
         if logger.isEnabledFor(logging.DEBUG):
@@ -803,7 +1219,6 @@ class DuplexSessionDriver:
 
     async def _await_snapshot(self, seq_before: int, min_len: int = 0) -> bool:
         """决策已消费但快照未到账时，继续消费队列直到快照落账。
-
         快照消息本就在请求队列里（collect 的单条 break 只是提前返回），再 poll
         是零成本消费。轮询预算与决策等待共用同一组参数
         （``collect_poll_timeout_s`` × ``max_empty_polls``）：预算内到账返回
@@ -832,6 +1247,31 @@ class DuplexSessionDriver:
             empty_polls = 0
             for output in outputs:
                 self._ingest(output)
+            if self._scheme01_uses_source():
+                for output in outputs:
+                    cached = self._prior_snapshot_from_output(output)
+                    if cached is None:
+                        continue
+                    prompt_ids, offset = cached
+                    if len(prompt_ids) <= min_len:
+                        continue
+                    unit_id = self._reinject_token_ids.get("unit_token_id")
+                    if isinstance(unit_id, int) and prompt_ids and all(int(t) == unit_id for t in prompt_ids):
+                        continue
+                    self._input_token_ids = prompt_ids
+                    self._input_token_offset = offset if offset is not None else min_len
+                    if not self._snapshot_frames or self._snapshot_frames[-1] != prompt_ids:
+                        self._snapshot_frames.append(list(prompt_ids))
+                    if self._snapshot_seq <= seq_before:
+                        self._snapshot_seq = seq_before + 1
+                    if not self._timeline:
+                        logger.info(
+                            "[%s] unit0 prompt snapshot via output fallback: tokens=%d offset=%d "
+                            "snapshot_seq=%d",
+                            self.session_id, len(prompt_ids), self._input_token_offset,
+                            self._snapshot_seq,
+                        )
+                    break
             if self._snapshot_seq > seq_before and len(self._input_token_ids) > min_len:
                 return True
             # 引擎重发同一份旧快照（seq 增长但长度不变）：继续等只是空耗
@@ -999,30 +1439,9 @@ class DuplexSessionDriver:
     def _ingest(self, output: OmniRequestOutput) -> None:
         """把一条 collect 到的输出吸收进会话累加器。"""
         decision = get_duplex_output_decision(output)
-        mm_output = getattr(output, "multimodal_output", None)
-        if not isinstance(mm_output, Mapping):
-            mm_output = {}
         # Direct listen responses carry the prefill snapshot in the decision
         # metadata rather than in CompletionOutput.multimodal_output.
-        metadata = getattr(decision, "metadata", None) if decision is not None else None
-        if isinstance(metadata, Mapping):
-            mm_output = {**mm_output, **metadata}
-        # 新引擎（vllm-omni-xy）通道探针：thinker-only 下 duplex_prompt_token_ids
-        # 的 mm_output 线路被引擎关死（单阶段请求 pooler 丢弃 + text 型短路，引擎
-        # data_plane._request_prompt_token_ids docstring 实证），引擎改由 output
-        # processor 把 request state（含逐 decode 追加的采样 token）填进标准
-        # RequestOutput.prompt_token_ids。一次性打印实际到达客户端的通道。
-        if not getattr(self, "_ingest_probe_done", False):
-            self._ingest_probe_done = True
-            _std = getattr(output, "prompt_token_ids", None)
-            logger.warning(
-                "[%s][ingest_probe] mm_keys=%s decision_meta_keys=%s std_prompt_len=%s std_head=%s",
-                self.session_id,
-                sorted(mm_output.keys()),
-                sorted(metadata.keys()) if isinstance(metadata, dict) else None,
-                len(_std) if isinstance(_std, (list, tuple)) else type(_std).__name__,
-                list(_std[:8]) if isinstance(_std, (list, tuple)) else None,
-            )
+        mm_output = _merged_mm_output(output, decision)
         completion = None
         completion_outputs = getattr(output, "outputs", None)
         if isinstance(completion_outputs, list) and completion_outputs:
@@ -1063,11 +1482,24 @@ class DuplexSessionDriver:
                 consumed = 0
             new_token_ids = token_ids[consumed:]
             logprob_offset = consumed
+            record_start = len(self._response_ids)
             self._segment_token_ids = list(token_ids)
             self._response_ids.extend(new_token_ids)
             self._accumulate_reinject(token_ids)
             if new_token_ids:
-                self._pair_log_probs(completion, new_token_ids, offset=logprob_offset)
+                paired = self._pair_log_probs(completion, new_token_ids, offset=logprob_offset)
+                # per-poll 存储：只保留本 poll 的生成段，token 与 logprob 同序。
+                # paired=None 表示该 poll 缺 logprob / key 不匹配；记录保留供
+                # result 统一判定，绝不跳过后继续拼接。
+                self._logprob_records.append(
+                    {
+                        "unit_idx": int(self._current_unit_idx),
+                        "start": record_start,
+                        "end": record_start + len(new_token_ids),
+                        "token_ids": list(new_token_ids),
+                        "log_probs": paired,
+                    }
+                )
                 if decision_name is None:
                     # 最后兜底：tokenizer（或 env 覆盖）解析出的决策 id。只有本次
                     # poll 新到的 token 才能承载新决策——重发的历史会以已计数的
@@ -1075,6 +1507,38 @@ class DuplexSessionDriver:
                     decision_name = self._decision_token_ids.get(new_token_ids[-1])
 
         # --- 输入 id ---
+        # 引擎直接上报的本 unit 完整输入：这是 chunk_eos/closure/audio/speak
+        # 全都齐全的轨迹，优先作为训练 observation。
+        _unit_input = _coerce_token_row(mm_output.get("duplex_unit_input_ids"))
+        request_id = getattr(output, "request_id", None)
+        if not isinstance(request_id, str) or not request_id:
+            request_id = mm_output.get("request_id")
+        reported_unit_idx = mm_output.get("duplex_unit_idx")
+        if isinstance(reported_unit_idx, (list, tuple)):
+            reported_unit_idx = reported_unit_idx[0] if reported_unit_idx else None
+        try:
+            reported_unit_idx = int(reported_unit_idx) if reported_unit_idx is not None else None
+        except (TypeError, ValueError):
+            reported_unit_idx = None
+        mapped_unit_idx = reported_unit_idx
+        if mapped_unit_idx is None and isinstance(request_id, str):
+            mapped_unit_idx = self._request_unit_idx.get(request_id)
+        if _unit_input:
+            previous_unit_input = self._unit_input_snapshot
+            delta: list[int] = []
+            if previous_unit_input and len(_unit_input) > len(previous_unit_input):
+                if _unit_input[: len(previous_unit_input)] == previous_unit_input:
+                    delta = list(_unit_input[len(previous_unit_input) :])
+            elif not previous_unit_input and self._prior_token_ids:
+                prior_len = len(self._prior_token_ids)
+                if len(_unit_input) > prior_len and _unit_input[:prior_len] == self._prior_token_ids:
+                    delta = list(_unit_input[prior_len:])
+            self._unit_input_snapshot = list(_unit_input)
+            if mapped_unit_idx is not None:
+                payload = self._unit_payloads.setdefault(mapped_unit_idx, {})
+                if delta:
+                    payload["input_token_ids"] = list(delta)
+                payload["raw_unit_input"] = list(_unit_input)
         # ``duplex_prompt_token_ids`` 是 worker 每次交接时对喂入的整个 prompt 的快照
         # （系统上下文 + 到目前为止每个 unit），所以 per-unit 输入是 offset 之后的后
         # 缀。请求级 ``prompt_token_ids`` 是调度器的占位符预留（[<unit>] * budget），
@@ -1082,15 +1546,18 @@ class DuplexSessionDriver:
         prompt_ids = _coerce_token_row(mm_output.get("duplex_prompt_token_ids"))
         if prompt_ids:
             self._input_token_ids = prompt_ids
+            if not self._snapshot_frames or self._snapshot_frames[-1] != prompt_ids:
+                self._snapshot_frames.append(list(prompt_ids))
+                # New snapshot arrived: advance the ledger. Repeated decode
+                # outputs republish the same prompt and must not look like a
+                # fresh unit snapshot.
+                self._snapshot_seq += 1
             offset = _coerce_last_int(mm_output.get("duplex_token_offset"))
             # worker 两个 key 一起发；缺 offset 说明本快照边界未知——丢掉上一 unit
             # 的值，而不是用过期值切新快照。
             self._input_token_offset = (
                 offset if offset is not None and 0 <= offset <= len(self._input_token_ids) else None
             )
-            # 新快照到账：递增账本号。feed_unit 借此判断「决策消费时快照是否同步」，
-            # 避免高并发下用上一 unit 的快照切本 unit 的观测（错位一行）。
-            self._snapshot_seq += 1
 
         # --- 引擎真实流 ---
         real_stream = _coerce_token_row(mm_output.get("duplex_real_stream_token_ids"))
@@ -1233,6 +1700,13 @@ class DuplexSessionDriver:
             self._reinject_speak_open = tail not in closers or tail == self._reinject_token_ids.get("turn_eos_token_id")
         elif chunk_eos_fallback is not None and tail == chunk_eos_fallback:
             self._reinject_pending.append(tail)
+        else:
+            # drop_listen_out=False：listen 也是训练序列的一部分，必须把上一个
+            # unit 的 listen 回注到下一 append，引擎 KV 才会看到同一个 token；
+            # 否则训练有 listen、引擎流没有，Pearson 从第一个 unit 起漂移。
+            listen_id = self._reinject_token_ids.get("listen_token_id")
+            if listen_id is not None and increment == [listen_id]:
+                self._reinject_pending.append(tail)
 
     @staticmethod
     def _completion_token_ids(completion: Any) -> list[int]:
@@ -1255,92 +1729,38 @@ class DuplexSessionDriver:
             token_ids = token_ids.detach().to("cpu").reshape(-1).tolist()
         return [int(value) for value in token_ids]
 
-    def _pair_log_probs(self, completion: Any, token_ids: list[int], *, offset: int = 0) -> None:
-        """数据面带 per-position logprobs 时与 *token_ids* 配对。
+    def _pair_log_probs(
+        self, completion: Any, token_ids: list[int], *, offset: int = 0
+    ) -> Optional[list[float]]:
+        """把本 poll 的生成增量和同位置 logprob 逐项配对。
 
-        *offset* 是已累积 token 数：数据面报累积 logprobs + 累积 token 列表时，
-        token 从全局位置 ``offset`` 开始。
+        *offset* 是本 poll 在引擎累积 token 列表里的起点（segment restart 时
+        重置为 0）。返回与 ``token_ids`` 等长的列表；任何一个位置缺 logprob
+        或 entry key 与 token id 不匹配都返回 ``None``——per-unit 账本宁可整体
+        丢弃，也不跳过缺口继续拼接。
         """
         logprobs = getattr(completion, "logprobs", None)
         if not token_ids:
-            # 没有新 token 可配（静默 poll 重发同一段历史）；保留之前的累积状态。
-            return
+            return []
         if not logprobs:
-            # token 到了但 logprobs 没到：会话对齐已永久丢失。之后某个带 logprobs
-            # 的 poll 会追加一份比 ``response_ids`` 短的列表，所以标记 ambiguous，
-            # 不让它"自行恢复"。
-            self._has_log_probs = False
-            self._log_probs_ambiguous = True
-            return
+            return None
         paired: list[float] = []
         for index, token_id in enumerate(token_ids):
             if offset + index >= len(logprobs):
-                break
+                return None
             entry = logprobs[offset + index]
             if not isinstance(entry, dict) or token_id not in entry:
-                continue
+                return None
             item = entry[token_id]
             logprob = getattr(item, "logprob", None) if not isinstance(item, dict) else item.get("logprob")
             if logprob is None:
-                continue
+                return None
             paired.append(float(logprob))
-        if paired:
-            if len(paired) != len(token_ids):
-                self._log_probs_ambiguous = True
-            self._log_probs.extend(paired)
-            self._has_log_probs = True
-        else:
-            self._has_log_probs = False
+        return paired
 
     # ------------------------------------------------------------------
-    # 引擎输入快照磁盘 cache（观测回填）
+    # 历史 B800 worker observation（scheme01_unit）回填
     # ------------------------------------------------------------------
-
-    def _snapshot_cache_dir(self) -> Optional[str]:
-        root = _snapshot_cache_root()
-        if not root or not self._stage0_request_id:
-            return None
-        return os.path.join(root, _SNAPSHOT_CACHE_SUBDIR)
-
-    def _load_snapshot_token_ids(self) -> list[list[int]]:
-        """按 seq 顺序读回本请求的全部快照（写侧 = worker duplex_preprocess）。
-
-        文件名 = ``{request_id}.{seq:08d}.json``。``request_id`` 含 session_id
-        的 base64，跨会话不冲突；读不到（cache 未开 / 写侧没生效）返回空表。
-        """
-        directory = self._snapshot_cache_dir()
-        if directory is None:
-            return []
-        prefix = f"{self._stage0_request_id}."
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            return []
-        entries: list[tuple[int, str]] = []
-        for name in names:
-            if not (name.startswith(prefix) and name.endswith(".json")):
-                continue
-            try:
-                seq = int(name[len(prefix) : -len(".json")])
-            except ValueError:
-                continue
-            entries.append((seq, name))
-        entries.sort(key=lambda item: item[0])
-        snapshots: list[list[int]] = []
-        for _, name in entries:
-            try:
-                with open(os.path.join(directory, name), encoding="utf-8") as handle:
-                    payload = json.load(handle)
-            except (OSError, ValueError):
-                continue
-            tokens = payload.get("token_ids") if isinstance(payload, dict) else None
-            if not isinstance(tokens, list) or not tokens:
-                continue
-            try:
-                snapshots.append([int(token) for token in tokens])
-            except (TypeError, ValueError):
-                continue
-        return snapshots
 
     def _load_scheme01_observations(self):
         from ..scheme01_audio import snapshot_path
@@ -1476,7 +1896,7 @@ class DuplexSessionDriver:
         只在「引擎真实流缺失 + 无 prior-unit 预填 + 每行都有观测」时合成；
         任何条件不满足返回空表，让装配侧按原语义 fail-fast。
         """
-        if self._real_stream_token_ids or self._prior_unit_count() > 0:
+        if self._real_stream_token_ids:
             return []
         # 尾部 None 合法（收尾竞态）：只合成已覆盖前缀，遇到第一个 None 停止。
         if not aligned or not aligned[0]:
@@ -1485,17 +1905,27 @@ class DuplexSessionDriver:
         audio_start = self._reinject_token_ids.get("audio_start_token_id")
         if not isinstance(unit_id, int) or unit_id < 0:
             return []
-        first = aligned[0]
-        prefix = None
-        for index in range(len(first) - 1):
-            if first[index] != unit_id:
-                continue
-            if isinstance(audio_start, int) and audio_start >= 0 and first[index + 1] != audio_start:
-                continue
-            prefix = index
-            break
-        if prefix is None or prefix <= 0:
-            return []
+        prior_units = self._prior_unit_count() > 0
+        if prior_units:
+            # prior 泵后的引擎流前缀是「session context + 全部 prior unit」的
+            # 输入槽；训练侧 system_prompt_ids 就是这段 1451-token prompt，
+            # 因此前缀槽数直接取 prior_token_ids 长度，不再从首条 live 观测
+            # 里找 context 起点（那条观测只含 </unit><unit> 边界）。
+            if not self._prior_token_ids:
+                return []
+            prefix = len(self._prior_token_ids)
+        else:
+            first = aligned[0]
+            prefix = None
+            for index in range(len(first) - 1):
+                if first[index] != unit_id:
+                    continue
+                if isinstance(audio_start, int) and audio_start >= 0 and first[index + 1] != audio_start:
+                    continue
+                prefix = index
+                break
+            if prefix is None or prefix <= 0:
+                return []
         skip_ids = {
             value
             for value in (
@@ -1523,8 +1953,10 @@ class DuplexSessionDriver:
                 # 只合成已覆盖前缀，装配侧按「引擎流覆盖数」裁掉未覆盖尾行。
                 break
             content = list(observation)
-            if index == 0:
+            if index == 0 and not prior_units:
                 # 首行观测是整段 prompt（引擎 context + unit 0 帧）：剥到帧起点。
+                # prior 泵后首条 live 观测只含 </unit><unit> 边界，不再剥 624
+                # token 的 session 前缀——那段已经在 prior_token_ids 里。
                 if len(content) < prefix or content[prefix] != unit_id:
                     return []
                 content = content[prefix:]
@@ -1538,43 +1970,309 @@ class DuplexSessionDriver:
             return []
         return stream
 
-    def _backfill_observations_from_snapshot_cache(self) -> None:
-        """用共享盘快照回填 pending 行的 ``input_token_ids``。
+    def _load_decode_order(self) -> list[tuple[int, int]]:
+        root = _snapshot_cache_root()
+        if not root or not self._stage0_request_id:
+            return []
+        path = os.path.join(root, _DECODE_ORDER_SUBDIR, f"{self._stage0_request_id}.jsonl")
+        entries: list[tuple[int, int]] = []
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        continue
+                    seq = payload.get("seq")
+                    token = payload.get("token")
+                    if isinstance(seq, int) and isinstance(token, int):
+                        entries.append((seq, token))
+        except OSError:
+            return []
+        return entries
 
-        写侧每个 append 落一份累计快照；这里 diff 出逐 unit 观测后按**尾部对齐**
-        回填（prior-unit 预填的额外快照在序列前部，被丢弃；行数多于观测数时前
-        部行保持 pending）。只填 pending / 空观测的行，不覆盖实时通道已落账的
-        切片。
+    def _reattribute_tokens_from_decode_order(self) -> None:
+        """按引擎 sampler 实际 decode 顺序重建每行 token 归属与 span。
+
+        ``seq`` 是会话 append 序号：引擎 ``DuplexSession.prepare_append`` 对每个
+        append 执行 ``seq = input_seq + 1``，prior pump 的 40 个 prior append 也
+        走同一会话。因此 live unit ``k`` 的 seq 是 ``k + 1 + prior_unit_count``。
+        旧实现只加 1，会把前 40 个 prior forced-listen 当成本行 token、并把
+        speech 段整体错位 40 个 unit（最后 40 个 live unit 的输出还进不了任何
+        行）——训练 response 与观测条件不匹配，Pearson 有硬上限。
+
+        token 与 logprob 同源（``_response_ids`` / ``_pair_log_probs`` 逐位置
+        配对），decode order 的每个连续 seq 组就是 response 里的一段 span；
+        这里一并写入 ``row.response_span``，装配侧按 span 取 logprob。
+        """
+        if getattr(self, "_tokens_reattributed", False):
+            return
+        entries = self._load_decode_order()
+        if not entries or not self._timeline or not self._response_ids:
+            logger.info(
+                "[%s] decode-order unavailable: entries=%d timeline=%d response=%d; "
+                "keeping decision-based attribution",
+                self.session_id,
+                len(entries),
+                len(self._timeline),
+                len(self._response_ids),
+            )
+            return
+        response = [int(token) for token in self._response_ids]
+        tokens = [token for _, token in entries]
+        deadline = time.monotonic() + _SNAPSHOT_WAIT_S
+        while tokens[: len(response)] != response and time.monotonic() < deadline:
+            time.sleep(_SNAPSHOT_POLL_S)
+            entries = self._load_decode_order()
+            if not entries:
+                return
+            tokens = [token for _, token in entries]
+        self._tokens_reattributed = True
+        if tokens[: len(response)] != response:
+            logger.warning(
+                "[%s] decode order disagrees with completion stream (decode=%d response=%d); "
+                "keeping decision-based attribution",
+                self.session_id,
+                len(entries),
+                len(response),
+            )
+            return
+        entries = entries[: len(response)]
+        # 文件按 decode 顺序追加、seq 单调；同一 seq 的 token 在 response 里
+        # 必然连续，组边界即 span。
+        by_seq: dict[int, list[int]] = {}
+        span_by_seq: dict[int, tuple[int, int]] = {}
+        current_seq: Optional[int] = None
+        group_start = 0
+        for pos, (seq, token) in enumerate(entries):
+            seq = int(seq)
+            if seq != current_seq:
+                if current_seq is not None:
+                    span_by_seq[current_seq] = (group_start, pos)
+                current_seq = seq
+                group_start = pos
+                by_seq[seq] = []
+            by_seq[seq].append(int(token))
+        if current_seq is not None:
+            span_by_seq[current_seq] = (group_start, len(entries))
+
+        prior = self._prior_unit_count()
+        seq_offset = 1 + prior
+        changed = 0
+        missing: list[int] = []
+        for row in self._timeline:
+            seq = row.unit_idx + seq_offset
+            reattributed = by_seq.get(seq)
+            if not reattributed:
+                # 组缺失：保留 decision 归属的 token_ids 与 feed unit 时记录的
+                # span。装配侧 token/span 校验失败会整体丢弃 logprobs，绝不
+                # 用空行或错位行静默顶替。
+                missing.append(seq)
+                continue
+            if reattributed != list(row.token_ids or []):
+                changed += 1
+            row.token_ids = list(reattributed)
+            row.response_span = span_by_seq[seq]
+        logger.info(
+            "[%s] decode order re-attribution: entries=%d seqs=%d rows=%d prior=%d "
+            "seq_offset=%d changed=%d missing=%d (entry head=%s response head=%s)",
+            self.session_id,
+            len(entries),
+            len(by_seq),
+            len(self._timeline),
+            prior,
+            seq_offset,
+            changed,
+            len(missing),
+            tokens[:8],
+            response[:8],
+        )
+        if missing:
+            logger.warning(
+                "[%s] decode order missing seq groups for %d rows (first=%s, last seq=%d); "
+                "keeping their decision-based tokens and spans",
+                self.session_id,
+                len(missing),
+                missing[:8],
+                max(by_seq) if by_seq else -1,
+            )
+
+    def _attach_unit_log_probs(self) -> None:
+        """按 unit 拼接 per-poll 原始解码 logprob，并做全量硬校验。
+
+        数据源是 ``_logprob_records``（每个 poll 一条：``unit_idx`` /
+        ``start,end`` / ``token_ids`` / ``log_probs``）。记录在 ``_response_ids``
+        上连续且同位置；timeline 行在 decode-order 重归属后也是 ``_response_ids``
+        上的精确 span。这里按行 span 切记录、逐位校验 token id，再按 unit 顺序
+        拼接。
+
+        任一项失败（poll 缺 logprob、长度不等、token id 不匹配、span 有缺口或
+        重叠、全量覆盖不等于 ``_response_ids``）→ 清空所有行并置
+        ``_has_log_probs=False``，由 trainer 重算；绝不跳过缺口继续拼。
+        """
+        self._log_probs = []
+        self._has_log_probs = False
+        self._log_probs_error = None
+        for row in self._timeline:
+            row.log_probs = None
+        records = list(self._logprob_records)
+        if not records:
+            self._log_probs_error = "no per-poll logprob records"
+            return
+
+        # 1) per-poll 完整性 + 与 `_response_ids` 同位置一致。
+        for rec in records:
+            toks = list(rec.get("token_ids") or [])
+            lps = rec.get("log_probs")
+            start, end = int(rec["start"]), int(rec["end"])
+            if lps is None:
+                self._log_probs_error = (
+                    f"poll unit={rec.get('unit_idx')} offset={start} has no logprobs"
+                )
+                break
+            if len(lps) != len(toks) or end - start != len(toks):
+                self._log_probs_error = (
+                    f"poll unit={rec.get('unit_idx')} offset={start} "
+                    f"len(tokens)={len(toks)} len(logprobs)={len(lps)}"
+                )
+                break
+            if self._response_ids[start:end] != toks:
+                self._log_probs_error = (
+                    f"poll unit={rec.get('unit_idx')} offset={start} "
+                    f"token ids disagree with _response_ids"
+                )
+                break
+        if self._log_probs_error:
+            logger.error(
+                "[%s] per-unit logprob assembly failed: %s; dropping rollout logprobs",
+                self.session_id,
+                self._log_probs_error,
+            )
+            return
+
+        # 2) prior pump 的 forced-listen 是生成 token，但不属于任何训练 unit；
+        #    它们必须恰好是 response 的前缀，其余由 timeline 行完整覆盖。
+        prior_records = [rec for rec in records if int(rec.get("unit_idx", -1)) < 0]
+        prior_tokens = [tok for rec in prior_records for tok in rec["token_ids"]]
+        live_records = [rec for rec in records if int(rec.get("unit_idx", -1)) >= 0]
+        if self._response_ids[: len(prior_tokens)] != prior_tokens:
+            self._log_probs_error = "prior poll records are not the response prefix"
+            logger.error(
+                "[%s] per-unit logprob assembly failed: %s; dropping rollout logprobs",
+                self.session_id,
+                self._log_probs_error,
+            )
+            return
+
+        # 3) 逐 unit 按 span 切记录（一个 poll 可以跨 unit 边界，按交集切）。
+        cursor_rec = 0
+        concat_tokens: list[int] = []
+        concat_lps: list[float] = []
+        for row in self._timeline:
+            row_ids = [int(t) for t in (row.token_ids or [])]
+            if not row_ids:
+                row.log_probs = []
+                continue
+            span = row.response_span
+            if span is None:
+                self._log_probs_error = f"unit {row.unit_idx} has no response_span"
+                break
+            start, end = int(span[0]), int(span[1])
+            if self._response_ids[start:end] != row_ids:
+                self._log_probs_error = (
+                    f"unit {row.unit_idx} token ids disagree with _response_ids span {(start, end)}"
+                )
+                break
+            vals: list[float] = []
+            cursor = start
+            while cursor_rec < len(live_records) and live_records[cursor_rec]["end"] <= start:
+                cursor_rec += 1
+            scan = cursor_rec
+            while scan < len(live_records) and live_records[scan]["start"] < end:
+                rec = live_records[scan]
+                lo = max(start, int(rec["start"]))
+                hi = min(end, int(rec["end"]))
+                if lo != cursor:
+                    self._log_probs_error = (
+                        f"unit {row.unit_idx} span {(start, end)} coverage gap/overlap at {cursor} "
+                        f"(record {rec['start']}..{rec['end']})"
+                    )
+                    break
+                base = int(rec["start"])
+                vals.extend(float(v) for v in rec["log_probs"][lo - base : hi - base])
+                cursor = hi
+                scan += 1
+            if self._log_probs_error:
+                break
+            if cursor != end:
+                self._log_probs_error = (
+                    f"unit {row.unit_idx} span {(start, end)} uncovered up to {cursor}"
+                )
+                break
+            if len(vals) != len(row_ids):
+                self._log_probs_error = (
+                    f"unit {row.unit_idx} per-unit len(logprobs)={len(vals)} != len(tokens)={len(row_ids)}"
+                )
+                break
+            row.log_probs = vals
+            concat_tokens.extend(row_ids)
+            concat_lps.extend(vals)
+
+        if self._log_probs_error:
+            for row in self._timeline:
+                row.log_probs = None
+            logger.error(
+                "[%s] per-unit logprob assembly failed: %s; dropping rollout logprobs",
+                self.session_id,
+                self._log_probs_error,
+            )
+            return
+
+        # 4) 全量校验：行拼接必须逐位等于 response 的 live 段（prior 之后），
+        #    且不能有未归属的尾部 token。
+        if concat_tokens != self._response_ids[len(prior_tokens) :]:
+            self._log_probs_error = (
+                f"concatenated unit tokens ({len(concat_tokens)}) != "
+                f"response live segment ({len(self._response_ids) - len(prior_tokens)})"
+            )
+        elif len(concat_lps) != len(concat_tokens):
+            self._log_probs_error = (
+                f"concatenated logprobs ({len(concat_lps)}) != tokens ({len(concat_tokens)})"
+            )
+        if self._log_probs_error:
+            for row in self._timeline:
+                row.log_probs = None
+            logger.error(
+                "[%s] per-unit logprob assembly failed: %s; dropping rollout logprobs",
+                self.session_id,
+                self._log_probs_error,
+            )
+            return
+
+        self._log_probs = [
+            float(v) for rec in prior_records for v in rec["log_probs"]
+        ] + concat_lps
+        self._has_log_probs = True
+
+    def _backfill_observations_from_data_plane(self) -> None:
+        """用 data-plane prompt 快照回填 pending 行的 ``input_token_ids``。
+
+        worker 每个 append 的 ``duplex_prompt_token_ids`` 都随同一条输出流
+        到达；这里 diff 出逐 unit 观测后按**头部对齐**回填。prior 快照在序列
+        前部，先丢掉；缺快照只可能出现在尾部，尾部行保持 pending 交给装配侧
+        收口。只填 pending / 空观测的行，不覆盖实时通道已落账的切片。
         """
         if self._snapshot_backfilled:
             return
-        snapshots = self._load_snapshot_token_ids()
-        if self._closed and self._timeline and len(snapshots) < len(self._timeline):
-            # 收尾竞态：driver 关会话时最后一个 append 的 prefill 可能还在途，
-            # 文件晚 0.3-1s 才落盘（实测 seq 60 比 listdir 晚 0.4s）。短轮询
-            # 捕获它——多一个 unit 的真实音频观测，尾部生成 token 的上下文就
-            # 不再缺这一段。连续 3 次无新增即认为剩余 append 真未处理。
-            deadline = time.monotonic() + _SNAPSHOT_WAIT_S
-            last_count = len(snapshots)
-            stable = 0
-            while time.monotonic() < deadline:
-                time.sleep(_SNAPSHOT_POLL_S)
-                snapshots = self._load_snapshot_token_ids()
-                if len(snapshots) > last_count:
-                    last_count = len(snapshots)
-                    stable = 0
-                else:
-                    stable += 1
-                    if stable >= 3:
-                        break
+        snapshots = list(self._snapshot_frames)
         if not snapshots or not self._timeline:
-            # 不置位：``result()`` 可能在 close 之前被调用（写侧还没收尾），允许
-            # 之后的调用重试；cache 真没开时每次调用只是一次空目录 list。
             logger.warning(
-                "[%s] snapshot cache empty (request=%s dir=%s); observations stay pending",
+                "[%s] data-plane prompt snapshots empty (request=%s); observations stay pending",
                 self.session_id,
                 self._stage0_request_id,
-                self._snapshot_cache_dir(),
             )
             return
         self._snapshot_backfilled = True
@@ -1615,7 +2313,7 @@ class DuplexSessionDriver:
             )
         # 探针：两侧 request_id 是否同一 id 空间（worker 侧同字段有 [duplex-snapshot] 行）。
         logger.warning(
-            "[%s] snapshot cache backfill: request=%s snapshots=%d observations=%d units=%d "
+            "[%s] data-plane snapshot backfill: request=%s snapshots=%d observations=%d units=%d "
             "filled=%d still_pending=%d first_obs=%d last_obs=%d stream=%d",
             self.session_id,
             self._stage0_request_id,
@@ -1638,10 +2336,15 @@ class DuplexSessionDriver:
         if not self._closed:
             logger.warning("[%s] result() called before close()", self.session_id)
         # close 之后才回填：写侧每个 append 的 prefill 都已发生，共享盘快照完整。
+        # token 归属先按引擎 sampler 的实际 decode 顺序重建，再回填观测。
+        self._reattribute_tokens_from_decode_order()
         if (self._runtime_config or {}).get("scheme01_input_schema") == "huanyu_scheme01_input_v1":
             self._load_scheme01_observations()
         else:
-            self._backfill_observations_from_snapshot_cache()
+            self._backfill_observations_from_data_plane()
+        # per-unit 原始解码 logprob：按最终 token 归属（decode-order span）拼接，
+        # 并做逐位/全量断言。失败整体置 None，由 trainer 重算。
+        self._attach_unit_log_probs()
         # unit 节奏账本：``pending`` 是快照未落账、退回真实流回填的行数；
         # ``obs_per_unit`` 是本会话每行观测长度。两者配合装配侧的
         # ``stream diagnosis`` 可区分对账失败成因（快照滞后 / 输入预算 / 停调度）。
@@ -1662,17 +2365,18 @@ class DuplexSessionDriver:
             len(self._input_token_ids),
         )
         log_probs = None
-        if self._has_log_probs and not self._log_probs_ambiguous:
-            if len(self._log_probs) == len(self._response_ids):
-                log_probs = list(self._log_probs)
-            else:
-                # GSPO 会把这些 zip 到 token 流上并静默错位；丢掉让 trainer 重算。
-                logger.warning(
-                    "[%s] dropping %d logprobs that do not align with %d response tokens",
-                    self.session_id,
-                    len(self._log_probs),
-                    len(self._response_ids),
-                )
+        if self._has_log_probs and len(self._log_probs) == len(self._response_ids):
+            log_probs = list(self._log_probs)
+        elif self._has_log_probs:
+            # 理论上 _attach_unit_log_probs 已按 live 段校验；这里再兜一层，
+            # 长度不等于 session response 就丢弃（prior 段也计入 response）。
+            logger.error(
+                "[%s] per-unit logprobs length %d != response tokens %d; dropping",
+                self.session_id,
+                len(self._log_probs),
+                len(self._response_ids),
+            )
+            self._has_log_probs = False
         return DuplexSessionResult(
             session_id=self.session_id,
             response_ids=list(self._response_ids),
@@ -1682,6 +2386,9 @@ class DuplexSessionDriver:
             audio_sample_rate_hz=self._audio_sample_rate_hz,
             timeline=list(self._timeline),
             stream_token_ids=list(self._real_stream_token_ids),
+            prior_token_ids=list(self._prior_token_ids),
+            prior_unit_count=self._prior_unit_count(),
+            prior_prompt_tokens=sum(self._prior_unit_budgets),
             max_units_truncated=self._max_units_truncated,
             context_truncated=self._context_truncated,
             engine_failed=self.engine_failed,

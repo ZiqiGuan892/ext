@@ -9,8 +9,11 @@ key 的组成：
 
 - user audio：dataset 已经算好的 ``duplex_meta["audio_fingerprint"]["sha256"]``，
   strategy 已校验 rollout 波形与它逐字节一致；引擎和训练两侧用同一个值。
-- unit index：该 embedding 在 sample 内的 0-based unit 序号。
+- unit index：该 embedding 在 sample 内的 0-based **live** unit 序号；
+  chunk context prefill 的 prior clip 不走这个 key。
 - ref audio：agent loop 对 trim 后的 ref 波形算 sha256（引擎与训练用同一段）。
+- prior audio：chunk context prefill 的每个 1s prior clip 单独按 clip 内容
+  sha256 寻址（``prior_key``），与 live unit 的 ``waveform_sha + index`` 隔离。
 - contract：``HUANYU_ENGINE_EMBED_CACHE_CONTRACT``，默认
   ``<model_path>|huanyu_duplex_stream_v1``，避免换模型/换流式契约后命中旧缓存。
 
@@ -63,6 +66,18 @@ def ref_key(ref_sha: str) -> str:
     if not isinstance(ref_sha, str) or not ref_sha:
         raise ValueError("engine cache ref key requires a non-empty sha256")
     return hashlib.sha256(f"ref|{contract()}|{ref_sha}".encode("utf-8")).hexdigest()
+
+
+def prior_key(clip_sha: str) -> str:
+    """prior 1s clip 的内容 key（chunk context prefill 通道）。
+
+    prior 音频不属于 live waveform，不能复用 ``unit_key(waveform_sha, i)``；
+    按 clip 自身的 float32 字节哈希寻址，rollout 与训练两侧都从同一份
+    ``prior_audio_clips`` 计算，顺序无关、重复 clip 幂等。
+    """
+    if not isinstance(clip_sha, str) or not clip_sha:
+        raise ValueError("engine cache prior key requires a non-empty sha256")
+    return hashlib.sha256(f"prior|{contract()}|{clip_sha}".encode("utf-8")).hexdigest()
 
 
 def entry_path(root: str, key: str) -> Path:

@@ -16,17 +16,31 @@ _SEGMENTS = ContextVar('huanyu_gdn_stream_segments', default=None)
 _REPORTED = set()
 
 
-def derive_segments(sequence, unit, closure, audio_start, audio_end):
+def derive_segments(sequence, unit, closure, audio_start, audio_end, boundary_tokens=()):
     # 只把后跟 <|audio_start|> 的 <unit> 当帧：冻结的参考版 system prompt 文本里
     # 含字面 <unit>（第 10 行“<unit> 与 </unit> 由运行时组织”，训练前缀 261 位），
     # 它不是帧；不过滤会抢占 index=0 豁免，让真正的 unit 0 帧触发 closure 校验。
+    #
+    # prior context 的历史 unit 在 turn/chunk 结束时可能以 <|turn_eos|> /
+    # <|chunk_eos|> 作为上一帧边界，而不是 </unit>；这是引擎真实 prompt 的形态。
+    # 允许这些显式边界，但 segment 起点相应左移一位，绝不改 token 序列。
+    boundaries = {int(token) for token in boundary_tokens} if boundary_tokens else set()
     units = [i for i, token in enumerate(sequence)
              if token == unit and i + 1 < len(sequence) and sequence[i + 1] == audio_start]
     result = []
     for index, position in enumerate(units):
-        if index and (position < 2 or sequence[position - 1] != closure):
-            raise ValueError('Streaming GDN requires framed engine unit observations')
-        start = 0 if not index else position - 2
+        if index:
+            if position < 2:
+                raise ValueError('Streaming GDN requires framed engine unit observations')
+            previous = sequence[position - 1]
+            if previous == closure:
+                start = position - 2
+            elif previous in boundaries:
+                start = position - 1
+            else:
+                raise ValueError('Streaming GDN requires framed engine unit observations')
+        else:
+            start = 0
         try:
             end = sequence.index(audio_end, position) + 1
         except ValueError as exc:
@@ -167,6 +181,38 @@ def attach(attention, head_partitions, *, short_prefill=False, use_triangular_pr
     return True
 
 
+def _boundary_token_ids(module):
+    """解析 prior prompt 可用的 turn/chunk 边界 token。"""
+    config = getattr(module, "config", None)
+    direct = tuple(
+        int(value)
+        for value in (
+            getattr(config, "chunk_eos_token_id", -1),
+            getattr(config, "turn_eos_token_id", -1),
+        )
+        if isinstance(value, int) and value >= 0
+    )
+    if len(direct) == 2:
+        return direct
+    directory = getattr(config, "_name_or_path", None)
+    if not directory:
+        return direct
+    from pathlib import Path
+
+    directory = Path(directory)
+    mapping_path = directory / "special_token_embedding_map.json"
+    wanted = ("<|chunk_eos|>", "<|turn_eos|>")
+    ids = {}
+    if mapping_path.exists():
+        ids = {row["token"]: row["target_id"] for row in json.loads(mapping_path.read_text())}
+    if not all(name in ids for name in wanted):
+        tokenizer_path = directory / "tokenizer.json"
+        if tokenizer_path.exists():
+            data = json.loads(tokenizer_path.read_text())
+            ids = {row["content"]: row["id"] for row in data["added_tokens"]}
+    return tuple(int(ids[name]) for name in wanted if name in ids)
+
+
 def _token_ids(module):
     directory = Path(module.config._name_or_path)
     mapping = directory / 'special_token_embedding_map.json'
@@ -188,6 +234,7 @@ def install_actor(module, token_ids=None):
     if getattr(language, '_huanyu_gdn_stream_hook', False):
         return 0
     token_ids = token_ids or _token_ids(module)
+    boundary_tokens = _boundary_token_ids(module)
     from .rollout_tp import effective_rollout_tp
 
     head_partitions = effective_rollout_tp()
@@ -204,7 +251,10 @@ def install_actor(module, token_ids=None):
         if active is None or active['owner'] is not module:
             return
         rows = active['ids'].detach().cpu().tolist()
-        spans = tuple(derive_segments(row, *token_ids) for row in rows)
+        spans = tuple(
+            derive_segments(row, *token_ids, boundary_tokens=boundary_tokens)
+            for row in rows
+        )
         if not any(spans):
             return
         if not all(spans):

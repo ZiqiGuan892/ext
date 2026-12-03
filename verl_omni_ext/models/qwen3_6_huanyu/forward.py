@@ -15,7 +15,12 @@ from types import MethodType
 import torch
 from torch.nn import functional as F
 
-from .audio_alignment import find_audio_bounds, insert_audio_embeddings
+from .audio_alignment import (
+    audio_span_bounds,
+    find_audio_bounds,
+    insert_audio_embeddings,
+    validate_audio_chunk_lengths,
+)
 from .aqa_position_ids import restore_huanyu_aqa_positions
 
 
@@ -324,7 +329,10 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
                                                cached_video, video_counts)):
             raise ValueError("Huanyu cached inputs require HUANYU_USE_PRECOMPUTE=1 on training workers")
         batch, lens = _prepare_features(features, lengths)
-        actual_counts = (ids == start_token_id).sum(dim=1).tolist()
+        # 一次扫描出每行音频 span 边界：计数（切 encoder chunk）与长度校验
+        # 复用同一份 bounds，避免同一 prompt 扫两遍。
+        row_bounds = [audio_span_bounds(row, **marker_ids) for row in ids]
+        actual_counts = [len(bounds) for bounds in row_bounds]
         if require_audio_only:
             if batch is None or any(count == 0 for count in actual_counts):
                 raise ValueError("Huanyu audio training requires audio in every AQA sample on every rank")
@@ -351,12 +359,11 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
         if len(chunks) != len(lens):
             raise ValueError("Huanyu encoder returned a different number of audio chunks")
         samples, cursor = [], 0
-        for row in ids:
-            count = int((row == start_token_id).sum())
-            sample_chunks = chunks[cursor:cursor + count]
-            bounds = find_audio_bounds(row, [chunk.shape[0] for chunk in sample_chunks], **marker_ids)
+        for bounds in row_bounds:
+            sample_chunks = chunks[cursor:cursor + len(bounds)]
+            validate_audio_chunk_lengths(bounds, [chunk.shape[0] for chunk in sample_chunks])
             samples.append((sample_chunks, bounds))
-            cursor += count
+            cursor += len(bounds)
         if cursor != len(chunks):
             raise ValueError(f"Huanyu audio token spans {cursor} != encoded chunks {len(chunks)}")
         active = {"owner": self, "ids": ids, "samples": samples, "calls": 0}

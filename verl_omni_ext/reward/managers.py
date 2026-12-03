@@ -260,163 +260,15 @@ if register is not None and RewardManagerBase is not None:
             self.debug_missing_reward_sample = (os.environ.get('DEBUG_MISSING_REWARD_SAMPLE') or '').strip() or None
 
 
-        @staticmethod
-        def _mock_reward_sample(sample: RewardInput) -> RewardInput:
-            """数据集/rollout 产出尚未对齐 reward 契约，mock 兜底构造完整 RewardInput。
-
-            输入 ``sample`` 由 run_single 现场拆出，meta_info 缺 scheme01 envelope
-            时没有任何可用信息——本函数**无视入参内容**，按
-            ``huanyu_rl_share_20261117/duplex_rl_Reward输入分析.html`` 的键级契约
-            （8 字段 + context['scheme01'] envelope 键树）从常量构造一份自洽夹具：
-
-            * identity 四元组与 envelope['identity'] 同源构造（b02 强制相等）；
-            * decisions/observation_end_ms 同一 event_clock helper 生成（b02
-              独立同式复核 decision_time_ms，必须与引擎同式）；
-            * events 逐条镜像 decisions 且 audit.unit_index 序列 0..n-1（防伪校验）；
-            * actions 含首响见证（onset 处 SPEAK=248089 + loss_mask/sampled/非 greedy）；
-            * gt 与 envelope['ground_truth'] deepcopy（b02 实际读取处）。
-
-            输出显式带 ``mock=True``，是工程夹具，绝不能当 reward 用；打分仍由
-            compute_score 服务端完成，mock 只保证链路能跑通、诊断能落盘。
-            """
-            # ---- 契约常量（对齐分析文档的示例值）----
-            unit_ms = 960                     # engine.spec.unit_ms
-            speak_token_id = 248089           # SPEAK（b02 首响判定核心）
-            shared_prefix_units = 7          # = case['resume_unit']
-            stop_unit = 9                    # turn_eos 所在 unit
-            onset_unit = 8                   # 首个正文 speak unit（相对 legal[0] 等 1 格）
-            target_event_id = 'user_3'
-            sample_id = 'mock_sample'
-            member, group_size, policy_version = 0, 8, 0   # rollout.n 正式=8
-
-            def event_clock(unit: int) -> float:
-                # 与 scheme01_b02.event_clock 逐字同式（scheme01_b02.py:20-21）：
-                # (unit+1)*960，仅 (unit+1)%31==0 的 flush unit 不加 80
-                return (unit + 1) * unit_ms + (0 if (unit + 1) % 31 == 0 else 80)
-
-            ground_truth = {
-                'original_messages': [
-                    {'role': 'user', 'content': '我需要你帮我处理一个订单查询',
-                     'start': shared_prefix_units * unit_ms / 1000,
-                     'end': onset_unit * unit_ms / 1000},
-                ],
-                'opportunities': [{
-                    'kind': 'interruption',           # T 适用；ready 下界 = end_ms
-                    'event_id': target_event_id,    # 与 envelope.target_event_id 比对
-                    'user_text': '我需要你帮我处理一个订单查询',
-                    'message_index': 0,
-                    'original_tags': {'speaker': 'user', 'addressee': 'assistant'},
-                    'start_ms': event_clock(shared_prefix_units - 1),   # 6800：须 ≥ times[prefix_units-1]（reward:86 边界钟值约束）
-                    'end_ms': 7680,                  # ready = end_ms，legal[0]=unit 7
-                    'event_annotation': {},         # semantic_* 才需要 semantic_complete_at_s
-                }],
-                'evaluation': {
-                    'schema': 'scheme01_validation_v1',
-                    'source': 'humandial',
-                    'expected_tag': 'C_RESPOND',
-                },
-            }
-
-            # ---- envelope：b02 唯一决定性输入（context['scheme01']）----
-            decisions = []
-            for unit in range(stop_unit + 1):
-                is_onset = unit == onset_unit
-                decisions.append({
-                    'unit_index': unit,
-                    'decision_time_ms': event_clock(unit),
-                    'text': '好的，我来处理' if is_onset else '',
-                    'token_ids': [speak_token_id] if is_onset else [],
-                    'turn_eos': unit == stop_unit,
-                    'kind': 'speak_done' if is_onset else 'listen',
-                    'phase': 'prefix' if unit < shared_prefix_units else 'window',
-                })
-
-            envelope = {
-                'schema': 'huanyu_scheme01_live_v2',
-                'mock': True,                  # 显式夹具标记，绝不能当 reward 用
-                'identity': {
-                    'sample_id': sample_id,
-                    'member': member,
-                    'group_size': group_size,
-                    'policy_version': policy_version,
-                },
-                'target_event_id': target_event_id,
-                'shared_prefix_units': shared_prefix_units,
-                'stop_unit': stop_unit,
-                'ground_truth': copy.deepcopy(ground_truth),
-                'trajectory': {
-                    'view': 'single_event',
-                    'window_contract': 'target_event_turn_eos_u2o_state_v4',
-                    'stop_reason': 'turn_eos',                 # EOS_STOP_REASONS 白名单
-                    'observation_complete': True,             # 与 turn_eos 一致
-                    'observation_end_ms': decisions[stop_unit]['decision_time_ms'],   # == times[stop_unit]
-                    'decisions': decisions,
-                },
-            }
-
-            context = {
-                'unit_ms': unit_ms,
-                'shared_prefix_end_ms': shared_prefix_units * unit_ms,
-                'stream_event_start_ms': shared_prefix_units * unit_ms,   # scheme01 两值同源
-                'event_window_offset_ms': 0.0,                            # scheme01 恒 = 0
-                'scheme01': envelope,
-            }
-
-            # ---- events：与 decisions 逐条对齐（防伪校验）----
-            events = [{
-                'kind': d['kind'],
-                'text': d['text'],
-                'token_ids': list(d['token_ids']),
-                'epoch': 0,
-                'turn_eos': d['turn_eos'],
-                'flush_tts': False,
-                # audit 13 键补齐（服务端可能读；b02 不读 ≠ 服务端不读）
-                'audit': {'unit_index': d['unit_index'], 'start_ms': 0.0, 'valid_samples': 0,
-                          'padding_samples': 0, 'audio_rows': 0, 'video_frame_times': [],
-                          'prompt_tokens': 0, 'context_prompt_tokens': 0,
-                          'context_reserved': 0, 'encoder_seconds': 0.0,
-                          'forced': False, 'kv_cache_hit': False, 'kv_cache_bytes': 0},
-            } for d in decisions]
-
-            # ---- actions：首响见证（onset 处 SPEAK + loss_mask/sampled/非 greedy）----
-            actions = [{
-                'policy': 'huanyu_native_two_pass_v1',
-                'session_id': 'mock_session',
-                'unit_index': u,
-                'step': 0,
-                'sampled': True,
-                'greedy': False,
-                'trainable': True,
-                'loss_mask': True,
-                'token_id': speak_token_id if u == onset_unit else 1234,
-                'raw_token_id': speak_token_id if u == onset_unit else 1234,
-                'position': u,
-                'recent_before': [],
-                'ended_before': False,
-                'penalize_control_tokens': False,
-                'logprob': 0.0,
-                'teacher_forced': False,
-                'native_probability': 1.0,
-            } for u in range(shared_prefix_units, stop_unit + 1)]
-
-            return replace(
-                sample,
-                sample_id=sample_id,
-                member=member,
-                group_size=group_size,
-                policy_version=policy_version,
-                gt=copy.deepcopy(ground_truth),
-                events=events,
-                actions=actions,
-                context=context,
-            )
-
         async def run_single(self, data: DataProto) -> dict:
             t_start_all = time.time()
             meta_info = data.meta_info
             qa = meta_info.get("qa") or {}
             reply_meta = meta_info.get("reply_meta") or {}
             global_steps = meta_info.get("global_steps")
+
+            _validate_raw = data.non_tensor_batch.get("_validate")
+            validate = bool(np.asarray(_validate_raw).ravel()[0]) if _validate_raw is not None else False
 
             meta=reply_meta[0]
             unit_ms=meta.get('unit_ms',960)
@@ -439,9 +291,6 @@ if register is not None and RewardManagerBase is not None:
                 context=context,
             )
 
-            # TODO: remove after input data is ready
-            # sample = self._mock_reward_sample(sample)
-
             from verl_omni_ext.reward.duplex_audio.reward_availability import ScoringUnavailable, missing_diagnostics
             from verl_omni_ext.reward.duplex_audio.scheme01_reward import RewardUnavailable
             try:
@@ -458,15 +307,30 @@ if register is not None and RewardManagerBase is not None:
                 if not getattr(self, 'missing_reward_mask', False): raise
                 # VeRL requires a numeric transport tensor. This carrier is never
                 # a reward: Trainer excludes it before normalization, loss and metrics.
-                return {'reward_score': 0., 'reward_extra_info': {
-                    'diagnostics': missing_diagnostics(sample, exc),
-                    'used_for_training': 'masked_missing_reward'}}
+                score = 0.0
+                diagnostics = missing_diagnostics(sample, exc)
+                usage = 'masked_missing_reward'
+            else:
+                score = float(output.reward)
+                diagnostics = output.diagnostics
+                usage = 'reward_only'
+                logger.info(
+                    "[Reward] duplex_audio_reward global_step=%s score=%s elapsed=%.3fs validate=%s judgment=%s",
+                    global_steps, score, time.time() - t_start_all, validate,
+                    json.dumps(diagnostics.get("judgment"), ensure_ascii=False)[:400],
+                )
 
-            logger.info(
-                "[Reward] duplex_audio_reward global_step=%s score=%s elapsed=%.3fs judgment=%s",
-                global_steps, output.reward, time.time() - t_start_all,
-                json.dumps(output.diagnostics.get("judgment"), ensure_ascii=False)[:400],
-            )
-            return {"reward_score": float(output.reward),
-                    "reward_extra_info": {"diagnostics": output.diagnostics,
-                                          "used_for_training": "reward_only"}}
+            # VeRL forwards the final reward receipt to validation. Keep the labels
+            # from the manifest even when the scorer could not return a reward.
+            gt = context.get('scheme01', {}).get('ground_truth', {})
+            evaluation = gt.get('evaluation')
+            if evaluation:
+                diagnostics = dict(diagnostics, validation_source=evaluation['source'],
+                                   validation_stratum=evaluation['stratum'])
+            result = {"reward_score": score,
+                      "reward_extra_info": {"diagnostics": diagnostics,
+                                            "used_for_training": usage}}
+            if validate:
+                result["reward_extra_info"]["diagnostics"] = json.dumps(
+                    result["reward_extra_info"]["diagnostics"], ensure_ascii=False, default=str)
+            return result

@@ -1,5 +1,7 @@
 import logging
 import os
+from copy import copy
+
 import numpy as np
 import transfer_queue as tq
 
@@ -153,3 +155,89 @@ class HuanyuFrameworkTrainer(OmniPPOTrainerSync):
             batch.extra_info['huanyu_real_batch_size'] = verified_real_batch_size
         return batch
 
+    def _compute_metrics(self, batch, metrics, timing_raw, global_steps, epoch):
+        from verl_omni_ext.reward.duplex_audio.reward_metrics import summarize
+
+        data = tq.kv_batch_get(
+            keys=batch.keys, partition_id=batch.partition_id, select_fields=['rm_scores', 'extra_fields']
+        )
+        rows = []
+        metric_batch = batch
+        samples = zip(batch.tags, data['rm_scores'].unbind(), data['extra_fields'], strict=True)
+        for index, (tag, score, extra) in enumerate(samples):
+            if tag.get('is_padding', False):
+                continue
+            extra = getattr(extra, 'data', extra) or {}
+            diagnostics = extra.get('reward_extra_info', {}).get('diagnostics', {})
+            available = diagnostics.get('reward_available', True)
+            rows.append({
+                'actual_reward': float(score.sum().item()) if available else None,
+                'diagnostics': diagnostics,
+                'stratum': diagnostics.get('kind'),
+            })
+            if not available:
+                # The missing receipt counts toward coverage. Its transport zero
+                # must be excluded from the native score mean, like rank padding.
+                if metric_batch is batch:
+                    metric_batch = copy(batch)
+                    metric_batch.tags = list(batch.tags)
+                metric_batch.tags[index] = dict(tag, is_padding=True)
+
+        super()._compute_metrics(metric_batch, metrics, timing_raw, global_steps, epoch)
+        metrics.update(summarize(rows, 'train'))
+
+    def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns,
+                            **kwargs):
+        """Aggregate the final reward receipt of each validation trajectory across all batches.
+
+        scored-only：缺评（reward_available=False / masked_missing_reward）不进
+        原生均值，但全部轨迹计入 valid 分层面板（missing_reward_fraction 覆盖）。
+        签名经 ``**kwargs`` 兼容不同 verl 版本的额外参数（训练机部署版 verl 实测
+        传 ``expected_acc_counts``——2026-12-01 TypeError 实证）。receipt 兼容
+        dict 与 JSON 串两种 transport（8eaf8303 的验证序列化路径）。
+        """
+        import json as _json
+
+        from verl_omni_ext.reward.duplex_audio.reward_metrics import summarize
+
+        scores = reward_extra_infos_dict.get('reward', [])
+        diagnostics = reward_extra_infos_dict.get('diagnostics', [None] * len(scores))
+        statuses = reward_extra_infos_dict.get('used_for_training', [None] * len(scores))
+        rows = []
+        scored = []
+        samples = zip(data_sources, scores, diagnostics, statuses)
+        for i, (source, score, receipt, status) in enumerate(samples):
+            if isinstance(receipt, str):
+                try:
+                    receipt = _json.loads(receipt)
+                except ValueError:
+                    receipt = None
+            receipt = receipt or {}
+            available = (score is not None and receipt.get('reward_available', True)
+                         and status != 'masked_missing_reward')
+            rows.append({
+                'actual_reward': float(score) if available else None,
+                'diagnostics': receipt,
+                'source': receipt.get('validation_source') or source,
+                'stratum': receipt.get('validation_stratum') or receipt.get('kind'),
+            })
+            if available:
+                scored.append(i)
+
+        # The native reducer expects scalar columns. Exclude missing reward carriers
+        # from its means, while counting all generated trajectories for turn metrics.
+        native_columns = {
+            key: [values[i] for i in scored]
+            for key, values in reward_extra_infos_dict.items()
+            if key not in ('diagnostics', 'used_for_training')
+        }
+        metrics = super()._val_metrics_update(
+            [data_sources[i] for i in scored],
+            [sample_uids[i] for i in scored],
+            native_columns,
+            sample_turns,
+            **kwargs,
+        )
+        metrics.update(summarize(rows, 'valid'))
+        metrics['valid/policy_version'] = self.global_steps
+        return metrics

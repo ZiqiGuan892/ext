@@ -169,14 +169,41 @@ def _session_context_texts(
     has_ref_audio: bool,
     initial_user_text: Optional[str],
     model_config: Any = None,
+    *,
+    prior_units_chunked: bool = False,
 ) -> tuple[str, str]:
     """与 engine policy 的 session context 文本一致；解析失败时用同构 fallback。
 
-    策略类按 ``model_config`` 的 checkpoint 判别（4.5 / 5.0 的该方法实现逐字相同，
-    判别只为与引擎侧保持同一份真源）。fallback 逐字对齐
-    ``MiniCPMO50DuplexPolicy.session_context_texts``，避免 CPU / 无 vllm 环境 import
-    失败时 prompt 文本发生静默变化。
+    无 prior 时训练序列不走 engine policy：引擎版 policy 的 prefix 止于
+    ``<unit><|audio_start|>``，那是为引擎 append 流设计的；训练序列的
+    user turn 由 response 的逐 unit 观测展开，prompt 尾部若重复该帧会与
+    u0 观测相撞、processor 的 audio span 校验失败。引擎侧仍用 policy 原文。
+
+    有 prior（chunk context prefill）时**必须**用 engine policy 原文：
+    prior append 的 j==0 快照把 session context 作为 prompt 前缀注入，
+    训练 prompt 必须逐 token 相同（``assemble_training_prompt_ids`` 的
+    baseline 前缀校验）；v29 policy 的 prefix 已含 ``<unit><|audio_start|>``，
+    且 ref audio 不再进 session context。
     """
+    if prior_units_chunked:
+        try:
+            from .rollout.policy import resolve_duplex_policy
+
+            policy = resolve_duplex_policy(model_config=model_config)
+            return policy.session_context_texts(instructions, has_ref_audio, initial_user_text)
+        except Exception as exc:  # noqa: BLE001 - fallback 逐字对齐 v29 policy
+            logger.debug(
+                "duplex streaming assembly: prior engine session context unavailable, "
+                "using v29 fallback: %s",
+                exc,
+            )
+        system_prompt = instructions if isinstance(instructions, str) and instructions else _DEFAULT_INSTRUCTIONS
+        prefix = f"<|im_start|>system\n{system_prompt}\n<|im_end|>\n<unit><|audio_start|>"
+        suffix = ""
+        if isinstance(initial_user_text, str) and initial_user_text:
+            suffix = f"\n<|im_start|>user\n{initial_user_text}<|im_end|>\n<|im_start|>assistant\n"
+        return prefix, suffix
+
     # 训练序列不再走 engine policy：引擎版 policy 的 suffix 以 user audio turn 的
     # 开头结尾（im_end + 换行 + <unit> + <|audio_start|>，实测 2026-11-28
     # prompt=624 尾帧），那是为引擎 append 流设计的；训练序列的 user turn 由
@@ -214,11 +241,14 @@ def build_system_prompt_ids(
     initial_user_text: Optional[str] = None,
     token_ids: Optional[DuplexTokenIds] = None,
     model_config: Any = None,
+    prior_units_chunked: bool = False,
 ) -> tuple[list[int], Optional[Any], int]:
     """构造 prompt：system 文本 + 可选 ref audio span。
 
-    ``model_config`` 传给 ``_session_context_texts`` 做策略类判别（4.5 / 5.0 的
-    session context 文本相同，判别只为与引擎侧保持同一份真源）。
+    ``prior_units_chunked=True`` 时走 engine policy 的 session context
+    （v29 wrap-only：prefix 止于 ``<unit><|audio_start|>``，ref audio 不进
+    context/预算），因为 prior append 的 j==0 快照以这段 context 为 prompt
+    前缀；ref 不再折算 token。
 
     Returns:
         ``(prompt_ids, trimmed_ref_audio, ref_audio_tokens)``。没有 ref 时后两者
@@ -228,13 +258,22 @@ def build_system_prompt_ids(
     if ids is None:
         # 只有 ref audio 时才需要 placeholder；没有 ref 时避免强制解析 token。
         ids = DuplexTokenIds.resolve(tokenizer)
+    if prior_units_chunked:
+        # v29：ref audio 不进 session context；训练 prompt 也不能多出 ref span。
+        ref_audio = None
     trimmed_ref = _trim_ref_audio(ref_audio) if ref_audio is not None else None
     # 空波形等价于“没有参考音色”：engine 侧也不会注入 ref span。必须在
     # 生成 prefix/suffix 之前决定 has_ref，避免留下空的 audio_start/end。
     has_ref = trimmed_ref is not None and int(trimmed_ref.size) > 0
     if not has_ref:
         trimmed_ref = None
-    prefix, suffix = _session_context_texts(instructions, has_ref, initial_user_text, model_config)
+    prefix, suffix = _session_context_texts(
+        instructions,
+        has_ref,
+        initial_user_text,
+        model_config,
+        prior_units_chunked=prior_units_chunked,
+    )
     prompt_ids = list(tokenizer.encode(prefix, add_special_tokens=False))
     ref_tokens = audio_token_count(len(trimmed_ref)) if has_ref else 0
     if has_ref:
@@ -459,6 +498,97 @@ def _normalize_engine_observation(
     return out, span_tokens
 
 
+def _first_token_context_mismatch(row: Mapping[str, Any], ids: DuplexTokenIds) -> bool:
+    """本行首 token 的采样上下文是否与线性 KV 位置不一致（方案 A 的命中判据）。
+
+    引擎在 unit 边界有且只有一个「采样上下文 vs KV 位置」不一致的首 token：
+    t0 在 chunk prefill 之前采出，而 chunk 被插在 t0 之前；t1+ 都是 chunk
+    prefill 之后采的。线性重排无法同时满足 t0 和 t1+（pre-append 实测
+    listen/speak-head 8.51→8.39、non-listen/plain 0.32→5.78），所以对 t0
+    只能 `mask=0`：token 保留在序列里维持 KV/位置对齐，但不参与 loss/Pearson。
+
+    判据用 unit 头采样 gate（`policy.unit_output_gate`）的反面：
+    - 观测以注入 ``<|speak|>`` 结尾（speak 续写窗，``current_unit_tokens=[<|speak|>]``）：
+      步位 1 只放行 text —— 首 token 是 listen/speak/chunk_eos/turn_eos/tts_bos
+      时，它不可能是本 append forward 之后采出的；
+    - 普通音频 unit（观测以 ``<|audio_end|>`` 结尾）：unit 头 allow-list 只放行
+      listen/speak（tts_bos 是 listen 的投影产物）—— 首 token 是 text/裸终止符时
+      同理。
+
+    只认含 audio span 的行；prior/context 行没有音频定界，不动。
+    """
+    observation = [int(t) for t in (row.get("input_token_ids") or [])]
+    tokens = [int(t) for t in (row.get("token_ids") or [])]
+    if not observation or not tokens:
+        return False
+    if ids.audio_end < 0 or ids.audio_end not in observation:
+        return False
+    first = tokens[0]
+    if ids.speak >= 0 and observation[-1] == ids.speak:
+        # speak 续写窗：步位 1 只许 text。
+        blocked = {ids.speak, ids.listen, ids.chunk_eos, ids.turn_eos, ids.tts_bos}
+        return first in {token for token in blocked if token >= 0}
+    # 普通音频 unit：unit 头只许 listen/speak（tts_bos 等价 listen）。
+    head_decisions = {ids.listen, ids.speak, ids.tts_bos}
+    return first not in {token for token in head_decisions if token >= 0}
+
+
+def _speak_head_swap_row(row: Mapping[str, Any], ids: DuplexTokenIds) -> bool:
+    """方案 B：单 token listen + 注入 speak 尾的行，末两项交换。
+
+    这些行的首 token 是 ``<|listen|>``，引擎 roll 分布与 listen/plain 一致
+    （-0.17 vs -0.12），说明采样上下文以 ``<|audio_end|>`` 结尾；注入的
+    ``<|speak|>`` 是决策后才有的结构 token。行内只有一个生成 token，交换末两项
+    ``[obs[:-1], listen, speak]`` 既把 listen 的 context 恢复到 A_EN 结尾，
+    又不会破坏 t1+（不存在），token 总数和绝对位置不变。多 token 行走方案 A
+    的 mask，不做交换。
+    """
+    observation = [int(t) for t in (row.get("input_token_ids") or [])]
+    tokens = [int(t) for t in (row.get("token_ids") or [])]
+    return bool(
+        ids.listen >= 0
+        and ids.speak >= 0
+        and len(tokens) == 1
+        and tokens[0] == ids.listen
+        and observation
+        and observation[-1] == ids.speak
+        and ids.audio_end >= 0
+        and ids.audio_end in observation
+    )
+
+
+def _check_prompt_budget(prompt_tokens: int, prompt_length: Optional[int], *, where: str) -> None:
+    """prompt 预算独立校验（chunk context prefill 把历史排进 prompt 后需要）。
+
+    历史拼进 prompt 后，旧口径「prompt + response 一起算进 response_length」会让
+    一条完全合法的样本直接报预算超限；有 ``prompt_length`` 时按训练端
+    ``data.max_prompt_length`` 独立校验。
+    """
+    if prompt_length is None:
+        return
+    limit = int(prompt_length)
+    if limit <= 0:
+        return
+    if int(prompt_tokens) > limit:
+        raise RuntimeError(
+            f"duplex streaming assembly ({where}): prompt budget exceeded: prompt={prompt_tokens} > "
+            f"prompt_length={limit}. The session context/history does not fit MAX_PROMPT_LENGTH; "
+            "raise it or cap the number of prior turns."
+        )
+
+
+def _response_over_budget(
+    response_tokens: int,
+    prompt_tokens: int,
+    response_length: int,
+    prompt_length: Optional[int],
+) -> bool:
+    """response 预算判定：有 prompt_length 时只看 response，否则保持旧合并口径。"""
+    if prompt_length is not None:
+        return int(response_tokens) > int(response_length)
+    return int(prompt_tokens) + int(response_tokens) > int(response_length)
+
+
 def _assemble_exact_stream(
     *,
     timeline: Sequence[Mapping[str, Any]],
@@ -473,6 +603,9 @@ def _assemble_exact_stream(
     max_units: Optional[int],
     stream_token_ids: Sequence[int],
     ids: DuplexTokenIds,
+    prior_audios: Optional[Sequence[Any]] = None,
+    prompt_length: Optional[int] = None,
+    prior_units: bool = False,
 ) -> StreamingAssemblyResult:
     """exact-stream 模式：按引擎真实流逐 token 重建训练序列。
 
@@ -501,6 +634,10 @@ def _assemble_exact_stream(
         ref_trimmed = None
     ref_tokens = audio_token_count(len(ref_trimmed)) if ref_trimmed is not None else 0
     audios: list[Any] = [ref_trimmed] if ref_trimmed is not None else []
+    # chunk context prefill：历史音频 clip 按 prompt 里 span 的顺序排在 ref 之后、
+    # live unit 之前；span 由 agent loop 从引擎 prompt 快照重建（见
+    # ``normalize_prompt_audio_spans``）。
+    audios.extend(list(prior_audios or ()))
     response_ids: list[int] = []
     response_mask: list[int] = []
     response_logprobs: list[float] = []
@@ -534,7 +671,22 @@ def _assemble_exact_stream(
             # 占位：观测由 _consume_rows 从对应槽位 run 的真实流切片回填。
             row_obs.append([])
             continue
-        if idx == 0 and obs and obs[0] != ids.unit:
+        # 历史音频泵把 audio_chunk_idx 顶到 N>0 后，首个 live append 的
+        # input_token_ids 只含本 append 新增的 token（stage0 仅在
+        # audio_chunk_idx==0 时携带 session context），因此不能再按
+        # “观测以 prompt 开头”剥前缀；prompt 已由 prior 快照覆盖。
+        first_after_prior = idx == 0 and prior_units
+        # 只有“prior 泵后的边界 token”才说明这一行不是带 session 前缀的
+        # 首观测；若观测仍以普通 token 开头（测试/旧引擎），照常剥前缀。
+        prior_boundary = bool(
+            first_after_prior
+            and obs
+            and (
+                obs[0] == ids.unit_end
+                or obs[0] in (ids.listen, ids.chunk_eos, ids.turn_eos)
+            )
+        )
+        if idx == 0 and not prior_boundary and obs and obs[0] != ids.unit:
             # 引擎在 session context 前固定加 </unit></unit> 帧（2026-11-27 实测），
             # <unit> 的实际位置可能比训练侧 prompt 多 2。用引擎实际位置剥离，并把
             # 训练序列 prefix 对齐到引擎实际 context，保证 train/infer 位置一致。
@@ -575,16 +727,19 @@ def _assemble_exact_stream(
                 _skip += 1
             _frame = _frame[_skip:]
         starts_unit = bool(_frame and _frame[0] == ids.unit)
-        starts_closure = idx > 0 and len(_frame) >= 2 and _frame[:2] == [ids.unit_end, ids.unit]
+        # 历史音频泵会把 audio_chunk_idx 顶到 N>0：首个 live unit 由引擎在
+        # stage0 先补 </unit>（以及可能的 re-fed terminator）再开新 unit。
+        # 这段闭合属于训练序列（引擎 prompt 里真实存在），不是坏 framing。
+        starts_closure = (idx > 0 or first_after_prior) and len(_frame) >= 2 and _frame[:2] == [ids.unit_end, ids.unit]
         # 引擎在下一 unit 的观测前重发上一 unit 的采样终止符（listen/chunk_eos/
         # turn_eos）。终止符是 stage-0 stop token，vLLM 的 stop 语义默认不把它
-        # 放进 completion token_ids（include_stop_str_in_output=False），上一行
-        # token_ids 的末尾通常【不是】终止符——不能拿「上一行末尾 == obs[0]」
-        # 当 re-feed 判据。obs 以终止符开头且紧跟 </unit><unit> 帧的形态本身就
-        # 特异（合法观测只有 <unit> 开头 / </unit><unit> 开头两种），按帧序判定；
-        # 与上一 unit 实际决策的一致性由槽位对账兜底（run 长度对不上必 fail-fast）。
+        # 放进 completion token_ids（include_stop_str_in_output=False），因此
+        # 不能拿「上一行末尾 == obs[0]」当 re-feed 判据；obs 以终止符开头且紧跟
+        # </unit><unit> 帧的形态本身就特异，按帧序判定，与上一 unit 实际决策的
+        # 一致性由槽位对账兜底（run 长度对不上必 fail-fast）。prior 泵后的首个
+        # live 行同样可能带重发的终止符（first_after_prior 放行）。
         starts_refeed = (
-            idx > 0 and len(_frame) >= 3
+            (idx > 0 or first_after_prior) and len(_frame) >= 3
             and _frame[0] in (ids.listen, ids.chunk_eos, ids.turn_eos)
             and _frame[1:3] == [ids.unit_end, ids.unit]
         )
@@ -792,7 +947,9 @@ def _assemble_exact_stream(
             truncated = True
             break
         seg_len = sum(len(row_obs[i]) for i in batch_rows) + len(gen_toks)
-        if len(prompt_ids) + len(response_ids) + seg_len > int(response_length):
+        _check_prompt_budget(len(prompt_ids), prompt_length, where="exact")
+        candidate_response = len(response_ids) + seg_len
+        if _response_over_budget(candidate_response, len(prompt_ids), response_length, prompt_length):
             if not allow_truncation:
                 raise RuntimeError(
                     "duplex streaming assembly (exact): response budget exceeded at unit "
@@ -846,7 +1003,7 @@ def _assemble_exact_stream(
     # ---- 尾巴：引擎最后窗口采样后未 forward 的生成 token（timeline 剩余）----
     if not truncated:
         while gen_ptr < len(gen_queue):
-            if len(prompt_ids) + len(response_ids) >= int(response_length):
+            if _response_over_budget(len(response_ids), len(prompt_ids), response_length, prompt_length):
                 if not allow_truncation:
                     raise RuntimeError(
                         "duplex streaming assembly (exact): response budget exceeded in the "
@@ -899,6 +1056,9 @@ def assemble_streaming_sequence(
     audio_group_units: int = 1,
     observation_source: str = "synthetic",
     token_ids: Optional[DuplexTokenIds] = None,
+    prior_audios: Optional[Sequence[Any]] = None,
+    prompt_length: Optional[int] = None,
+    has_prior_context: bool = False,
 ) -> StreamingAssemblyResult:
     """按 ``prompt + [unit input(0) + unit output(1)]*`` 拼接训练序列。
 
@@ -909,14 +1069,30 @@ def assemble_streaming_sequence(
       该模式要求 ``audio_group_units=1``：引擎观测是逐 unit 的，合并音视频
       span 后无法再逐 unit 对齐。默认 ``"synthetic"`` 保持旧行为。
     - ``audios`` 的顺序与训练 input_ids 中的 audio span 一一对应：
-      ``[ref_audio?] + [unit0_audio, unit1_audio, ...]``。
+      ``[ref_audio?] + prior_audio_clips + [unit0_audio, unit1_audio, ...]``。
+      ``prior_audios`` 由 agent loop 从引擎 prior prompt 快照重建（chunk context
+      prefill）；span 必须已经排在 ``system_prompt_ids`` 里。
     - 预算不足时默认抛错（避免静默截断 reward 覆盖的 unit）；显式
       ``allow_truncation=True`` 时在 unit 边界停止并标记 ``truncated``。
+      ``prompt_length`` 非空时 prompt/response 预算独立校验（历史进 prompt 后
+      不再把 prompt 算进 ``response_length``）。
     """
     if observation_source not in ("synthetic", "engine"):
         raise ValueError(
             f"duplex streaming assembly: observation_source must be 'synthetic' or 'engine', "
             f"got {observation_source!r}"
+        )
+    prior_units = bool(prior_audios) or bool(has_prior_context)
+    if prior_audios and observation_source != "engine":
+        # prior 泵后首个/每个 live append 都依赖引擎注入的 terminator +
+        # </unit>；synthetic observation 只能猜最小闭合，无法保证 token
+        # 序列与引擎一致。但 observation_source='engine' 时观测就是引擎
+        # 真值，synthetic 只负责拼 prompt/生成段，可以保留这些边界 token。
+        raise ValueError(
+            "duplex streaming assembly: prior_audios requires exact_stream=True when "
+            "observation_source is synthetic; with observation_source='engine' the "
+            "engine's re-fed terminator + </unit> boundary tokens are already exact "
+            "and the synthetic fallback must not guess them"
         )
     ids = token_ids or DuplexTokenIds.resolve(tokenizer, processor)
     if drop_listen_out and ids.listen < 0:
@@ -966,6 +1142,9 @@ def assemble_streaming_sequence(
             max_units=max_units,
             stream_token_ids=stream_token_ids,
             ids=ids,
+            prior_audios=prior_audios,
+            prompt_length=prompt_length,
+            prior_units=bool(prior_audios),
         )
     prompt_ids = list(system_prompt_ids)
     ref_trimmed = _trim_ref_audio(ref_audio) if ref_audio is not None else None
@@ -974,23 +1153,43 @@ def assemble_streaming_sequence(
     ref_tokens = audio_token_count(len(ref_trimmed)) if ref_trimmed is not None else 0
 
     audios: list[Any] = [ref_trimmed] if ref_trimmed is not None else []
+    # chunk context prefill：历史音频 clip 排在 ref 之后、live unit 之前。
+    audios.extend(list(prior_audios or ()))
     response_ids: list[int] = []
     response_mask: list[int] = []
     response_logprobs: list[float] = []
     kept_timeline: list[dict[str, Any]] = []
     logprob_cursor = 0
-    logprobs_usable = output_log_probs is not None
-
-    if logprobs_usable:
-        expected_logprobs = sum(len(row.get("token_ids") or []) for row in timeline)
-        if len(output_log_probs) != expected_logprobs:
+    expected_logprobs = sum(len(row.get("token_ids") or []) for row in timeline)
+    # 首选 driver 的 per-unit 原始解码 logprob：每行 log_probs 与本行 token_ids
+    # 逐位配对，且行顺序就是训练 response 顺序。没有全局 trim / DP / 重打分。
+    per_unit_logprobs = bool(timeline) and all(
+        not (row.get("token_ids"))
+        or (
+            isinstance(row.get("log_probs"), (list, tuple))
+            and len(row["log_probs"]) == len(row["token_ids"])
+        )
+        for row in timeline
+    )
+    _olp: list[float] = []
+    if per_unit_logprobs:
+        logprobs_usable = True
+    elif output_log_probs is not None and len(output_log_probs) == expected_logprobs:
+        # 兼容调用方直接给等长扁平列表（旧测试 / 非 per-unit 路径）：只按位置取，
+        # 不做任何启发式对齐。
+        logprobs_usable = True
+        _olp = list(output_log_probs)
+    else:
+        logprobs_usable = False
+        if output_log_probs is not None:
             logger.warning(
-                "duplex streaming assembly: output logprobs length %d != generated token length %d; "
-                "dropping rollout logprobs (trainer will recompute)",
+                "duplex streaming assembly: per-unit logprobs missing and flat logprobs "
+                "length %d != generated token length %d; dropping rollout logprobs "
+                "(trainer will recompute)",
                 len(output_log_probs),
                 expected_logprobs,
             )
-            logprobs_usable = False
+    output_log_probs = _olp
 
     truncated = False
     required = len(prompt_ids)
@@ -1057,8 +1256,19 @@ def assemble_streaming_sequence(
         if engine_order:
             row_lps = None
             if logprobs_usable:
-                row_lps = [float(v) for v in output_log_probs[logprob_cursor : logprob_cursor + len(raw_out_ids)]]
-                logprob_cursor += len(raw_out_ids)
+                if per_unit_logprobs:
+                    # 每行 log_probs 已与本行 token_ids 逐位配对；group 内按行序拼。
+                    row_lps = [
+                        float(v)
+                        for _row in group_rows
+                        for v in (_row.get("log_probs") or [])
+                    ]
+                else:
+                    row_lps = [
+                        float(v)
+                        for v in output_log_probs[logprob_cursor : logprob_cursor + len(raw_out_ids)]
+                    ]
+                    logprob_cursor += len(raw_out_ids)
             toks = list(raw_out_ids)
             if toks and len(toks) >= 3 and toks[-1] == ids.speak and toks[-2] == ids.chunk_eos:
                 text_toks = toks[:-2]
@@ -1074,7 +1284,13 @@ def assemble_streaming_sequence(
                 engine_pending_marker = (toks[0], row_lps[0] if row_lps else 0.0)
                 out_pair = []
             elif toks and toks == [ids.listen]:
-                out_pair = []  # 引擎把 listen 当静默不入流
+                # 引擎把 listen 当静默不入流，但训练侧 drop_listen_out=False
+                # 时必须保留 token 与 logprob，否则全 listen 轨迹会变成空响应，
+                # 下游只能补一个无 logprob 的假 listen。
+                if drop_listen_out:
+                    out_pair = []
+                else:
+                    out_pair = [(ids.listen, row_lps[0] if row_lps else 0.0)]
             else:
                 out_pair = list(zip(toks, row_lps if row_lps else [0.0] * len(toks)))
             out_ids = [t for t, _ in out_pair]
@@ -1094,15 +1310,21 @@ def assemble_streaming_sequence(
                     f"input_token_ids on every timeline row; unit {group_start} is empty"
                 )
             if group_start == 0 and raw_observation and raw_observation[0] != ids.unit:
-                prefix_len = len(prompt_ids)
-                if len(raw_observation) <= prefix_len or raw_observation[prefix_len] != ids.unit:
-                    raise ValueError(
-                        "duplex streaming assembly: cannot strip the session prefix from unit 0's "
-                        f"engine observation (prompt={prefix_len} tokens, observation={len(raw_observation)} "
-                        f"tokens, first tokens={raw_observation[:8]}); the engine session context and the "
-                        "training prompt lengths disagree"
-                    )
-                raw_observation = raw_observation[prefix_len:]
+                if prior_units:
+                    # prior 泵后的首个 live append 不再携带 session 前缀；
+                    # 它可能以 </unit>、重发的 terminator + </unit><unit> 开头。
+                    # 这些是引擎真实输入，必须原样保留，不能按 prompt 长度切片。
+                    pass
+                else:
+                    prefix_len = len(prompt_ids)
+                    if len(raw_observation) <= prefix_len or raw_observation[prefix_len] != ids.unit:
+                        raise ValueError(
+                            "duplex streaming assembly: cannot strip the session prefix from unit 0's "
+                            f"engine observation (prompt={prefix_len} tokens, observation={len(raw_observation)} "
+                            f"tokens, first tokens={raw_observation[:8]}); the engine session context and the "
+                            "training prompt lengths disagree"
+                        )
+                    raw_observation = raw_observation[prefix_len:]
             frame_offset = 0
             if group_start > 0:
                 previous_ids = list(timeline[group_start - 1].get("token_ids") or [])
@@ -1117,11 +1339,25 @@ def assemble_streaming_sequence(
                         frame_offset = 1
                     else:
                         raw_observation = raw_observation[1:]
-            starts_unit = bool(raw_observation and raw_observation[0] == ids.unit)
-            starts_closure = raw_observation[frame_offset:frame_offset + 2] == [ids.unit_end, ids.unit]
-            if not starts_unit and not starts_closure:
+            # 与 exact-stream 路径保持同一套 framing 规则：引擎会在下一 unit
+            # 前重发上一 unit 的 </unit> run / 终止符；这些是真实输入，
+            # 不能按“必须以 <unit> 开头”直接拒绝。
+            frame = raw_observation
+            if group_start > 0 or prior_units:
+                skip = 0
+                while skip < len(frame) and frame[skip] == ids.unit_end:
+                    skip += 1
+                frame = frame[skip:]
+            starts_unit = bool(frame and frame[0] == ids.unit)
+            starts_closure = bool(frame and frame[0] == ids.unit_end and frame[1:3] == [ids.unit_end, ids.unit])
+            starts_refeed = bool(
+                len(frame) >= 3
+                and frame[0] in (ids.listen, ids.chunk_eos, ids.turn_eos)
+                and frame[1:3] == [ids.unit_end, ids.unit]
+            )
+            if not (starts_unit or starts_closure or starts_refeed):
                 raise ValueError(
-                    "duplex streaming assembly: engine observation does not start with the unit token "
+                    "duplex streaming assembly: engine observation has invalid unit framing "
                     f"(unit {group_start}, first tokens={raw_observation[:8]})"
                 )
             group_input_ids, span_tokens = _normalize_engine_observation(raw_observation, ids)
@@ -1141,8 +1377,26 @@ def assemble_streaming_sequence(
                 audio_tokens=n_group_tokens,
                 include_unit_frames=include_unit_frames,
             )
+        # 首 token 上下文修正（2026-12-03，方案 A/B）：
+        # - B：单 token listen + 注入 speak 尾 -> [obs[:-1], listen, speak]（swap）；
+        # - A：gate 判定的命中行 -> 首 token 保留在序列里但 mask=0。
+        # 只在 engine 逐 unit 观测路径生效；exact_stream 由真实流定位，本路径不覆盖。
+        swap_speak = False
+        mask_first = False
+        if (
+            observation_source == "engine"
+            and not engine_order
+            and not drop_listen_out
+            and len(group_rows) == 1
+            and bool(group_rows[0].get("token_ids"))
+            and bool(group_rows[0].get("input_token_ids"))
+        ):
+            swap_speak = _speak_head_swap_row(group_rows[0], ids)
+            mask_first = (not swap_speak) and _first_token_context_mismatch(group_rows[0], ids)
+
         required = len(response_ids) + len(group_input_ids) + len(out_ids)
-        if len(prompt_ids) + required > int(response_length):
+        _check_prompt_budget(len(prompt_ids), prompt_length, where="synthetic")
+        if _response_over_budget(required, len(prompt_ids), response_length, prompt_length):
             if not allow_truncation:
                 raise RuntimeError(
                     "duplex streaming assembly: response budget exceeded at unit "
@@ -1153,31 +1407,89 @@ def assemble_streaming_sequence(
             truncated = True
             break
 
-        response_ids.extend(group_input_ids)
-        response_mask.extend([0] * len(group_input_ids))
-        if logprobs_usable:
-            response_logprobs.extend([0.0] * len(group_input_ids))
-
-        if out_pair is not None:
-            # engine_order：token 与 logprob 已在 transform 阶段逐个配对，游标已推进。
-            for _tok, _lp in out_pair:
-                response_ids.append(_tok)
-                response_mask.append(_generated_mask(_tok, ids))
-                if logprobs_usable:
-                    response_logprobs.append(_lp)
-        else:
-            response_ids.extend(out_ids)
-            response_mask.extend([_generated_mask(t, ids) for t in out_ids])
-            if logprobs_usable:
-                # 只取实际入序列的 out token 对应的 logprob（listen 行被丢弃时一个都不
-                # 取，否则 response_logprobs 会比 response_ids 长一个 listen 行——
-                # 2026-11-17 修复验证 run 的 301 vs 306 shape 崩溃即此）。
-                # 游标仍按 raw 长度推进：平铺 output_log_probs 覆盖所有 timeline 行
-                # （含被丢弃的 listen 行），少推进会污染后续 speak 行的配对。
-                response_logprobs.extend(
-                    float(v) for v in output_log_probs[logprob_cursor : logprob_cursor + len(out_ids)]
+        if swap_speak:
+            # B：观测尾部注入的 speak 是决策后才有的结构 token。交换
+            # [.., A_EN, speak, listen] -> [.., A_EN, listen, speak]：
+            # listen 的 context 回到 A_EN 结尾（引擎 roll 分布与 listen/plain
+            # 一致），speak 仍以 mask=0 结构 token 保留，token 总数/位置不变。
+            _obs = list(group_input_ids)
+            if not _obs or _obs[-1] != ids.speak:
+                raise ValueError(
+                    "duplex streaming assembly: speak-head swap row's normalized observation "
+                    f"does not end with <|speak|> (tail={_obs[-4:]}); the injection contract changed"
                 )
+            _row = group_rows[0]
+            _row_lps: list[float] = []
+            if logprobs_usable:
+                if per_unit_logprobs:
+                    _row_lps = [float(v) for v in (_row.get("log_probs") or [])]
+                else:
+                    _row_lps = [
+                        float(v)
+                        for v in output_log_probs[logprob_cursor : logprob_cursor + len(raw_out_ids)]
+                    ]
+            _listen_lp = _row_lps[0] if _row_lps else 0.0
+            response_ids.extend(_obs[:-1])
+            response_mask.extend([0] * (len(_obs) - 1))
+            if logprobs_usable:
+                response_logprobs.extend([0.0] * (len(_obs) - 1))
+            _listen_tok = int(_row["token_ids"][0])
+            response_ids.append(_listen_tok)
+            response_mask.append(_generated_mask(_listen_tok, ids))
+            if logprobs_usable:
+                response_logprobs.append(_listen_lp)
+            response_ids.append(int(ids.speak))
+            response_mask.append(0)
+            if logprobs_usable:
+                response_logprobs.append(0.0)
+            if logprobs_usable and not per_unit_logprobs:
                 logprob_cursor += len(raw_out_ids)
+        else:
+            response_ids.extend(group_input_ids)
+            response_mask.extend([0] * len(group_input_ids))
+            if logprobs_usable:
+                response_logprobs.extend([0.0] * len(group_input_ids))
+
+            if out_pair is not None:
+                # engine_order：token 与 logprob 已在 transform 阶段逐个配对，游标已推进。
+                for _tok, _lp in out_pair:
+                    response_ids.append(_tok)
+                    response_mask.append(_generated_mask(_tok, ids))
+                    if logprobs_usable:
+                        response_logprobs.append(_lp)
+            else:
+                emit_ids = out_ids
+                emit_mask = [_generated_mask(t, ids) for t in emit_ids]
+                if mask_first and emit_mask:
+                    # A：首 token 的采样上下文与线性 KV 位置不一致；token 保留
+                    # 在序列里维持位置对齐，但不参与 loss/Pearson。
+                    emit_mask[0] = 0
+                response_ids.extend(emit_ids)
+                response_mask.extend(emit_mask)
+                if logprobs_usable:
+                    if per_unit_logprobs:
+                        # 每行 log_probs 与本行 token_ids 逐位配对；drop_listen_out
+                        # 只跳过该行的 token 与 logprob，不影响其它行。
+                        for _row in group_rows:
+                            _row_ids = list(_row.get("token_ids") or [])
+                            if not _row_ids:
+                                continue
+                            if drop_listen_out and _row_ids == [ids.listen]:
+                                continue
+                            _row_lps = [float(v) for v in (_row.get("log_probs") or [])]
+                            if mask_first and len(group_rows) == 1 and _row_lps:
+                                _row_lps[0] = 0.0
+                            response_logprobs.extend(_row_lps)
+                    else:
+                        # 兼容等长扁平列表：只按位置取（listen 行被丢弃时一个都不取）。
+                        _lps = [
+                            float(v)
+                            for v in output_log_probs[logprob_cursor : logprob_cursor + len(emit_ids)]
+                        ]
+                        if mask_first and _lps:
+                            _lps[0] = 0.0
+                        response_logprobs.extend(_lps)
+                        logprob_cursor += len(raw_out_ids)
 
         audios.append(group_audio)
         kept_timeline.extend(dict(row) for row in group_rows)

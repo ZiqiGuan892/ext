@@ -13,18 +13,23 @@ import torch
 from .duplex_rollout_dataset import DuplexRolloutDataset
 
 
+def _manifest_paths(files):
+    if isinstance(files, (str, Path)):
+        files = [files]
+    return [Path(filename).resolve() for filename in files]
+
+
 class B800DatasetLoader:
     """Load one or more JSONL manifests. WAV files are opened only on item access."""
 
     def __init__(self, data_files):
-        files = [data_files] if isinstance(data_files, (str, Path)) else data_files
-        self.paths = [Path(filename).resolve() for filename in files]
+        self.paths = _manifest_paths(data_files)
 
     def load(self, max_samples=-1):
         """Return the same map-style Dataset that verl constructs via data.custom_cls."""
         return B800Dataset(self.paths, max_samples=max_samples)
 
-    def _events(self, max_samples):
+    def _events(self, max_samples, validation_paths=()):
         count = 0
         for path in self.paths:
             with path.open(encoding="utf-8-sig") as stream:
@@ -33,7 +38,7 @@ class B800DatasetLoader:
                         continue
                     try:
                         event = json.loads(line)
-                        case = _validate_training_event(event)
+                        case = _validate_event(event, validation=path in validation_paths)
                         media = Path(case["audio"])
                         case["audio"] = str(media if media.is_absolute() else path.parent / media)
                     except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -45,8 +50,28 @@ class B800DatasetLoader:
                         return
 
 
-def _validate_training_event(event):
-    """Mirror share's scheme01 live training contract without requiring its RL runtime."""
+def _validate_validation_source(gt, case):
+    """Apply share's held-out/HumanDial provenance rules to an evaluation row."""
+    evaluation = gt.get("evaluation") or {}
+    source = gt["source"]
+    kind = evaluation.get("source")
+    if evaluation.get("schema") != "scheme01_validation_v1" or kind not in ("heldout", "humandial"):
+        raise ValueError("expected explicit scheme01 validation provenance")
+    stratum = evaluation.get("stratum")
+    if not isinstance(stratum, str) or not stratum.strip():
+        raise ValueError("missing validation stratum")
+    if source["uid"] != case["parent_uid"] or source["effective_split"] not in ("validation", "test"):
+        raise ValueError("validation parent/split mismatch")
+    if not source["fixed_heldout"] or source["original_split"] not in ("train", "validation", "test"):
+        raise ValueError("validation parent is not held out")
+    if kind == "heldout" and source["effective_split"] != "validation":
+        raise ValueError("internal test rows cannot enter repeated validation")
+    if kind == "humandial" and evaluation.get("expected_tag") not in ("C_RESPOND", "C_RESUME"):
+        raise ValueError("missing HumanDial behavior target")
+
+
+def _validate_event(event, *, validation):
+    """Mirror share's scheme01 live row checks without importing the rollout runtime."""
     inputs = event["scheme01_input"]
     if inputs["schema"] != "huanyu_scheme01_input_v1":
         raise ValueError("expected huanyu_scheme01_input_v1")
@@ -64,8 +89,10 @@ def _validate_training_event(event):
     if case["resume_unit"] < 1 or case["resume_unit"] != math.floor((start_ms - 80) / 960):
         raise ValueError("invalid causal prefix for target event")
     source = gt["source"]
-    if (gt.get("evaluation") or source["original_split"] != "train" or source["effective_split"] != "train"
-            or source["fixed_heldout"] or source["uid"] != case["parent_uid"]):
+    if validation and gt.get("evaluation"):
+        _validate_validation_source(gt, case)
+    elif (gt.get("evaluation") or source["original_split"] != "train" or source["effective_split"] != "train"
+          or source["fixed_heldout"] or source["uid"] != case["parent_uid"]):
         raise ValueError("expected an original/effective training parent")
     if not source.get("source_group") or not source.get("labels_json"):
         raise ValueError("missing original labels or source group")
@@ -95,7 +122,13 @@ class B800Dataset(DuplexRolloutDataset):
     """verl custom Dataset. Preserve event GT separately from the model's audio input."""
 
     def __init__(self, data_files, tokenizer=None, config=None, processor=None, max_samples=-1, **kwargs):
-        self._rows = list(B800DatasetLoader(data_files)._events(max_samples))
+        # VeRL passes the same data config to both datasets, without a split argument.
+        # A train manifest reused for a validation smoke retains train-only admission.
+        validation_paths = set()
+        if config is not None:
+            validation_paths = set(_manifest_paths(config.get("val_files") or ()))
+            validation_paths.difference_update(_manifest_paths(config.get("train_files") or ()))
+        self._rows = list(B800DatasetLoader(data_files)._events(max_samples, validation_paths))
         if not self._rows:
             raise ValueError("empty B800 manifest")
 

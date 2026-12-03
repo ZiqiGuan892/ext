@@ -5,6 +5,8 @@ They are not yet wired into the training adapter. The caller must supply the
 actual Huanyu encoder/projector output lengths for each chunk, in prompt order.
 """
 
+from __future__ import annotations
+
 from numbers import Integral
 from typing import Sequence
 
@@ -22,6 +24,139 @@ def _integers(values, *, name: str) -> list[int]:
     return [int(value) for value in result]
 
 
+def _placeholder_spans(
+    ids: Sequence[int],
+    *,
+    start_token_id: int,
+    end_token_id: int,
+    placeholder_token_id: int,
+) -> list[tuple[int, int]]:
+    """Return interiors of placeholder-only spans, treating wrapper markers as text.
+
+    The duplex chunked-prior template nests per-unit audio spans inside a chat
+    audio wrapper (``<|audio_start|> ... <unit><|audio_start|> embeds
+    <|audio_end|> ... <|audio_end|>``), and the v18.6b assistant variant closes
+    the wrapper without reopening it. Those outer markers are ordinary text
+    embeddings in the engine, so a start/end pair is an audio span only when
+    its interior is a non-empty run of placeholders. Any other start/end pair
+    is structural text; placeholder-backed spans nested inside a placeholder
+    span are still invalid.
+
+    This scanner is **training-domain only** (interiors are training
+    placeholders). Engine-domain ids (ref slot ``<unit>``, unit body
+    ``<|audio|>``) must first go through
+    ``features/fullduplex/rollout/prior_units.py::normalize_prompt_audio_spans``;
+    do not merge the two scanners—they agree only on training-domain prompts.
+    """
+    bounds: list[tuple[int, int]] = []
+    # Each frame: [interior_start, has_placeholder, has_text].
+    stack: list[list[int | bool]] = []
+    closed_frames = 0
+    for position, token in enumerate(ids):
+        if token == start_token_id:
+            if stack and bool(stack[-1][1]):
+                raise ValueError(f"nested audio start token at position {position}")
+            stack.append([position + 1, False, False])
+        elif token == end_token_id:
+            if not stack:
+                # v18.6b closes the assistant chat audio wrapper without an
+                # opener; the engine feeds that token as text too. A leading
+                # end before any frame, however, is malformed.
+                if closed_frames == 0:
+                    raise ValueError(f"audio end token without start at position {position}")
+                continue
+            interior_start, has_placeholder, has_text = stack.pop()
+            closed_frames += 1
+            if has_placeholder:
+                bounds.append((int(interior_start), position))
+            # empty/text-only frame = structural wrapper, not an audio span
+        elif stack:
+            frame = stack[-1]
+            if token == placeholder_token_id:
+                if bool(frame[2]):
+                    raise ValueError(f"non-placeholder token inside audio span at position {position}")
+                frame[1] = True
+            else:
+                if bool(frame[1]):
+                    raise ValueError(f"non-placeholder token {token} inside audio span at position {position}")
+                frame[2] = True
+    if stack:
+        raise ValueError(f"unclosed audio span starting at position {int(stack[-1][0]) - 1}")
+    return bounds
+
+
+def _validate_markers(
+    start_token_id: int, end_token_id: int, placeholder_token_id: int
+) -> None:
+    markers = _integers(
+        [start_token_id, end_token_id, placeholder_token_id], name="audio token ids"
+    )
+    if min(markers) < 0 or len(set(markers)) != 3:
+        raise ValueError("audio token ids must be distinct non-negative integers")
+
+
+def audio_span_bounds(
+    prompt_ids: Sequence[int] | torch.Tensor,
+    *,
+    start_token_id: int,
+    end_token_id: int,
+    placeholder_token_id: int,
+) -> list[tuple[int, int]]:
+    """扫描训练域 prompt 的音频 span 内部边界（不做 chunk 长度校验）。
+
+    forward 需要先拿 span 数切 encoder chunk、再校验每个 chunk 的长度；用本
+    函数一次扫描，bounds 同时用于计数与校验，避免同一 prompt 扫两遍。语义
+    见 :func:`_placeholder_spans`（训练域：span 内部全是训练 placeholder）。
+
+    与 ``features/fullduplex/rollout/prior_units.py::normalize_prompt_audio_spans``
+    的分工：那个函数跑在 **engine 域**（ref 槽内部是 ``<unit>``，不是训练
+    placeholder），只能在替换前用；两者只在训练域 prompt 上结论相同。
+    """
+    ids = _integers(prompt_ids, name="prompt_ids")
+    _validate_markers(start_token_id, end_token_id, placeholder_token_id)
+    return _placeholder_spans(
+        ids,
+        start_token_id=start_token_id,
+        end_token_id=end_token_id,
+        placeholder_token_id=placeholder_token_id,
+    )
+
+
+def count_audio_spans(
+    prompt_ids: Sequence[int] | torch.Tensor,
+    *,
+    start_token_id: int,
+    end_token_id: int,
+    placeholder_token_id: int,
+) -> int:
+    """Count placeholder-backed audio spans, ignoring structural wrapper markers."""
+    return len(
+        audio_span_bounds(
+            prompt_ids,
+            start_token_id=start_token_id,
+            end_token_id=end_token_id,
+            placeholder_token_id=placeholder_token_id,
+        )
+    )
+
+
+def validate_audio_chunk_lengths(
+    bounds: Sequence[tuple[int, int]],
+    expected_chunk_lengths: Sequence[int] | torch.Tensor,
+) -> None:
+    """校验每个音频 span 的 placeholder 数等于对应 chunk 的投影长度。"""
+    lengths = _integers(expected_chunk_lengths, name="expected_chunk_lengths")
+    if any(length <= 0 for length in lengths):
+        raise ValueError("each expected audio chunk length must be positive")
+    if len(bounds) != len(lengths):
+        raise ValueError(f"audio span count {len(bounds)} != projected chunk count {len(lengths)}")
+    for index, ((start, end), expected) in enumerate(zip(bounds, lengths)):
+        if end - start != expected:
+            raise ValueError(
+                f"audio chunk {index}: placeholder length {end - start} != projected length {expected}"
+            )
+
+
 def find_audio_bounds(
     prompt_ids: Sequence[int] | torch.Tensor,
     expected_chunk_lengths: Sequence[int] | torch.Tensor,
@@ -33,57 +168,28 @@ def find_audio_bounds(
     """Validate audio spans and return half-open interior bounds ``[start, end)``.
 
     ``prompt_ids`` is one unpadded or already correctly masked prompt ``[S]``.
-    Each span must consist of a start token, exactly ``T > 0`` placeholder
+    Each audio span must consist of a start token, exactly ``T > 0`` placeholder
     tokens, and an end token. ``expected_chunk_lengths`` contains one projected
     chunk length per span, in the same order. Boundary tokens are excluded from
-    returned bounds. Nested, unclosed, empty, extra, or missing spans fail.
+    returned bounds.
+
+    Structural wrapper markers produced by the duplex chunked-prior template
+    (outer chat audio ``start``/``end`` around per-unit spans, and the v18.6b
+    assistant closer end) are text, not audio spans; see
+    :func:`_placeholder_spans`. Nested placeholder spans, unclosed spans, and
+    span/length mismatches still fail.
 
     Zero-token audio chunks are deliberately rejected: the caller must handle
     unsupported short audio/chunks before building prompt and feature lists.
     Placeholder tokens outside audio spans are left alone (they may be text).
     """
-    ids = _integers(prompt_ids, name="prompt_ids")
-    lengths = _integers(expected_chunk_lengths, name="expected_chunk_lengths")
-    markers = _integers(
-        [start_token_id, end_token_id, placeholder_token_id], name="audio token ids"
+    bounds = audio_span_bounds(
+        prompt_ids,
+        start_token_id=start_token_id,
+        end_token_id=end_token_id,
+        placeholder_token_id=placeholder_token_id,
     )
-    if min(markers) < 0 or len(set(markers)) != 3:
-        raise ValueError("audio token ids must be distinct non-negative integers")
-    if any(length <= 0 for length in lengths):
-        raise ValueError("each expected audio chunk length must be positive")
-
-    bounds = []
-    interior_start = None
-    for position, token in enumerate(ids):
-        if token == start_token_id:
-            if interior_start is not None:
-                raise ValueError(f"nested audio start token at position {position}")
-            interior_start = position + 1
-        elif token == end_token_id:
-            if interior_start is None:
-                raise ValueError(f"audio end token without start at position {position}")
-            if position == interior_start:
-                raise ValueError(f"empty audio span ending at position {position}")
-            bounds.append((interior_start, position))
-            interior_start = None
-        elif interior_start is not None and token != placeholder_token_id:
-            import logging as _logging
-            _logging.getLogger(__name__).warning(
-                "[audio_bounds_probe] ids[%d:%d]=%s (span started at %d, placeholder_id=%d, start_id=%d, end_id=%d)",
-                max(0, position - 16), position + 16,
-                ids[max(0, position - 16):position + 16],
-                interior_start - 1, placeholder_token_id, start_token_id, end_token_id,
-            )
-            raise ValueError(f"non-placeholder token {token} inside audio span at position {position}")
-    if interior_start is not None:
-        raise ValueError(f"unclosed audio span starting at position {interior_start - 1}")
-    if len(bounds) != len(lengths):
-        raise ValueError(f"audio span count {len(bounds)} != projected chunk count {len(lengths)}")
-    for index, ((start, end), expected) in enumerate(zip(bounds, lengths)):
-        if end - start != expected:
-            raise ValueError(
-                f"audio chunk {index}: placeholder length {end - start} != projected length {expected}"
-            )
+    validate_audio_chunk_lengths(bounds, expected_chunk_lengths)
     return bounds
 
 

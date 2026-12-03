@@ -315,6 +315,19 @@ class HuanyuProcessor:
             raise ValueError("Huanyu engine audio cache requires duplex_waveform_sha256")
         ref_sha = engine_ctx.get("ref_audio_sha256")
         ref_sha = ref_sha if isinstance(ref_sha, str) and ref_sha else None
+        prior_shas = engine_ctx.get("prior_audio_sha256") or ()
+        if not isinstance(prior_shas, (list, tuple)) or not all(
+            isinstance(sha, str) and sha for sha in prior_shas
+        ):
+            raise ValueError(
+                "Huanyu engine audio cache prior_audio_sha256 must be a list of non-empty sha256 strings"
+            )
+        prior_shas = [str(sha) for sha in prior_shas]
+        if len(groups) < (1 if ref_sha else 0) + len(prior_shas):
+            raise ValueError(
+                "Huanyu engine audio cache item count mismatch: "
+                f"audios={len(groups)} ref={'yes' if ref_sha else 'no'} prior={len(prior_shas)}"
+            )
         hidden = int(_get(_get(self.config, "text_config"), "hidden_size"))
         audio_embeds = []
         for item_index, chunks in enumerate(groups):
@@ -333,8 +346,11 @@ class HuanyuProcessor:
                 )
             if item_index == 0 and ref_sha is not None:
                 key = engine_cache.ref_key(ref_sha)
+            elif (1 if ref_sha else 0) <= item_index < (1 if ref_sha else 0) + len(prior_shas):
+                key = engine_cache.prior_key(prior_shas[item_index - (1 if ref_sha else 0)])
             else:
-                unit_index = item_index - (1 if ref_sha is not None else 0)
+                # live unit：dataset 的 user audio 指纹 + live 0-based unit index。
+                unit_index = item_index - (1 if ref_sha else 0) - len(prior_shas)
                 key = engine_cache.unit_key(waveform_sha, unit_index)
             audio_embeds.append(
                 engine_cache.read_entry(root, key, expected_tokens=tokens, hidden_size=hidden)
@@ -342,7 +358,7 @@ class HuanyuProcessor:
         if not getattr(self, "_engine_cache_read_reported", False):
             print(
                 f"[huanyu-engine-cache] training read: items={len(audio_embeds)} "
-                f"ref={'yes' if ref_sha else 'no'} "
+                f"ref={'yes' if ref_sha else 'no'} prior={len(prior_shas)} "
                 f"tokens={[int(embedding.shape[0]) for embedding in audio_embeds[:6]]} "
                 f"total_tokens={sum(int(embedding.shape[0]) for embedding in audio_embeds)} "
                 f"waveform={waveform_sha[:12]}",
@@ -436,10 +452,9 @@ class HuanyuProcessor:
             "huanyu_audio_lengths": torch.empty(0, dtype=torch.long),
             "huanyu_audio_chunk_counts": torch.tensor([len(embeddings)]),
             "huanyu_audio_bounds": torch.tensor(bounds, dtype=torch.long),
-            "huanyu_cached_audio_embeds": embeddings,
-            "huanyu_cached_vision_embeds": [],
+            # FSDP concatenates samples on dim 0; keep one [12, hidden] matrix per unit.
+            "huanyu_cached_audio_embeds": torch.stack(embeddings, dim=0),
             "huanyu_cached_image_counts": torch.tensor([0]),
-            "huanyu_cached_video_embeds": [],
             "huanyu_cached_video_counts": torch.tensor([0]),
             "huanyu_scheme01_audio_placeholder_id": torch.tensor([placeholder]),
             "huanyu_cache_enabled": torch.tensor([2]),  # native B800 cache carries token counts rather than mel frame counts
@@ -464,6 +479,7 @@ class HuanyuProcessor:
             engine_ctx = {
                 "waveform_sha256": waveform_sha,
                 "ref_audio_sha256": kwargs.get("duplex_ref_audio_sha256"),
+                "prior_audio_sha256": kwargs.get("duplex_prior_audio_sha256"),
             }
         self._use_embedding_cache(inputs, vision, features, lengths, groups=groups, engine_ctx=engine_ctx)
         return inputs

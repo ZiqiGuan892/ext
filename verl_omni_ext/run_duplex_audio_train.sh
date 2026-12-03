@@ -42,10 +42,43 @@ set -- "${_train_args[@]}"
 PROJECT_ROOT="${PROJECT_ROOT:-$_SCRIPT_DIR}"
 PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
 RAY_ADDRESS="${RAY_ADDRESS:-auto}" # 已有集群可显式指定地址。
-B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}" # B800Dataset 仅 train（valid.jsonl 是评测/测试行，被拒收）。
-VAL_FILE="${SCHEME01_VAL_FILE:-$B800}" # 默认回退训练清单；验证已禁用（TEST_FREQ=-1、VAL_BEFORE_TRAIN=false）。
 MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
-Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}" # 原生 rollout 的外部视觉权重目录，独立于 MODEL_PATH，可通过环境变量覆盖。
+B800_SHARE_ALIGNED="${B800_SHARE_ALIGNED:-0}"
+B800_VAL_ONLY="${B800_VAL_ONLY:-0}"
+B800_SHARE_ROOT="${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
+case "$B800_SHARE_ALIGNED:$B800_VAL_ONLY" in
+    0:0|1:0|1:1) ;;
+    *) echo 'FATAL: expected binary B800 flags; B800_VAL_ONLY requires B800_SHARE_ALIGNED=1' >&2; exit 2 ;;
+esac
+if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
+    # The server keeps this script at the project root; the package copy may live one level below.
+    if [[ "$PROJECT_ROOT" == "$_SCRIPT_DIR" && "${_SCRIPT_DIR##*/}" == verl_omni_ext ]]; then
+        PROJECT_ROOT="${_SCRIPT_DIR%/*}"
+    fi
+    B800_SHARE_ROOT="$(realpath -m -- "$B800_SHARE_ROOT")"
+    B800="$(realpath -m -- "${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train.jsonl}")"
+    VAL_FILE="$(realpath -m -- "${SCHEME01_VAL_FILE:-$B800_SHARE_ROOT/valid.jsonl}")"
+    MODEL_PATH="$(realpath -m -- "$MODEL_PATH")"
+    Q36_CKPT_DIR="$MODEL_PATH"
+    SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-${HUANYU_SCHEME01_SCORE_HTTP_CONFIG:-}}"
+    : "${SCHEME01_SCORE_HTTP_CONFIG:?Set the path to the same client-cloud.json used by share}"
+    SCHEME01_SCORE_HTTP_CONFIG="$(realpath -m -- "$SCHEME01_SCORE_HTTP_CONFIG")"
+    B800_INPUT_TRANSPORT="${B800_INPUT_TRANSPORT:-tq}"
+    HUANYU_GRAPH_MODE=0
+    DUPLEX_REPLY_META_BUILDER=duplex_audio
+    DUPLEX_STREAMING_OBSERVATION_SOURCE=engine
+    _val_temperature=0.7
+    _val_top_p=0.8
+    _val_top_k=100
+else
+    B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
+    VAL_FILE="${SCHEME01_VAL_FILE:-$B800}"
+    Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}"
+    SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
+    _val_temperature=1.0
+    _val_top_p=1.0
+    _val_top_k=-1
+fi
 
 # ===== 2. 资源、batch 与长度 =====
 NPUS_PER_NODE="${NPUS_PER_NODE:-16}"
@@ -79,6 +112,7 @@ DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-1200}" # 单个样本最多喂多少个 un
 DUPLEX_REPLY_META_BUILDER="${DUPLEX_REPLY_META_BUILDER:-default}" # reply_meta 轮切分构建器注册名（rollout/reply_meta.py），未知名启动即报。
 
 
+ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-false}" # 默认将 Actor 参数保留在 NPU。
 ACTOR_OPTIMIZER_OFFLOAD="${ACTOR_OPTIMIZER_OFFLOAD:-true}"
 ACTOR_OFFLOAD_POLICY="${ACTOR_OFFLOAD_POLICY:-true}"
 
@@ -136,6 +170,12 @@ done
 
 # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
 # 只添加当前 ext 仓库；vLLM-Omni 沿用已安装版本，不把其源码加入 PYTHONPATH。
+B800_INPUT_TRANSPORT="${B800_INPUT_TRANSPORT:-file}"
+case "$B800_INPUT_TRANSPORT" in
+    file) HUANYU_ENGINE_EMBED_CACHE_DIR="${HUANYU_ENGINE_EMBED_CACHE_DIR:-$HUANYU_RUN_DIR/engine_audio_cache}" ;;
+    tq) HUANYU_ENGINE_EMBED_CACHE_DIR="" ;;
+    *) echo "FATAL: B800_INPUT_TRANSPORT must be file or tq, got '$B800_INPUT_TRANSPORT'" >&2; exit 2 ;;
+esac
 RUNTIME_ENV=(
     "PYTHONPATH=$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
     "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
@@ -159,9 +199,11 @@ RUNTIME_ENV=(
     "HUANYU_RAW_ROLLOUT_LOGPROBS=${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" # 1=引擎报告原始模型 logprob（不做重复惩罚/温度），仅影响诊断字段，便于与 actor old_log_probs 对齐比较。
     "HUANYU_BULK_EXPERT_LOAD=${HUANYU_BULK_EXPERT_LOAD:-0}" # 1=未量化 Huanyu MoE 整块加载；保留原生 TP 切分，减少逐专家小拷贝。
     "DUPLEX_STREAMING_OBSERVATION_SOURCE=${DUPLEX_STREAMING_OBSERVATION_SOURCE:-synthetic}" # engine=用引擎 timeline.input_token_ids 的真实逐 unit 观测区（需 group=1）；synthetic=按 unit 帧+音频 span 合成。
-    "HUANYU_ENGINE_EMBED_CACHE_DIR=${HUANYU_ENGINE_EMBED_CACHE_DIR:-$HUANYU_RUN_DIR/engine_audio_cache}" # B800 的 rollout 和 Actor 使用同一个共享目录。
+    "B800_INPUT_TRANSPORT=$B800_INPUT_TRANSPORT"
+    "HUANYU_ENGINE_EMBED_CACHE_DIR=$HUANYU_ENGINE_EMBED_CACHE_DIR"
     "B800_ALIGNMENT_ENCODER_AUDIT=${B800_ALIGNMENT_ENCODER_AUDIT:-0}"
-    "B800_SHARE_ROOT=${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
+    "B800_SHARE_ROOT=$B800_SHARE_ROOT"
+    "B800_SHARE_ALIGNED=$B800_SHARE_ALIGNED"
     "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
     "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
     "HUANYU_VLLM_OMNI_ROOT=${HUANYU_VLLM_OMNI_ROOT:-/vllm-workspace/vllm-omni}" # 校验已安装原生 Huanyu 实现的来源。
@@ -292,7 +334,7 @@ ARGS=(
     "trainer.device=npu" # 使用 Ascend NPU 训练。
     "++ray_kwargs.ray_init.address=\"$RAY_ADDRESS\"" # 强制连接已经启动的 Ray 集群。
     "data.train_files=['$B800']" # Scheme01 B800 训练清单（jsonl）。
-    "data.val_files=['$VAL_FILE']" # B800Dataset 为 train-only，默认回退训练清单并禁用验证。
+    "data.val_files=['$VAL_FILE']"
     "data.train_batch_size=$TRAIN_BATCH_SIZE" # 每个采样批次的 prompt 数。
     "data.train_max_samples=${TRAIN_MAX_SAMPLES:--1}" # -1 使用全部训练样本。
     "data.val_max_samples=${VAL_MAX_SAMPLES:--1}" # -1 使用全部验证样本。
@@ -304,7 +346,7 @@ ARGS=(
     "data.filter_overlong_prompts_workers=${FILTER_WORKERS:-64}" # 超长样本预过滤并行进程数。
     "data.truncation=error" # 遇到仍超限的样本时报告错误，避免静默截断媒体。
     "data.custom_cls.path=pkg://verl_omni_ext.plugins.scheme01.b800_dataset" # Scheme01 B800 数据集，包装参考 system prompt。
-    "data.custom_cls.name=Scheme01B800Dataset" # B800Dataset 仅 train，valid.jsonl 为评测行被拒。
+    "data.custom_cls.name=Scheme01B800Dataset"
     "++data.nqna_fps=$NQNA_FPS" # NQNA 视频帧率。
     "++data.nqna_chunk_sec=$NQNA_CHUNK_SEC" # NQNA chunk 粒度（秒）。
     "++data.nqna_context_ratio=$NQNA_CONTEXT_RATIO" # NQNA context 段比例。
@@ -374,7 +416,7 @@ ARGS+=(
     "actor_rollout_ref.actor.strategy=fsdp2" # Actor 使用 FSDP2 分片。
     "actor_rollout_ref.actor.ulysses_sequence_parallel_size=1" # Actor 不启用 Ulysses 序列并行。
     "actor_rollout_ref.actor.fsdp_config.fsdp_size=-1" # 使用整个 Actor world 作为分片范围。
-    "actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD:-true}" # Actor 参数可卸载到 CPU。
+    "actor_rollout_ref.actor.fsdp_config.param_offload=$ACTOR_PARAM_OFFLOAD" # Actor 参数可卸载到 CPU。
     "actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD:-false}" # 是否卸载优化器状态。
     "actor_rollout_ref.actor.fsdp_config.forward_prefetch=${ACTOR_FORWARD_PREFETCH:-false}" # 是否预取下一层参数。
     "actor_rollout_ref.actor.fsdp_config.use_orig_params=true" # 保留原始参数视图。
@@ -437,10 +479,23 @@ ARGS+=(
     "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=${UPDATE_WEIGHTS_BUCKET_MB:-1024}" # 权重同步分桶大小，单位 MiB。
     "actor_rollout_ref.rollout.agent.default_agent_loop=omni_single_turn_agent" # 双工请求必须走能携带 pipeline/多模态音频的 agent loop；默认 single_turn_agent 不带。
     "actor_rollout_ref.rollout.val_kwargs.n=1" # 每个验证 prompt 只生成一条结果。
-    "actor_rollout_ref.rollout.val_kwargs.temperature=1.0" # 双工验证沿用走查参数；chunk_eos 边界本就绕过 temperature。
-    "actor_rollout_ref.rollout.val_kwargs.top_p=1.0" # 验证不做 top-p 截断。
-    "actor_rollout_ref.rollout.val_kwargs.top_k=-1" # 验证不做 top-k 截断。
+    "actor_rollout_ref.rollout.val_kwargs.temperature=$_val_temperature"
+    "actor_rollout_ref.rollout.val_kwargs.top_p=$_val_top_p"
+    "actor_rollout_ref.rollout.val_kwargs.top_k=$_val_top_k"
 )
+if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
+    ARGS+=("actor_rollout_ref.rollout.val_kwargs.do_sample=true")
+    RUNTIME_ENV+=("HUANYU_SCHEME01_SCORE_HTTP_CONFIG=$SCHEME01_SCORE_HTTP_CONFIG")
+    set -- "$@" "actor_rollout_ref.model.path=\"$MODEL_PATH\"" \
+        actor_rollout_ref.rollout.enable_chunked_prefill=false \
+        actor_rollout_ref.rollout.enable_prefix_caching=false \
+        ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling=false
+    if [[ "$B800_VAL_ONLY" == 1 ]]; then
+        set -- "$@" trainer.resume_mode=disable trainer.resume_from_path=null trainer.val_before_train=true trainer.val_only=true
+    else
+        set -- "$@" trainer.val_only=false actor_rollout_ref.actor.policy_loss.loss_mode=b800_share_gspo
+    fi
+fi
 
 # 如果 TP 是 Hydra 插值，交给配置解析，shell 只对已知的整数计算默认并发。
 _agent_workers="${ROLLOUT_NUM_WORKERS:-}"
@@ -458,7 +513,7 @@ RUNTIME_ENV+=(
     "MISSING_REWARD_MASK=True" # 缺失奖励掩蔽开关
     "MAX_MISSING_REWARDS_PER_GROUP=2"
     "MAX_MISSING_REWARD_FRACTION=0.05"
-    "SCHEME01_SCORE_HTTP_CONFIG=/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json" # 外部大模型API配置文件
+    "SCHEME01_SCORE_HTTP_CONFIG=$SCHEME01_SCORE_HTTP_CONFIG"
     "DEBUG_MISSING_REWARD_SAMPLE=False"
     "DEBUG_SELECTED_DATA=False"
 )
@@ -546,6 +601,26 @@ if (( _dry_run )); then
     exit 0
 fi
 
+if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
+    # Use share's own held-out schema and train/validation parent-overlap checks.
+    "$PYTHON_BIN" - "$B800_SHARE_ROOT" "$B800" "$VAL_FILE" "$MODEL_PATH" "$SCHEME01_SCORE_HTTP_CONFIG" <<'PY'
+import sys
+from pathlib import Path
+
+share, train, valid, checkpoint, scorer = map(Path, sys.argv[1:])
+if not (checkpoint / "config.json").is_file() or not any(
+    (checkpoint / name).is_file() for name in ("model.safetensors.index.json", "model.safetensors")
+):
+    raise SystemExit(f"B800 share alignment requires an HF safetensors checkpoint: {checkpoint}")
+if not scorer.is_file():
+    raise SystemExit(f"B800 b02 scorer config missing: {scorer}")
+sys.path.insert(0, str(share.resolve()))
+from huanyu_duplex.scheme01_validation import read_manifest
+
+rows = read_manifest(valid, train_paths=[train])
+print(f"[duplex-train] share validation manifest: {len(rows)} rows from {valid}", flush=True)
+PY
+fi
 # ===== 前置自检：双工链路的三块硬契约，启动即验，不等到 worker 起引擎 =====
 echo "=== 前置自检（duplex） ==="
 "$PYTHON_BIN" - <<'PY'
@@ -581,11 +656,12 @@ printf '[duplex-train] streaming assembly=%s group_units=%s max_units=%s truncat
     "${DUPLEX_STREAMING_MAX_UNITS:-0}" "${DUPLEX_STREAMING_ALLOW_TRUNCATION:-0}" \
     "${DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES:-1}" "${HUANYU_RAW_ROLLOUT_LOGPROBS:-0}" \
     "${DUPLEX_STREAMING_OBSERVATION_SOURCE:-synthetic}" "${DUPLEX_STREAMING_DROP_LISTEN_OUT:-0}"
-printf '[duplex-train] engine audio cache: dir=%s contract=%s bypass_mode=%s\n' \
+printf '[duplex-train] B800 input transport=%s engine audio cache dir=%s contract=%s bypass_mode=%s\n' \
+    "$B800_INPUT_TRANSPORT" \
     "${HUANYU_ENGINE_EMBED_CACHE_DIR:-<off>}" "${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-<default>}" \
     "${ROLLOUT_CORRECTION_BYPASS:-false}"
 printf '[duplex-train] host-memory offload: actor_param=%s actor_optim=%s ref_param=%s offload_policy=%s bucket_mb=%s TE_PARALLEL_COMPILER=%s\n' \
-    "${ACTOR_PARAM_OFFLOAD:-true}" "$ACTOR_OPTIMIZER_OFFLOAD" "${REF_PARAM_OFFLOAD:-true}" \
+    "$ACTOR_PARAM_OFFLOAD" "$ACTOR_OPTIMIZER_OFFLOAD" "${REF_PARAM_OFFLOAD:-true}" \
     "$ACTOR_OFFLOAD_POLICY" "${UPDATE_WEIGHTS_BUCKET_MB:-1024}" "${TE_PARALLEL_COMPILER:-1}"
 printf '[duplex-train] host memory (MiB): %s\n' "$(awk '/MemTotal|MemAvailable/ {printf "%s=%d ", $1, $2/1024} END {print ""}' /proc/meminfo)"
 # ModelArts 容器有独立 cgroup 限额；host 的 2TB 不代表本作业能用 2TB。OOM 判断必须先看这个。

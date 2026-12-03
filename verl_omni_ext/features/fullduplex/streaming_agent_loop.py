@@ -11,6 +11,14 @@
 先让引擎跑完整条样本拿到 per-unit ``token_ids``，再用
 :mod:`verl_omni_ext.features.fullduplex.streaming_assembly` 重建训练序列。
 
+chunk context prefill（数据集带 ``prior_turns`` / ``prior_text_chunks``）：
+agent loop 是 prior 归一化的唯一入口——wire payload 原样传给 strategy/引擎
+（strategy 只消费、不再归一化），引擎注入与训练 prompt 是同一段字节；训练侧
+必须与 rollout 同条件，无逃生开关。generate 之后用引擎 pump 期间回传的
+``duplex_prior_token_ids`` 把历史拼进训练 prompt，并把 prior 1 s 音频 clip
+放到 ``multi_modal_data["audios"]`` 的 ref 之后、live unit 之前（详见
+``docs/duplex_chunk_prior_units.md`` §8）。
+
 启用方式（默认关闭，保持旧 ``omni_single_turn_agent`` 行为）::
 
     export DUPLEX_STREAMING_ASSEMBLY=1
@@ -42,7 +50,14 @@ from .streaming_assembly import (
     DuplexTokenIds,
     assemble_scheme01_sequence,
     assemble_streaming_sequence,
+    audio_token_count,
     build_system_prompt_ids,
+)
+from .rollout.prior_units import (
+    assemble_training_prompt_ids,
+    coerce_prior_turns_payload,
+    normalize_prior_turns,
+    prior_audio_clips,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,23 +190,49 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 "per-unit embeddings, group spans cannot use them"
             )
 
+        # chunk context prefill：先归一化 prior turns，prompt 的 session context
+        # 需要据此选择 engine policy 原文（v29 prefix 止于 <unit><|audio_start|>，
+        # ref 不进 context）；归一化只做一次，产物原样塞回 engine sidecar。
+        raw_prior_turns = duplex_meta.get("prior_turns")
+        if raw_prior_turns:
+            prior_payload = normalize_prior_turns(raw_prior_turns, lambda item: _as_waveform(item))
+        else:
+            prior_payload = coerce_prior_turns_payload(duplex_meta.get("prior_text_chunks"))
         token_ids = DuplexTokenIds.resolve(self.tokenizer, self.processor)
-        prompt_ids, ref_trimmed, _ = build_system_prompt_ids(
+        prompt_ids, ref_trimmed, ref_tokens = build_system_prompt_ids(
             self.tokenizer,
             instructions=instructions,
-            ref_audio=ref_audio,
+            ref_audio=None if prior_payload else ref_audio,
             initial_user_text=initial_user_text,
             token_ids=token_ids,
             # 策略类按 checkpoint 判别（4.5 / 5.0 / Huanyu），agent loop 只拿得到
             # ``actor_rollout_ref.model``，policy 会从它的 ``path`` 读 config.json。
             model_config=getattr(self.config.actor_rollout_ref, "model", None),
+            prior_units_chunked=bool(prior_payload),
         )
+        # 训练必须与 rollout 同条件：引擎注入了 prior 历史，actor 就必须在同一份
+        # prompt 上重算 logprob。这里没有逃生开关——数据集给了 prior turns 时两端
+        # 永远一起生效，训推一致性不允许被关掉。
+        prior_clips = (
+            prior_audio_clips(prior_payload, unit_samples=unit_samples) if prior_payload else []
+        )
+        # 引擎 embed cache：prior clip 按内容 sha 寻址（不是 live waveform +
+        # index）；这里与引擎侧 prior 写入用同一份 float32 字节。
+        from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
+
+        prior_audio_shas = [engine_cache.waveform_sha256(clip) for clip in prior_clips]
 
         # 引擎音频 embedding 缓存的内容 key。user audio 直接用 dataset 已算好、
         # strategy 会逐字节校验的 fingerprint sha256；ref audio 在这里对 trim 后
         # 的波形做内容哈希（引擎与训练用同一段）。
         fingerprint = duplex_meta.get("audio_fingerprint")
         waveform_sha256 = fingerprint.get("sha256") if isinstance(fingerprint, Mapping) else None
+        if not isinstance(waveform_sha256, str) or not waveform_sha256:
+            # context-prefill sidecar 可能只有 scheme01_source.audio_sha256，
+            # 没有顶层 audio_fingerprint；同一份 live waveform 的 sha 直接复用。
+            source = duplex_meta.get("scheme01_source")
+            if isinstance(source, Mapping):
+                waveform_sha256 = source.get("audio_sha256") or source.get("pcm_sha256")
         if not isinstance(waveform_sha256, str) or not waveform_sha256:
             waveform_sha256 = None
         waveform_sha256 = embedding_cache_identity(duplex_meta, waveform_sha256)
@@ -206,6 +247,11 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         engine_mm = dict(self._get_mm_processor_kwargs(None))
         engine_mm.setdefault("sampling_rate", sample_rate)
         engine_duplex_meta = dict(duplex_meta)
+        if prior_payload:
+            # 引擎侧用这份规范化后的 wire payload 锁预算/注入；strategy 直接消费
+            # 这份 wire 形态（不再归一化）。payload 为空时不覆盖（dataset 可能给了
+            # 空 list）——strategy 走无 prior 的旧路径，与训练侧不拼 prior 同条件。
+            engine_duplex_meta["prior_turns"] = prior_payload
         if waveform_sha256:
             engine_duplex_meta["waveform_sha256"] = waveform_sha256
         if ref_audio_sha256:
@@ -249,6 +295,54 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 ),
             )
 
+        # chunk context prefill：把引擎 prior append 的真实 prompt token 拼成训练
+        # prompt，并把历史音频 clip 按 span 顺序放进 multi_modal_data。
+        #
+        # 引擎的 prior 历史只存在于 KV/embeds 里，回传的只有 token ids；训练端必须
+        # 用同一串 token 当 prompt，actor 重算的 logprob 才与 rollout 采样条件一致，
+        # 同时 exact-stream 的 ``lead_slots = 开头 <unit> run - len(prompt)`` 才重新
+        # 成立。音频 span 内部统一换成训练 processor 的 placeholder（引擎 ref 槽
+        # 是 <unit>、unit body 是 <|audio|>）。
+        training_prompt_ids = prompt_ids
+        training_prior_audios: list[Any] = []
+        if prior_payload:
+            prior_token_ids = [int(t) for t in (extra.get("duplex_prior_token_ids") or [])]
+            if prior_token_ids:
+                training_prompt_ids, _ = assemble_training_prompt_ids(
+                    prior_token_ids,
+                    baseline_prompt_ids=prompt_ids,
+                    ref_tokens=ref_tokens,
+                    prior_audio_token_counts=[
+                        audio_token_count(len(clip), sampling_rate=sample_rate) for clip in prior_clips
+                    ],
+                    audio_start_token_id=token_ids.audio_start,
+                    audio_end_token_id=token_ids.audio_end,
+                    placeholder_token_id=token_ids.audio_placeholder,
+                    prior_prompt_tokens=int(extra.get("duplex_prior_prompt_tokens") or 0),
+                    unit_token_id=token_ids.unit,
+                    unit_end_token_id=token_ids.unit_end,
+                    boundary_token_ids=(token_ids.chunk_eos, token_ids.turn_eos),
+                )
+                training_prior_audios = list(prior_clips)
+            else:
+                engine_prior_units = int(extra.get("duplex_prior_unit_count") or 0)
+                if engine_prior_units > 0:
+                    raise RuntimeError(
+                        "duplex chunk context prefill: engine pumped "
+                        f"{engine_prior_units} prior units but returned no prior prompt tokens; "
+                        "the training prompt cannot be aligned with the sampled condition "
+                        "(worker snapshot channel missing). Refusing to train on a mismatched "
+                        "sequence; fix the worker snapshot channel before training with prior "
+                        "turns."
+                    )
+                logger.warning(
+                    "duplex chunk context prefill: prior turns were provided but the engine "
+                    "injected no prior units (empty plan); keeping the baseline training prompt"
+                )
+            # 装配已消费完：prior token 列表不再需要跨 TQ 复制（extra_fields 会随
+            # rollout.n 存进 TransferQueue），只保留计数供诊断。
+            extra.pop("duplex_prior_token_ids", None)
+
         # Keep the engine's unmodified observations when an assembly assertion
         # fails, so missing metadata or reserve padding can be diagnosed without
         # storing audio waveforms or rerunning the full recording.
@@ -277,7 +371,20 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         _probe = lambda tag, seq: _logging.getLogger(__name__).warning(
             "[assembly_probe] %s len=%d head=%s tail=%s", tag, len(seq), list(seq[:16]), list(seq[-16:]))
         _probe("prompt", prompt_ids)
-        if scheme01:
+        # prompt 上限：rollout 预算与数据侧 max_prompt_length 取更紧的一个（历史
+        # 拼进 prompt 后必须显式受控，否则长 prior 样本会顶到引擎 max_model_len）。
+        prompt_limit = int(getattr(self.rollout_config, "prompt_length", 0) or 0)
+        try:
+            data_max_prompt = int(self.data_config.get("max_prompt_length", 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            data_max_prompt = 0
+        if data_max_prompt > 0:
+            prompt_limit = min(prompt_limit, data_max_prompt) if prompt_limit > 0 else data_max_prompt
+
+        if scheme01 and not prior_payload:
+            # 纯 B800 / 无 prior：保留原生 receipt 回放。
+            # context prefill 的 prior prompt 不在 scheme01 timeline 里，
+            # 必须走通用 assembly，否则 prior token 会被整段丢掉。
             envelopes = extra.get("reply_meta") or []
             envelope = (envelopes[0].get("scheme01") or {}) if envelopes else {}
             prefix_units = duplex_meta["scheme01_source"]["shared_prefix_units"]
@@ -295,7 +402,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 processor=self.processor,
                 timeline=timeline,
                 waveform=waveform,
-                system_prompt_ids=prompt_ids,
+                system_prompt_ids=training_prompt_ids,
                 ref_audio=ref_trimmed,
                 output_log_probs=getattr(output, "log_probs", None),
                 response_length=response_length,
@@ -311,6 +418,11 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 audio_group_units=audio_group_units,
                 observation_source=observation_source,
                 token_ids=token_ids,
+                prior_audios=training_prior_audios or None,
+                has_prior_context=bool(prior_payload),
+                # 只有注入 prior 的样本启用 prompt/response 独立预算；无 prior 的
+                # 旧样本保持「prompt + response ≤ response_length」合并口径不变。
+                prompt_length=(prompt_limit or None) if prior_payload else None,
             )
         _probe("response", assembly.response_ids)
 
@@ -324,14 +436,41 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
 
                 os.makedirs(_dump_dir, exist_ok=True)
                 _path = os.path.join(_dump_dir, "assembly_%d.jsonl" % os.getpid())
+                _stream = [int(t) for t in (stream_token_ids or [])]
+                _timeline_tokens = [int(t) for row in timeline for t in (row.get("token_ids") or [])]
                 _row = {
                     "prompt_ids": [int(t) for t in assembly.prompt_ids],
                     "response_ids": [int(t) for t in assembly.response_ids],
                     "response_mask": [int(m) for m in assembly.response_mask],
+                    "engine_log_probs": [float(v) for v in (getattr(output, "log_probs", None) or [])],
+                    "timeline_input_lengths": [len(row.get("input_token_ids") or []) for row in timeline],
+                    "timeline_token_lengths": [len(row.get("token_ids") or []) for row in timeline],
+                    "timeline_decisions": [str(row.get("decision")) for row in timeline],
+                    "stream_len": len(_stream),
+                    "stream_listen_count": _stream.count(token_ids.listen) if token_ids.listen >= 0 else -1,
+                    "timeline_listen_count": _timeline_tokens.count(token_ids.listen) if token_ids.listen >= 0 else -1,
+                    "timeline_unit_count": _timeline_tokens.count(token_ids.unit) if token_ids.unit >= 0 else -1,
+                    "timeline_obs_lens": [len(row.get("input_token_ids") or []) for row in timeline],
+                    "prior_audio_items": len(training_prior_audios),
+                    "prior_audio_lengths": [int(np.asarray(a).size) for a in training_prior_audios],
+                    "prior_audio_shas": list(prior_audio_shas),
+                    "audios": [
+                        {
+                            "samples": int(np.asarray(a).size),
+                            "sha256": hashlib.sha256(
+                                np.ascontiguousarray(np.asarray(a, dtype=np.float32)).tobytes()
+                            ).hexdigest()[:16],
+                        }
+                        for a in assembly.audios
+                    ],
+                    "prompt_audio_spans": int(assembly.prompt_ids.count(token_ids.audio_start)),
+                    "response_audio_spans": int(assembly.response_ids.count(token_ids.audio_start)),
                     "timeline": [
                         {
                             "unit_idx": _i,
                             "token_ids": [int(t) for t in (row.get("token_ids") or [])],
+                            "input_head": [int(t) for t in (row.get("input_token_ids") or [])[:12]],
+                            "input_tail": [int(t) for t in (row.get("input_token_ids") or [])[-12:]],
                             "input_len": len(row.get("input_token_ids") or []),
                             "out_text": (row.get("out_text") or "")[:120],
                         }
@@ -360,6 +499,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "[duplex-streaming] "
             f"prompt={len(assembly.prompt_ids)} response={len(assembly.response_ids)} "
             f"units={assembly.kept_units}/{len(timeline)} audio_items={audio_items} "
+            f"prior_audio_items={len(training_prior_audios)} "
             f"required={assembly.required_response_length} response_length={response_length} "
             f"ref_tokens={assembly.ref_audio_tokens} max_units={max_units or 'all'} "
             f"audio_group_units={audio_group_units} observation={observation_source} "
@@ -389,6 +529,8 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "kept_units": assembly.kept_units,
             "required_response_length": assembly.required_response_length,
             "response_length": response_length,
+            "prompt_tokens": len(training_prompt_ids),
+            "prior_audio_items": len(training_prior_audios),
             "ref_audio_tokens": assembly.ref_audio_tokens,
             "unit_samples": unit_samples,
             "include_unit_frames": include_unit_frames,
@@ -430,6 +572,8 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "sampling_rate": sample_rate,
             "duplex_waveform_sha256": waveform_sha256,
             "duplex_ref_audio_sha256": ref_audio_sha256,
+            "duplex_prior_audio_sha256": prior_audio_shas,
+            "duplex_prior_audio_count": len(prior_clips),
         }
         if scheme01:
             extra["duplex_streaming_assembly"]["mask_source"] = assembly.scheme01_mask_source
