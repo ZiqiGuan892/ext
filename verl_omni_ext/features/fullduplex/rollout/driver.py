@@ -708,7 +708,9 @@ class DuplexSessionDriver:
                 scheme01_eof=scheme01_unit.eof,
                 lookahead=base64.b64encode(scheme01_unit.lookahead.tobytes()).decode("ascii"),
             )
-            if self._timeline and not self._context_prefill:
+            if self._context_prefill:
+                payload["scheme01_context_prefill"] = True
+            elif self._timeline:
                 previous = self._timeline[-1]
                 terminal = previous.token_ids[-1] if previous.token_ids else None
                 if terminal is None and previous.decision == "listen":

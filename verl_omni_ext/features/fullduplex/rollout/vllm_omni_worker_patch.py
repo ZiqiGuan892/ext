@@ -1034,6 +1034,33 @@ def _patch_context_policy_draw(original, __patch_signature__=None):
 
 
 @idempotent_patch(
+    name="vllm_omni_minicpmo50_context_speak_seed",
+    target_module=_MODEL_MODULES["minicpmo50"],
+    target_attr="MiniCPMO50DuplexStage0Mixin",
+    fingerprint="lhy-context-prefill",
+    expected_signature="_finalize_minicpmo50_native_duplex_sample",
+    probe_signature=True,
+)
+def _patch_context_speak_seed(original, __patch_signature__=None):
+    def finalize(self, row_idx, sampled, token_ids):
+        emitted = original(self, row_idx, sampled, token_ids)
+        if sampled != emitted or emitted != token_ids.get("speak_token_id"):
+            return emitted
+        payload = self._minicpmo50_duplex_payload_for_row(row_idx)
+        if (isinstance(payload, dict) and payload.get("scheme01_context_prefill") is True
+                and payload.get("force_listen") is not True):
+            state = self._minicpmo50_duplex_state_for_row(row_idx)
+            if getattr(state, "pending_speak_seed_close", False):
+                # lhy closes this unit to inject a speak head into the next
+                # append. B800 prefill disables that injection: the sampled
+                # speak must condition the first body token in this unit.
+                state.pending_speak_seed_close = False
+        return emitted
+
+    return finalize
+
+
+@idempotent_patch(
     name="vllm_omni_minicpmo50_prepare_report_logits",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
@@ -1249,6 +1276,7 @@ def install_vllm_omni_worker_patches() -> bool:
     }
     if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
         applied["minicpmo50_context_policy_draw"] = _patch_context_policy_draw()
+        applied["minicpmo50_context_speak_seed"] = _patch_context_speak_seed()
     # Earlier deployments can still serve their original non-grid requests.
     runtime = importlib.import_module(_STAGE0_RUNTIME_MODULE).MiniCPMO50Stage0DuplexRuntime
     if hasattr(runtime, "_stage_grid_audio_embeddings"):

@@ -178,6 +178,7 @@ def test_online_stop_sees_worker_eos_when_http_has_only_boundary(modules, monkey
 
         async def append_duplex_input_async(self, sid, *, payload, **kwargs):
             self.prior = payload.get("prior_unit", False)
+            assert payload.get("scheme01_context_prefill") is (None if self.prior else True)
             self.sent = False
             record(buf, sid, 1 if self.prior else 2, self.prior, 0,
                    0 if self.prior else 2, 2 if self.prior else 4, [8, 9], 0)
@@ -222,3 +223,58 @@ def test_online_stop_sees_worker_eos_when_http_has_only_boundary(modules, monkey
         await driver.close()
         assert driver.result().log_probs == [-0.5] * 3
     asyncio.run(exercise())
+
+
+def test_sampled_speak_keeps_its_body_in_the_same_live_prefill_unit(modules):
+    _, worker = modules
+    reward_pkg = ModuleType("verl_omni_ext.reward")
+    reward_pkg.__path__ = [str(EXT / "reward")]
+    sys.modules[reward_pkg.__name__] = reward_pkg
+    b02 = importlib.import_module("verl_omni_ext.reward.duplex_audio.scheme01_b02")
+    listen, speak, tts_bos, chunk_eos = 248088, 248089, 248086, 248091
+    word = 101683
+    payloads = [{"scheme01_unit_index": 0}, {"scheme01_unit_index": 0, "scheme01_context_prefill": True}]
+    states = [SimpleNamespace(current_turn_ended=True, pending_speak_seed_close=False) for _ in payloads]
+    model = SimpleNamespace(_minicpmo50_duplex_state_for_row=states.__getitem__,
+                            _minicpmo50_duplex_payload_for_row=payloads.__getitem__)
+
+    def native_finalize(model, row_idx, sampled, token_ids):
+        state = states[row_idx]
+        if sampled == speak and state.current_turn_ended and not payloads[row_idx].get("force_listen"):
+            state.pending_speak_seed_close = True
+        if sampled == listen and not state.current_turn_ended:
+            return tts_bos
+        return sampled
+
+    finalize = worker._patch_context_speak_seed(native_finalize)
+    token_ids = {"speak_token_id": speak}
+    for row in range(len(states)):
+        assert finalize(model, row, speak, token_ids) == speak
+    assert states[0].pending_speak_seed_close is True
+    assert states[1].pending_speak_seed_close is False
+
+    def next_token(row, sampled):
+        if states[row].pending_speak_seed_close:
+            states[row].pending_speak_seed_close = False
+            return chunk_eos
+        return finalize(model, row, sampled, token_ids)
+
+    def unit(index, ids, body=""):
+        return dict(unit_index=index, token_ids=ids, phase="prefix" if index == 0 else "window",
+                    decision_time_ms=b02.event_clock(index), text=body, turn_eos=bool(body))
+
+    op = dict(kind="interruption", start_ms=1100, end_ms=1600)
+    prefix = unit(0, [listen])
+    assert next_token(0, word) == chunk_eos
+    states[0].current_turn_ended = False
+    projected = finalize(model, 0, listen, token_ids)
+    assert projected == tts_bos
+    with pytest.raises(b02.RewardUnavailable, match="Body output lacks the expected native speak token"):
+        b02.response_timing({"decisions": [prefix, unit(1, [speak, chunk_eos]),
+                                           unit(2, [projected, word], "确实")]}, op)
+
+    assert next_token(1, word) == word
+    timing = b02.response_timing({"decisions": [prefix, unit(1, [speak, word], "确实")]}, op)
+    assert (timing["status"], timing["onset_unit"]) == ("scored", 1)
+    states[1].current_turn_ended = False
+    assert finalize(model, 1, listen, token_ids) == tts_bos
