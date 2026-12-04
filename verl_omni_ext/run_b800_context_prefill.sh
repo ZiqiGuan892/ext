@@ -7,6 +7,9 @@ if [[ -z "${PROJECT_ROOT:-}" ]]; then
     [[ "${here##*/}" != verl_omni_ext ]] || PROJECT_ROOT="${here%/*}"
 fi
 export PROJECT_ROOT
+export HUANYU_RUN_DIR="${HUANYU_RUN_DIR:-$PROJECT_ROOT/runs/huanyu_$(date +%Y%m%d_%H%M%S)_$$}"
+# An explicit empty value disables just the readable per-trajectory dump.
+export DUPLEX_ASSEMBLY_DUMP_DIR="${DUPLEX_ASSEMBLY_DUMP_DIR-$HUANYU_RUN_DIR/assembly_dump}"
 lhy=${LHY_VLLM_OMNI_ROOT:-/opt/huawei/dataset/ccb_data/lhy/vllm-omni-xy}
 export HUANYU_VLLM_OMNI_ROOT="$lhy" HUANYU_VLLM_SOURCE="$lhy"
 export PYTHONPATH="$lhy:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -59,4 +62,5 @@ exec bash "$entry" "--ray-address=${RAY_ADDRESS:-auto}" \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
     actor_rollout_ref.rollout.val_kwargs.top_k=100 actor_rollout_ref.rollout.val_kwargs.top_p=0.8 \
     algorithm.rollout_correction.bypass_mode=false \
+    "++ray_kwargs.ray_init.runtime_env.env_vars.DUPLEX_ASSEMBLY_DUMP_DIR=\"${DUPLEX_ASSEMBLY_DUMP_DIR}\"" \
     "++ray_kwargs.ray_init.runtime_env.env_vars.B800_PREFILL_TRACE_DIR=\"${B800_PREFILL_TRACE_DIR:-}\"" "$@"

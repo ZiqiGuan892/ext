@@ -37,6 +37,7 @@ from verl.experimental.agent_loop.agent_loop import (
     register,
 )
 
+from .prefill_assembly_dump import prefill_record, write_prefill_assembly
 from .scheme01_audio import embedding_cache_identity, input_transport, uses_share_audio
 from .streaming_assembly import (
     DuplexTokenIds,
@@ -131,6 +132,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         # sidecar 由 AgentLoopWorkerTQDuplex._attach_duplex_sidecar 注入到
         # agent_loop.mm_processor_kwargs；不要从 kwargs 里找（worker 已 pop）。
         duplex_meta = dict((self.mm_processor_kwargs or {}).get("duplex_meta") or {})
+        prior_reply_units = duplex_meta.pop("prior_reply_units", None)
         if not duplex_meta:
             logger.warning(
                 "duplex_streaming_agent: duplex_meta missing; instructions/ref_audio fall back to config defaults"
@@ -282,23 +284,33 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         # fails, so missing metadata or reserve padding can be diagnosed without
         # storing audio waveforms or rerunning the full recording.
         diagnostic_dir = os.environ.get("ROLLOUT_CORR_DUMP_DIR", "").strip()
+        assembly_dir = os.environ.get("DUPLEX_ASSEMBLY_DUMP_DIR", "").strip()
+        readable = None
+        if context_prefill and (assembly_dir or diagnostic_dir):
+            try:
+                readable = prefill_record(duplex_meta, prior_reply_units, timeline, request_id, self.tokenizer)
+            except (KeyError, TypeError, ValueError):
+                logger.exception("Could not build the prefill assembly timeline for request %s", request_id)
         if diagnostic_dir:
             import json
             from pathlib import Path
 
             directory = Path(diagnostic_dir)
             directory.mkdir(parents=True, exist_ok=True)
+            diagnostic_meta = {"timeline": timeline}
+            if context_prefill:
+                diagnostic_meta = readable or {"request_id": request_id, "timeline": []}
             with (directory / f"engine_timeline_{os.getpid()}.jsonl").open("a") as diagnostic:
                 diagnostic.write(json.dumps({
+                    **diagnostic_meta,
                     "prompt_ids": prompt_ids,
                     "ref_audio_samples": int(ref_trimmed.size) if ref_trimmed is not None else 0,
                     "waveform_samples": int(waveform.size),
-                    "timeline": timeline,
                     "stream_token_ids": stream_token_ids,
                     "output_log_probs": list(getattr(output, "log_probs", None) or []),
                 }, ensure_ascii=False) + "\n")
             (directory / f"engine_timeline_{os.getpid()}_{uuid4().hex}.json").write_text(
-                json.dumps({"prompt_ids": prompt_ids, "timeline": timeline,
+                json.dumps({**diagnostic_meta, "prompt_ids": prompt_ids,
                             "ref_audio_samples": len(ref_trimmed) if ref_trimmed is not None else 0,
                             "waveform_samples": len(waveform)}), encoding="utf-8")
 
@@ -371,10 +383,21 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             )
         _probe("response", assembly.response_ids)
 
+        if readable is not None and assembly_dir:
+            readable.update(prompt_length=len(assembly.prompt_ids), response_length=len(assembly.response_ids))
+            try:
+                path = write_prefill_assembly(assembly_dir, readable)
+                _log_once("assembly_dump", f"[assembly_dump] {path}")
+            except OSError:
+                logger.exception("Could not write assembly dump for request %s to %s", request_id, assembly_dir)
+
         # 训推一致性诊断：落盘装配结果（完整训练序列 + timeline 元数据），与
         # VLLM_OMNI_MROPE_DUMP_DIR 的引擎实际流做同轮逐 token diff。env 门控，
         # 异常只打印不打断训练。
-        _dump_dir = os.environ.get("ROLLOUT_CORR_DUMP_DIR", "").strip()
+        _dump_dir = diagnostic_dir
+        if (readable is not None and assembly_dir and diagnostic_dir
+                and os.path.realpath(assembly_dir) == os.path.realpath(diagnostic_dir)):
+            _dump_dir = ""  # One assembly record per request in a given directory.
         if _dump_dir:
             try:
                 import json as _json
@@ -385,7 +408,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                     "prompt_ids": [int(t) for t in assembly.prompt_ids],
                     "response_ids": [int(t) for t in assembly.response_ids],
                     "response_mask": [int(m) for m in assembly.response_mask],
-                    "timeline": [
+                    "timeline": diagnostic_meta["timeline"] if context_prefill else [
                         {
                             "unit_idx": _i,
                             "token_ids": [int(t) for t in (row.get("token_ids") or [])],
@@ -395,6 +418,8 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                         for _i, row in enumerate(timeline)
                     ],
                 }
+                if readable is not None:
+                    _row.update(readable)
                 if assembly.response_logprobs is not None:
                     _row["response_logprobs"] = [float(v) for v in assembly.response_logprobs]
                 if scheme01:

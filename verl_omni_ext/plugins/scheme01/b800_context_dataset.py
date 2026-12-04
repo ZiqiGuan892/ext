@@ -8,6 +8,7 @@ from decimal import Decimal
 import numpy as np
 
 from verl_omni_ext.data.duplex_rollout_dataset import _waveform_fingerprint
+from verl_omni_ext.transform import _alloc_unit_texts
 from .b800_dataset import Scheme01B800Dataset
 
 RATE = 16_000
@@ -107,6 +108,26 @@ def prior_turns(spans, full, stop_sample):
     return turns
 
 
+def prior_reply_units(spans, offset_ms):
+    """Project the supplied history onto the original recording's 960 ms grid for display."""
+    cutoff = offset_ms * RATE // 1000
+    started = [s for s in spans if s["role"] == "assistant" and round(s["start_time"] * RATE) < cutoff]
+    complete = [s for s in started if round(s["end_time"] * RATE) <= cutoff]
+
+    def allocate(segments):
+        return _alloc_unit_texts([{"from": "asst", "segments": segments}], offset_ms // UNIT_MS,
+                                 UNIT_MS / 1000, offset_ms / 1000)
+
+    units = [{"out_text": u["asst"]} for u in allocate(complete)]
+    if len(complete) < len(started):
+        # A crossing span has pre-cut annotated characters but no text in the
+        # actual prior_turns prompt. Keep the distinction visible in the dump.
+        for row, annotated in zip(units, allocate(started), strict=True):
+            if annotated["asst"] != row["out_text"]:
+                row["annotated_out_text"] = annotated["asst"]
+    return units
+
+
 class Scheme01B800ContextDataset(Scheme01B800Dataset):
     """Select with data.custom_cls, for converted B800 train or validation manifests."""
 
@@ -125,6 +146,7 @@ class Scheme01B800ContextDataset(Scheme01B800Dataset):
         live = np.ascontiguousarray(full[start_sample:], dtype=np.float32)
         meta = row["duplex_meta"]
         meta["prior_turns"] = prior_turns(case["prior_turn_spans"], full, start_sample)
+        meta["prior_reply_units"] = prior_reply_units(case["prior_turn_spans"], offset_ms)
         meta.pop("scheme01_input_schema")
         meta["scheme01_context_prefill"] = True
         meta["audio_fingerprint"] = _waveform_fingerprint(live, index)

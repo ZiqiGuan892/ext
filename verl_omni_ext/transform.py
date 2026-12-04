@@ -59,7 +59,7 @@ def _alloc_unit_texts(messages: list[dict], n_units: int, unit: float, stop_t: f
                     # 头 = char 所在 unit（ceil(t)−1，不早于原始时间），尾 =
                     # floor(eff_end/unit) − 1（ack 头 141 / 响应尾 82 两个锚点均吻合）
                     last = max(0, math.floor(eff_end / unit - 1e-9) - 1) if end > start else int(start / unit)
-                    i = min(math.ceil(t / unit - 1e-9) - 1 if end > start else int(start / unit), last)
+                    i = max(0, min(math.ceil(t / unit - 1e-9) - 1 if end > start else int(start / unit), last))
                 if 0 <= i < n_units:
                     units[i][role] += ch
                     if role == "asst":
