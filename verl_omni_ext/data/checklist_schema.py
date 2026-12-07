@@ -4,9 +4,9 @@ import math
 from pathlib import Path
 
 if "." in __package__:
-    from ..transform import weighted_char_spans
+    from ..transform import _alloc_unit_texts, weighted_char_spans
 else:  # Standalone checklist conversion with the ext directory on sys.path.
-    from transform import weighted_char_spans
+    from transform import _alloc_unit_texts, weighted_char_spans
 
 SCHEMA = "checklist_omni_views_v1"
 VIEWS = {
@@ -126,6 +126,78 @@ def _media_tracks(row, media_root):
     return tracks
 
 
+def _prior_reply(segment, offset_ms):
+    """Only include spoken assistant text. Interrupted segments may contain a planned suffix."""
+    start = _ms(segment["start_time"])
+    end = _ms(segment["end_time"])
+    chars = segment.get("chars")
+    if chars:
+        pieces = []
+        previous = start
+        for char in chars:
+            left, right = _ms(char["start"]), _ms(char["end"])
+            if not previous <= left <= right <= end or not isinstance(char["c"], str):
+                raise ValueError(f"invalid assistant character annotation: {char!r}")
+            # Source timestamps can have sub-ms precision. Compare before rounding
+            # to the manifest clock, allowing only binary-float noise at equality.
+            if char["end"] > offset_ms / 1000 + 1e-12 or char["start"] >= offset_ms / 1000:
+                break
+            pieces.append(char["c"])
+            previous = right
+        text = "".join(pieces)
+        end = previous
+    elif segment["end_time"] <= offset_ms / 1000 + 1e-12:
+        text = segment["text"]
+    else:
+        # The B800 live-window projection omits a crossing reply without character timing.
+        return None
+    if not isinstance(text, str):
+        raise ValueError("expected text on a prior assistant segment")
+    if text.strip() and end > start:
+        return dict(role="assistant", start_time=start / 1000, end_time=end / 1000, text=text)
+    return None
+
+
+def checklist_prefill(row, unit_ms):
+    """Project the checklist target onto B800's original-clock live window."""
+    target_ms = _ms(row["cut"]["t"])
+    utterance_ms = target_ms
+    segments = []
+    for msg in row["messages"]:
+        if msg["from"] not in ("user", "asst"):
+            continue
+        for segment in msg["segments"]:
+            start, end = _ms(segment["start_time"]), _ms(segment["end_time"])
+            if msg["from"] == "user" and segment["speaker"] == "user" and start <= target_ms < end:
+                utterance_ms = min(utterance_ms, start)
+            segments.append((start, end, msg["from"], segment))
+
+    # Match B800 live_window: keep the target utterance and at least one causal
+    # unit in live. An event at recording start can have an empty prefix.
+    lookahead_ms = 80
+    causal_units = max(0, (target_ms - lookahead_ms) // unit_ms)
+    first_live = min(utterance_ms // unit_ms, max(0, causal_units - 1))
+    offset_ms = first_live * unit_ms
+    spans = []
+    for start, end, role, segment in sorted(segments, key=lambda s: s[0]):
+        if start >= offset_ms:
+            break
+        if role == "user":
+            spans.append(dict(role="user", speaker=segment["speaker"], start_time=start / 1000,
+                              end_time=min(end, offset_ms) / 1000))
+        else:
+            reply = _prior_reply(segment, offset_ms)
+            if reply is not None:
+                spans.append(reply)
+    assistant = [span for span in spans if span["role"] == "assistant"]
+    history = _alloc_unit_texts([{"from": "asst", "segments": assistant}], first_live,
+                                unit_ms / 1000, offset_ms / 1000)
+    return dict(target_onset_ms=target_ms, episode_offset_ms=offset_ms,
+                target_live_ms=target_ms - offset_ms, shared_prefix_units=causal_units - first_live,
+                lookahead_ms=lookahead_ms, prior_turn_spans=spans,
+                prior_reply_units=[{"out_text": u["asst"]} for u in history])
+
+
 def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
     """Append a derived message. All times refer to the source recording; gaps consume time.
 
@@ -186,6 +258,6 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
         }
     derived = dict(
         schema=SCHEMA, unit_ms=unit_ms, end_ms=horizon, media_coverage_source=coverage_source,
-        text_alignment="weighted_char_onset", units=units
+        text_alignment="weighted_char_onset", context_prefill=checklist_prefill(row, unit_ms), units=units
     )
     return {**row, "messages": [*row["messages"], {"from": "omni_units", **derived}]}

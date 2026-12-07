@@ -5,7 +5,7 @@ from pathlib import Path
 
 from torch.utils.data import DataLoader, Dataset
 
-from .checklist_schema import SCHEMA, VIEWS
+from .checklist_schema import SCHEMA, VIEWS, checklist_prefill
 
 
 def _select_units(message, view):
@@ -38,12 +38,49 @@ def _select_units(message, view):
     return selected
 
 
+def _prefill_view(row, message, units):
+    prefill = message.get("context_prefill")
+    if prefill is None:
+        # Earlier v1 manifests kept the source annotations and the original unit clock.
+        prefill = checklist_prefill(row, message["unit_ms"])
+    step = message["unit_ms"]
+    offset = prefill["episode_offset_ms"]
+    boundary, remainder = divmod(offset, step)
+    replies = prefill["prior_reply_units"]
+    target = prefill["target_onset_ms"]
+    prefix = prefill["shared_prefix_units"]
+    if (remainder or not 0 <= boundary <= len(units) or len(replies) != boundary
+            or not offset <= target <= message["end_ms"]
+            or prefill["target_live_ms"] != target - offset
+            or not 0 <= prefix <= len(units) - boundary
+            or (prefix and prefix * step + prefill["lookahead_ms"] > target - offset)):
+        raise ValueError(f"inconsistent checklist context prefill for {row['hashid']}")
+    return {
+        "episode_offset_ms": offset,
+        "target_onset_ms": target,
+        "target_live_ms": target - offset,
+        "shared_prefix_units": prefix,
+        "lookahead_ms": prefill["lookahead_ms"],
+        "prior_units": [
+            {**u, "out_text": reply["out_text"]}
+            for u, reply in zip(units[:boundary], replies, strict=True)
+        ],
+        "live_units": [
+            {**u, "live_index": i, "live_start_ms": u["start_ms"] - offset, "live_end_ms": u["end_ms"] - offset}
+            for i, u in enumerate(units[boundary:])
+        ],
+    }
+
+
 class ChecklistOmniDataset(Dataset):
     """Index a converted JSONL by source row, then by selected view.
 
     With view="all" each recording contributes seven items. Units retain original
-    timestamps even when the selected streams have no observations. Only `units`
-    are model inputs. `target` contains the cut annotation and scoring criteria.
+    timestamps even when the selected streams have no observations. `units` is the
+    full observation timeline. For context prefill, replay `context_prefill.prior_units`
+    with their recorded `out_text`, then generate on `context_prefill.live_units`.
+    The two lists already have the same modality mask as `units`. Media offsets
+    and `target` remain on the recording clock; live units also expose a local clock.
     """
 
     def __init__(self, path, *, view="all", decode_media=False, media_root=None):
@@ -91,6 +128,7 @@ class ChecklistOmniDataset(Dataset):
             "batch": row["batch"],
             "view": view,
             "units": units,
+            "context_prefill": _prefill_view(row, message, units),
             "target": {"cut": row["cut"], "checklist": row["checklist"]},
         }
 

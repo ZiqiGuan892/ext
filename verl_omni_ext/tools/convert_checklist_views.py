@@ -9,13 +9,13 @@ import tempfile
 from pathlib import Path
 
 if __package__ and "." in __package__:
-    from ..data.checklist_schema import VIEWS, convert_row
+    from ..data.checklist_schema import SCHEMA, VIEWS, checklist_prefill, convert_row
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from data.checklist_schema import VIEWS, convert_row
+    from data.checklist_schema import SCHEMA, VIEWS, checklist_prefill, convert_row
 
 
-def convert_files(inputs, output, *, unit_ms=960, media_root=None, availability=None):
+def convert_files(inputs, output, *, unit_ms=None, media_root=None, availability=None):
     output = Path(output).resolve()
     sources = [Path(p).resolve(strict=True) for p in inputs]
     if not sources or output in sources or (output.exists() and any(output.samefile(p) for p in sources)):
@@ -42,8 +42,20 @@ def convert_files(inputs, output, *, unit_ms=960, media_root=None, availability=
                             key = row["hashid"]
                             if key in seen:
                                 raise ValueError(f"duplicate hashid {key!r}")
-                            row = convert_row(row, unit_ms=unit_ms, media_root=media_root,
-                                              availability=availability.get(key))
+                            messages = row["messages"]
+                            if messages and messages[-1].get("from") == "omni_units":
+                                timeline = messages[-1]
+                                if timeline.get("schema") != SCHEMA:
+                                    raise ValueError("unknown checklist timeline schema")
+                                if (unit_ms not in (None, timeline["unit_ms"]) or media_root is not None
+                                        or key in availability):
+                                    raise ValueError("use raw checklist inputs to change an existing grid or media coverage")
+                                # Upgrade the distributed manifest in place in memory. Its decoded
+                                # bounds, explicit gaps and all seven masks belong to that recording.
+                                timeline["context_prefill"] = checklist_prefill(row, timeline["unit_ms"])
+                            else:
+                                row = convert_row(row, unit_ms=960 if unit_ms is None else unit_ms,
+                                                  media_root=media_root, availability=availability.get(key))
                         except (KeyError, TypeError, ValueError, OSError, ImportError) as exc:
                             raise ValueError(f"{path}:{number}: {exc}") from exc
                         seen.add(key)
@@ -63,9 +75,9 @@ def convert_files(inputs, output, *, unit_ms=960, media_root=None, availability=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", nargs="+", required=True, help="Input checklist JSONL paths or glob patterns")
+    parser.add_argument("--input", nargs="+", required=True, help="Raw or previously converted checklist JSONLs or globs")
     parser.add_argument("--output", type=Path, required=True, help="Destination JSONL (one line per source recording)")
-    parser.add_argument("--unit-ms", type=int, default=960)
+    parser.add_argument("--unit-ms", type=int, help="Grid duration (default 960 ms for raw data, existing grid for upgrades)")
     parser.add_argument("--media-root", type=Path, help="Probe WAV and MP4 under this root for individual durations")
     parser.add_argument("--availability", type=Path, help='Optional JSON: {"hashid": {"video": [[start_ms,end_ms]]}}')
     args = parser.parse_args()
@@ -84,7 +96,7 @@ def main():
         parser.exit(1, f"conversion failed: {exc}\n")
     print(f"{count} recordings, {count * len(VIEWS)} views, {units} source units -> {args.output}")
     if args.media_root is None:
-        print("Media not probed. Tracks without explicit intervals use the annotated recording horizon.")
+        print("Media not probed. Existing timelines keep their media ranges; raw tracks default to the annotated horizon.")
 
 
 if __name__ == "__main__":

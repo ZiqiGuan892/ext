@@ -105,6 +105,84 @@ def test_gap_inside_one_unit_does_not_join_separate_fragments(convert):
     ]
 
 
+def test_prefill_uses_only_spoken_history_and_keeps_the_target_utterance(convert, tmp_path):
+    pytest.importorskip("torch")
+    from data.checklist_dataset import ChecklistOmniDataset, make_checklist_dataloader
+
+    row = source_row()
+    row["cut"]["t"] = 5.9
+    row["messages"][1]["segments"] = [
+        dict(speaker="peer", start_time=0.0, end_time=0.7, text="peer"),
+        dict(speaker="user", start_time=2.2, end_time=6.4, text="target utterance"),
+    ]
+    # The target starts mid-utterance. B800 keeps the whole utterance live, moving
+    # the boundary to 1.920 s and leaving four causal live units before 5.9 s.
+    row["messages"][2]["segments"] = [
+        dict(speaker="asst", start_time=0.0, end_time=0.4, text="甲"),
+        dict(speaker="asst", start_time=1.0, end_time=3.0, text="乙丙丁未播",
+             chars=[dict(c="乙", start=1.0, end=1.92), dict(c="丙", start=1.92, end=2.3)]),
+        dict(speaker="asst", start_time=1.8, end_time=2.1, text="无逐字时间"),
+        dict(speaker="asst", start_time=6.0, end_time=6.3, text="将来"),
+    ]
+    data = convert(row)
+    clock = data["messages"][-1]["context_prefill"]
+    assert (clock["episode_offset_ms"], clock["shared_prefix_units"], clock["target_live_ms"]) == (1920, 4, 3980)
+    assert clock["prior_turn_spans"] == [
+        dict(role="user", speaker="peer", start_time=0.0, end_time=0.7),
+        dict(role="assistant", start_time=0.0, end_time=0.4, text="甲"),
+        dict(role="assistant", start_time=1.0, end_time=1.92, text="乙"),
+    ]
+    path = tmp_path / "prefill.jsonl"
+    write_rows(path, [data])
+    samples, = make_checklist_dataloader(ChecklistOmniDataset(path), batch_size=7)
+    for sample in samples:
+        p = sample["context_prefill"]
+        past, live = p["prior_units"], p["live_units"]
+        assert [u["index"] for u in past + live] == [u["index"] for u in sample["units"]]
+        assert "".join(u["out_text"] for u in past) == "甲乙"
+        assert all("out_text" not in u for u in live)
+        assert (past[-1]["end_ms"], live[0]["start_ms"], live[0]["live_start_ms"]) == (1920, 1920, 0)
+        assert live[4]["live_end_ms"] >= p["target_live_ms"]
+        for u in past + live:
+            assert {m for m in ("audio", "video", "text") if m in u} <= set(sample["view"].split("_"))
+        assert "未播" not in json.dumps(p, ensure_ascii=False)
+
+    del data["messages"][-1]["context_prefill"]
+    write_rows(path, [data])
+    assert ChecklistOmniDataset(path)[0]["context_prefill"] == samples[0]["context_prefill"]
+
+
+@pytest.mark.parametrize(("onset_ms", "offset_ms", "prefix"), [
+    (0, 0, 0), (1039, 0, 0), (1040, 0, 1), (2959, 960, 1), (2960, 1920, 1),
+])
+def test_prefill_at_lookahead_boundary(convert, onset_ms, offset_ms, prefix):
+    row = source_row()
+    row["messages"] = []
+    row["cut"]["t"] = onset_ms / 1000
+    p = convert(row)["messages"][-1]["context_prefill"]
+    assert (p["episode_offset_ms"], p["shared_prefix_units"]) == (offset_ms, prefix)
+    assert len(p["prior_reply_units"]) * 960 == offset_ms
+
+
+def test_upgrade_existing_manifest_preserves_clock_and_all_view_masks(convert, tmp_path):
+    from tools.convert_checklist_views import convert_files
+
+    row = source_row()
+    # The second character finishes 0.2 ms past the 19 s live boundary.
+    row["messages"][2]["segments"] = [
+        dict(speaker="asst", start_time=18.1, end_time=19.5, text="甲乙",
+             chars=[dict(c="甲", start=18.1, end=18.5), dict(c="乙", start=18.5, end=19.0002)]),
+    ]
+    raw = convert(row, unit_ms=1000, availability={"video": [], "audio": [[100, 900], [1700, 2800]]})
+    assert raw["messages"][-1]["context_prefill"]["prior_turn_spans"][-1]["text"] == "甲"
+    old = copy.deepcopy(raw)
+    del old["messages"][-1]["context_prefill"]
+    src, dst = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+    write_rows(src, [old])
+    convert_files([src], dst)
+    assert json.loads(dst.read_bytes()) == raw
+
+
 def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
     row = source_row()
     timeline = convert(row, availability={
@@ -145,6 +223,14 @@ def test_convert_pilots_via_cli(tmp_path, monkeypatch):
     for row in rows:
         timeline = row["messages"][-1]
         units = timeline["units"]
+        p = timeline["context_prefill"]
+        assert len(p["prior_reply_units"]) * 960 == p["episode_offset_ms"]
+        assert p["shared_prefix_units"] == 1
+        assert 1040 <= p["target_live_ms"] < 2000
+        assert all(s["end_time"] * 1000 <= p["episode_offset_ms"] + 1e-6 for s in p["prior_turn_spans"])
+        if row["hashid"] == "turn_taking_v2_b088_p02_19":
+            assert p["episode_offset_ms"] == 46080 and p["target_live_ms"] == 1420
+            assert p["prior_turn_spans"][-1]["text"] == "底部有红"
         assert units[0]["start_ms"] == 0 and units[-1]["end_ms"] >= 1000 * row["cut"]["t"]
         by_segment = {}
         for u in units:
