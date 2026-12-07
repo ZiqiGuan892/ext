@@ -53,7 +53,7 @@ def write_rows(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
-def test_clock_intersections_and_causal_transcripts(convert):
+def test_clock_intersections_and_character_availability(convert):
     row = source_row()
     original = copy.deepcopy(row)
     data = convert(
@@ -65,9 +65,11 @@ def test_clock_intersections_and_causal_transcripts(convert):
     assert timeline["from"] == "omni_units"
     units = timeline["units"]
     assert (len(units), units[-1]["end_ms"]) == (53, 50000)
-    # One transcript released at 960 ms, the other at 20.1 s. No earlier copies.
+    assert timeline["text_alignment"] == "weighted_char_onset"
+    # At the text cutoff retain only complete characters inside the available interval.
     assert [(u["index"], t["speaker"], t["text"]) for u in units for t in u["inputs"].get("text", [])] == [
-        (0, "user", "boundary"), (20, "peer", "all three")
+        (0, "user", "boundary"), (20, "peer", "all three"),
+        (30, "user", "cro"), (31, "user", "sses text c"),
     ]
     assert units[10]["inputs"]["audio"] == [{"path": "track.wav", "start_ms": 10000, "end_ms": 10560}]
     assert units[20]["inputs"]["video"] == [{"path": "track.mp4", "start_ms": 20000, "end_ms": 20160}]
@@ -78,6 +80,29 @@ def test_clock_intersections_and_causal_transcripts(convert):
         assert set(u["views"]) == set(ALL_VIEWS)
         for view in ALL_VIEWS:
             assert u["views"][view] == [m for m in view.split("_") if m in u["inputs"]]
+
+
+def test_character_onset_uses_original_recording_clock(convert):
+    row = source_row()
+    row["messages"][1]["segments"] = [
+        dict(speaker="user", start_time=47.5, end_time=49.0, text="停，不用念了，"),
+        dict(speaker="peer", start_time=48.0, end_time=48.96, text="A1"),
+    ]
+    units = convert(row)["messages"][-1]["units"]
+    assert [[(t["speaker"], t["text"]) for t in u["inputs"].get("text", [])] for u in units[49:52]] == [
+        [("user", "停，不")], [("peer", "A1"), ("user", "用念了，")], [],
+    ]
+    assert units[49]["inputs"]["text"][0]["end_ms"] > units[49]["end_ms"]
+    assert units[50]["inputs"]["text"][-1]["end_ms"] == 49000
+
+
+def test_gap_inside_one_unit_does_not_join_separate_fragments(convert):
+    row = source_row()
+    row["messages"][1]["segments"] = [dict(speaker="peer", start_time=0, end_time=.8, text="abcd")]
+    unit = convert(row, availability={"text": [[0, 300], [400, 800]]})["messages"][-1]["units"][0]
+    assert [(p["text"], p["start_ms"], p["end_ms"]) for p in unit["inputs"]["text"]] == [
+        ("a", 0, 200), ("cd", 400, 800),
+    ]
 
 
 def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
@@ -93,7 +118,10 @@ def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
     assert all("text" not in u["inputs"] and "video" not in u["inputs"] for u in units)
 
 
-def test_convert_pilots_via_cli(tmp_path):
+def test_convert_pilots_via_cli(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(EXT))
+    from transform import _alloc_unit_texts
+
     sources = sorted(EXT.glob("checklist_pilot_*_10.jsonl"))
     published = EXT / "checklist_views_30.jsonl"
     if not sources:
@@ -118,8 +146,21 @@ def test_convert_pilots_via_cli(tmp_path):
         timeline = row["messages"][-1]
         units = timeline["units"]
         assert units[0]["start_ms"] == 0 and units[-1]["end_ms"] >= 1000 * row["cut"]["t"]
-        expected = [g["text"] for m in row["messages"][:-1] if m["from"] == "user" for g in m["segments"]]
-        assert sorted(t["text"] for u in units for t in u["inputs"].get("text", [])) == sorted(expected)
+        by_segment = {}
+        for u in units:
+            for t in u["inputs"].get("text", []):
+                key = (t["message_index"], t["segment_index"])
+                by_segment.setdefault(key, []).append((u["index"], t["speaker"], t["text"]))
+        for mi, msg in enumerate(row["messages"][:-1]):
+            if msg["from"] != "user":
+                continue
+            for si, segment in enumerate(msg["segments"]):
+                actual = by_segment.pop((mi, si), [])
+                reference = _alloc_unit_texts([{"from": "user", "segments": [segment]}],
+                                              len(units), timeline["unit_ms"] / 1000, None)
+                assert actual == [(u["i"], segment["speaker"], u["user"]) for u in reference if u["user"]]
+                assert "".join(text for _, _, text in actual) == segment["text"]
+        assert not by_segment
 
 
 def test_loader_isolates_views_and_batches_ragged_episodes(convert, tmp_path):

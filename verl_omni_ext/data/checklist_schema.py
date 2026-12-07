@@ -3,6 +3,10 @@
 import math
 from pathlib import Path
 
+if "." in __package__:
+    from ..transform import weighted_char_spans
+else:  # Standalone checklist conversion with the ext directory on sys.path.
+    from transform import weighted_char_spans
 
 SCHEMA = "checklist_omni_views_v1"
 VIEWS = {
@@ -51,13 +55,13 @@ def _annotations(row):
     for rule in row["checklist"]["timing"]:
         horizon = max(horizon, _ms(rule["params"]["e"]))
     events = []
-    for msg in messages:
+    for message_index, msg in enumerate(messages):
         role = msg["from"]
         if role == "sys":
             continue
         if role not in ("user", "asst"):
             raise ValueError(f"unexpected source message role {role!r}; expected an unconverted checklist")
-        for segment in msg["segments"]:
+        for segment_index, segment in enumerate(msg["segments"]):
             start, end = _ms(segment["start_time"]), _ms(segment["end_time"])
             if end <= start:
                 raise ValueError(f"invalid {role} segment [{start}, {end}) ms")
@@ -67,8 +71,40 @@ def _annotations(row):
                 if speaker not in ("user", "peer") or not isinstance(text, str):
                     raise ValueError("expected a user-side transcript with speaker=user or peer")
                 if text.strip():
-                    events.append(dict(start_ms=start, end_ms=end, speaker=speaker, text=text))
-    return horizon, sorted(events, key=lambda event: event["end_ms"])
+                    events.append(dict(
+                        start_ms=start, end_ms=end, speaker=speaker, text=text,
+                        message_index=message_index, segment_index=segment_index,
+                    ))
+    return horizon, events
+
+
+def _add_unit_text(units, events, unit_ms, available):
+    """Group each source segment by the unit containing each character's estimated onset."""
+    unit_seconds = unit_ms / 1000
+    for event in events:
+        fragment = None
+        previous_index = None
+        for ch, onset, end in weighted_char_spans(
+            event["text"], event["start_ms"] / 1000, event["end_ms"] / 1000
+        ):
+            # Keep sub-ms precision for masking so a hidden character cannot round into view.
+            left_ms, right_ms = round(onset * 1000, 9), round(end * 1000, 9)
+            if available is not None and not any(a <= left_ms and right_ms <= b for a, b in available):
+                fragment = None
+                continue
+            index = int(onset / unit_seconds)  # Same user-ASR rule as transform._alloc_unit_texts.
+            if fragment is None or index != previous_index:
+                fragment = dict(
+                    message_index=event["message_index"], segment_index=event["segment_index"],
+                    speaker=event["speaker"], text="", start_ms=round(left_ms),
+                )
+                units[index]["inputs"].setdefault("text", []).append(fragment)
+            fragment["text"] += ch
+            fragment["end_ms"] = round(right_ms)
+            previous_index = index
+    for unit in units:
+        if "text" in unit["inputs"]:
+            unit["inputs"]["text"].sort(key=lambda part: part["start_ms"])
 
 
 def _media_tracks(row, media_root):
@@ -141,13 +177,7 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
                 part = dict(path=path, start_ms=max(unit["start_ms"], begin), end_ms=min(unit["end_ms"], end))
                 unit["inputs"].setdefault(modality, []).append(part)
 
-    for event in events:
-        start, end = event["start_ms"], event["end_ms"]
-        # The checklist supplies only a segment-level user/peer transcript.
-        # Never release an entire sentence early or expose words hidden by a gap.
-        if "text" in ranges and not any(a <= start and end <= b for a, b in ranges["text"]):
-            continue
-        units[(end - 1) // unit_ms]["inputs"].setdefault("text", []).append(event)
+    _add_unit_text(units, events, unit_ms, ranges.get("text"))
 
     for unit in units:
         unit["views"] = {
@@ -155,6 +185,7 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
             for name, allowed in VIEWS.items()
         }
     derived = dict(
-        schema=SCHEMA, unit_ms=unit_ms, end_ms=horizon, media_coverage_source=coverage_source, units=units
+        schema=SCHEMA, unit_ms=unit_ms, end_ms=horizon, media_coverage_source=coverage_source,
+        text_alignment="weighted_char_onset", units=units
     )
     return {**row, "messages": [*row["messages"], {"from": "omni_units", **derived}]}

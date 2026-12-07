@@ -14,6 +14,19 @@ def char_weight(ch: str) -> float:
     return 0.1
 
 
+def weighted_char_spans(text: str, start: float, end: float):
+    """Yield (character, start, end) on the segment clock using char_weight."""
+    weights = [char_weight(ch) for ch in text]
+    total = sum(weights) or 1.0
+    acc = 0.0
+    left = start
+    for i, (ch, weight) in enumerate(zip(text, weights, strict=True)):
+        acc += weight
+        right = end if i == len(text) - 1 else start + (acc / total) * (end - start)
+        yield ch, left, right
+        left = right
+
+
 def _alloc_unit_texts(messages: list[dict], n_units: int, unit: float, stop_t: float | None) -> list[dict]:
     """messages → 逐 unit 文本归集（输出不再保留逐字时间戳）。
 
@@ -43,13 +56,8 @@ def _alloc_unit_texts(messages: list[dict], n_units: int, unit: float, stop_t: f
             else:
                 drop_after = stop_t if (stop_t is not None and start < stop_t) else None
                 eff_end = min(end, stop_t) if drop_after is not None else end
-            weights = [char_weight(ch) for ch in text]
-            total = sum(weights) or 1.0
-            acc = 0.0
             assigned: list[int] = []
-            for ch, w in zip(text, weights, strict=True):
-                t = start + (acc / total) * (end - start)
-                acc += w
+            for ch, t, _ in weighted_char_spans(text, start, end):
                 if drop_after is not None and t >= drop_after:
                     break
                 if role == "user":
