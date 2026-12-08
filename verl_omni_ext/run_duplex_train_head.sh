@@ -72,7 +72,6 @@ duplex_recipe_defaults() {
     LOG_PROB_MICRO_BATCH_SIZE_PER_GPU="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-4}"
     # DUPLEX_MAX_SESSIONS 可提高每副本的会话上限，ROLLOUT_MAX_NUM_SEQS 可进一步限制。
     ROLLOUT_MAX_NUM_SEQS="${ROLLOUT_MAX_NUM_SEQS:-${DUPLEX_MAX_SESSIONS:-16}}"
-    DUPLEX_STREAMING_MAX_UNITS="${DUPLEX_STREAMING_MAX_UNITS:-128}" # 0 不额外限制音频 unit 数。
     MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
     MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}" # 包含逐 unit 观测及生成 token。
     ROLLOUT_PROMPT_LENGTH="${ROLLOUT_PROMPT_LENGTH:-$((MAX_PROMPT_LENGTH + 32))}" # 引擎 prompt 预算，保留模板余量。
@@ -159,23 +158,20 @@ duplex_build_training_args() {
         "VERL_OMNI_EXT_PATCH_STRICT=1" # 必要的兼容补丁失效时立即报错。
         "CANN_KNOWLEDGE_BANK_PROCESS_NUM=0" # 关闭 CANN 算子调优知识库：它用 multiprocessing.Manager()（fork）起服务进程，会继承训练 actor 的整堆，每 rank 白占 ~10GB。
         "DUPLEX_MAX_SESSIONS=${DUPLEX_MAX_SESSIONS:-16}" # Huanyu duplex 自带部署配置的单副本并发，空值沿用 profile。
-        "DUPLEX_STREAMING_ASSEMBLY=${DUPLEX_STREAMING_ASSEMBLY:-1}" # 1=逐 unit 拼接：unit input(mask=0)+生成 token(mask=1)；需 MAX_RESPONSE_LENGTH>=4096。
-        "DUPLEX_STREAMING_ALLOW_TRUNCATION=${DUPLEX_STREAMING_ALLOW_TRUNCATION:-0}" # 预算不足时是否允许在 unit 边界截断（默认 fail-fast）。
-        "DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES=${DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES:-1}" # unit 输入是否保留 </unit><unit> 帧。
-        "DUPLEX_STREAMING_MAX_UNITS=$DUPLEX_STREAMING_MAX_UNITS" # >0 时只保留前 N 个 unit（长样本/显存排查用，0=不限制）。
-        "DUPLEX_STREAMING_DROP_LISTEN_OUT=${DUPLEX_STREAMING_DROP_LISTEN_OUT:-1}" # 1=训练序列跳过 listen-only 输出（与引擎实际流对齐；2026-11-17 训推不一致根因修复）。
-        "DUPLEX_STREAMING_ENGINE_ORDER=${DUPLEX_STREAMING_ENGINE_ORDER:-0}" # 历史实验开关；exact-stream 与它互斥。
-        "DUPLEX_STREAMING_EXACT_STREAM=${DUPLEX_STREAMING_EXACT_STREAM:-1}" # 1=按引擎真实 token 流重建；需 REAL_STREAM=1 与 engine observation。
+
+
+
+
+
         "VLLM_OMNI_REAL_STREAM=${VLLM_OMNI_REAL_STREAM:-1}" # 1=发布逐请求真实流整数快照，不缓存媒体特征。
         "HUANYU_NATIVE_SDPA_REFERENCE=${HUANYU_NATIVE_SDPA_REFERENCE:-1}" # 1=原生文本注意力读取现有 KV cache 用 SDPA 计算；需 actor text=sdpa、eager、无 CP，不缓存媒体特征。
         "HUANYU_ACTOR_STREAM_SDPA_REFERENCE=${HUANYU_ACTOR_STREAM_SDPA_REFERENCE:-1}" # 1=actor 按真实 prefill/decode 边界和 rollout TP 头分区计算 SDPA；需上述 native SDPA、GDN stream 和 text=sdpa。
         "HUANYU_SDPA_BATCH_TP=${HUANYU_SDPA_BATCH_TP:-1}" # 在 SDPA 的 batch 维并行计算 rollout TP 分片。
-        "DUPLEX_STREAMING_AUDIO_GROUP_UNITS=${DUPLEX_STREAMING_AUDIO_GROUP_UNITS:-1}" # >1 时把连续 N 个 unit 合成一个音频 span，降低 encoder chunk/插入 span 数；1=逐 unit 精确。
+
         "HUANYU_RAW_ROLLOUT_LOGPROBS=${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" # 1=引擎报告原始模型 logprob（不做重复惩罚/温度），仅影响诊断字段，便于与 actor old_log_probs 对齐比较。
         "HUANYU_BULK_EXPERT_LOAD=${HUANYU_BULK_EXPERT_LOAD:-0}" # 1=未量化 Huanyu MoE 整块加载；保留原生 TP 切分，减少逐专家小拷贝。
-        "DUPLEX_STREAMING_OBSERVATION_SOURCE=${DUPLEX_STREAMING_OBSERVATION_SOURCE:-engine}" # engine=用引擎 timeline.input_token_ids 的真实逐 unit 观测区（需 group=1）；synthetic=按 unit 帧+音频 span 合成。
-        "HUANYU_ENGINE_EMBED_CACHE_DIR=${HUANYU_ENGINE_EMBED_CACHE_DIR:-}" # 非空时启用引擎产出的逐 unit 音频 embedding 缓存（rollout 写、训练读）；目录必须对两侧共享可写。
-        "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
+
+
         "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
         "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
         "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
@@ -204,7 +200,7 @@ duplex_build_training_args() {
         "HUANYU_USE_PRECOMPUTE=${HUANYU_USE_PRECOMPUTE:-0}" # 设为 1 时使用 Huanyu 预计算 embedding。
         "HUANYU_EMBED_CACHE_DIR=${HUANYU_EMBED_CACHE_DIR:-}" # 启用缓存时填写与模型、数据匹配的缓存目录。
         "ROLLOUT_CORR_DUMP_DIR=${ROLLOUT_CORR_DUMP_DIR:-}" # 非空时 verl 每步 dump 逐 token 训练/引擎 logprob 及 position_ids（训推一致性定位，输出目录）。
-        "VLLM_OMNI_MROPE_DUMP_DIR=${VLLM_OMNI_MROPE_DUMP_DIR:-}" # 非空时引擎 dump 每次调度实际使用的 mrope 位置（与训练侧 position_ids 对比）。
+
         "MINICPMO_USE_PRECOMPUTE=0" # 禁用不兼容的 Whisper 旧缓存路径。
         "MINICPMO_TUNE_AUDIO=0" # 关闭旧路径的音频解冻开关。
         "MINICPMO_TUNE_VISION=0" # 冻结视觉编码器。
@@ -308,6 +304,7 @@ duplex_build_training_args() {
 
     # ===== 9. 数据读取与 chat template =====
     ARGS=(
+        "++actor_rollout_ref.rollout.duplex.max_units=${DUPLEX_MAX_UNITS:-128}"
         "trainer.device=npu" # 使用 Ascend NPU 训练。
         "data.train_files=$DUPLEX_DATA_DIR" # 双工 SSTable 数据目录。
         "data.val_files=$DUPLEX_VAL_DIR" # 双工验证数据目录。

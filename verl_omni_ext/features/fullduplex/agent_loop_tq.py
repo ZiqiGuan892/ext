@@ -25,7 +25,6 @@
 
 import inspect
 import logging
-import os
 import random
 from typing import Any
 
@@ -45,8 +44,7 @@ from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, AgentLoopWorke
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_attr
 
-# 显式 import 触发 @register("duplex_streaming_agent")；只在
-# DUPLEX_STREAMING_ASSEMBLY=1 时才会被选中，默认行为不变。
+# 显式 import 触发 @register("duplex_streaming_agent")；双工 worker 固定使用该 agent。
 from . import streaming_agent_loop as _streaming_agent_loop  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -297,10 +295,9 @@ class AgentLoopWorkerTQDuplex(AgentLoopWorkerTQBase):
                 sorted(kwargs),
             )
 
-        # 流式逐 unit 拼接：unit input 进 response 区(0)，生成 token 进 response
-        # 区(1)。默认关闭，保持旧 omni_single_turn_agent 行为。
-        if os.environ.get("DUPLEX_STREAMING_ASSEMBLY", "0") == "1":
-            agent_name = "duplex_streaming_agent"
+        # 双工装配固定走流式逐 unit 拼接：unit input 进 response 区(0)，生成
+        # token 进 response 区(1)。
+        agent_name = "duplex_streaming_agent"
 
         with rollout_trace_attr(
             step=trajectory["step"],

@@ -24,6 +24,17 @@ _DUPLEX_PIPELINE_ATTR = "QWEN36_HUANYU_DUPLEX_THINKER_PIPELINE"
 _DUPLEX_STAGES_ATTR = "QWEN36_HUANYU_DUPLEX_THINKER_STAGES"
 
 
+def gdn_cache_dtype_name():
+    """recurrent cache 的 dtype 名，由 GDN decode 实现唯一决定。
+
+    ``MINICPMO_GDN_FP32_REFERENCE=1`` 的纯 torch 参考递推只接受 float32
+    state（``recurrent_gdn_fp32`` 开头即 raise）；置 0 落到原生 CANN 算子，
+    CANN 9.1 的实现只支持 bfloat16。没有第三种选择，所以这不应该是 deploy
+    yaml 里手写的自由字段——两边脱钩时要么 init 期 raise，要么静默走 bf16。
+    """
+    return "float32" if os.environ.get("MINICPMO_GDN_FP32_REFERENCE", "1") == "1" else "bfloat16"
+
+
 @OmniRolloutPipelineBase.register("qwen3_6_huanyu")
 class Qwen36HuanyuRolloutAdapter(DeployProfileMixin, Qwen36WhisperRolloutAdapter):
     """Reuse topology, not Whisper audio code.
@@ -120,6 +131,11 @@ class Qwen36HuanyuRolloutAdapter(DeployProfileMixin, Qwen36WhisperRolloutAdapter
             extras["worker_extension_cls"] = (
                 "verl_omni_ext.models.qwen3_6_huanyu.worker_extension.HuanyuColocateWorkerExtension"
             )
+            # Cache dtype belongs to the decode implementation, not to the
+            # deploy yaml. engine_extras wins over the stage's own field
+            # (stage_config.py: engine_args.update(ds.engine_extras) runs after
+            # asdict), so a stale yaml value cannot override this.
+            extras["mamba_ssm_cache_dtype"] = gdn_cache_dtype_name()
             # Keep generated stage extras and outer CLI kwargs consistent:
             # native deploy precedence may replace the entire additional_config.
             # This adapter belongs to the actor, not the separate GenRM pipeline.

@@ -61,7 +61,6 @@ LOG_PROB_MICRO_BATCH_SIZE_PER_GPU="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-1}"
 # DUPLEX_MAX_SESSIONS 可提高每副本的会话上限，ROLLOUT_MAX_NUM_SEQS 可进一步限制。
 # 32 卡实测为每副本 8，由上面两个 micro-batch 参数各设 4，并限制音频为 128 units。
 ROLLOUT_MAX_NUM_SEQS="${ROLLOUT_MAX_NUM_SEQS:-${DUPLEX_MAX_SESSIONS:-8}}"
-DUPLEX_STREAMING_MAX_UNITS="${DUPLEX_STREAMING_MAX_UNITS:-0}" # 按 B800 的事件窗口结束，正整数可限制冒烟测试长度。
 MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}" # 包含逐 unit 观测及生成 token；参考 b02 上下文预算 8192。
 ROLLOUT_PROMPT_LENGTH="${ROLLOUT_PROMPT_LENGTH:-8192}" # 引擎 prompt 预算，参考 b02 配置。
@@ -77,7 +76,6 @@ NQNA_CONTEXT_RATIO="${NQNA_CONTEXT_RATIO:-0.005}" # context 段占总时长的�
 DUPLEX_MAX_EMPTY_POLLS="${DUPLEX_MAX_EMPTY_POLLS:-60}" # 每次决策前最多空轮询次数；调大容忍更长的尾部静默（收尾竞态窗口）。
 DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-1200}" # 单个样本最多喂多少个 unit，超过即标记 truncated。
 DUPLEX_REPLY_META_BUILDER="${DUPLEX_REPLY_META_BUILDER:-duplex_audio}" # reply_meta 轮切分构建器注册名（rollout/reply_meta.py），未知名启动即报。
-
 
 ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-false}" # 默认将 Actor 参数保留在 NPU。
 ACTOR_OPTIMIZER_OFFLOAD="${ACTOR_OPTIMIZER_OFFLOAD:-true}"
@@ -130,12 +128,6 @@ done
 # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
 # Resolve the same vllm-omni checkout for the driver and every Ray worker.
 VLLM_OMNI_ROOT=$("$PYTHON_BIN" "$PROJECT_ROOT/verl_omni_ext/models/qwen3_6_huanyu/runtime_imports.py" --print-root)
-B800_INPUT_TRANSPORT="${B800_INPUT_TRANSPORT:-file}"
-case "$B800_INPUT_TRANSPORT" in
-    file) HUANYU_ENGINE_EMBED_CACHE_DIR="${HUANYU_ENGINE_EMBED_CACHE_DIR:-$HUANYU_RUN_DIR/engine_audio_cache}" ;;
-    tq) HUANYU_ENGINE_EMBED_CACHE_DIR="" ;;
-    *) echo "FATAL: B800_INPUT_TRANSPORT must be file or tq, got '$B800_INPUT_TRANSPORT'" >&2; exit 2 ;;
-esac
 RUNTIME_ENV=(
     "PYTHONPATH=$VLLM_OMNI_ROOT:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
     "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
@@ -144,26 +136,23 @@ RUNTIME_ENV=(
     "VERL_OMNI_EXT_PATCH_STRICT=1" # 必要的兼容补丁失效时立即报错。
     "CANN_KNOWLEDGE_BANK_PROCESS_NUM=0" # 关闭 CANN 算子调优知识库：它用 multiprocessing.Manager()（fork）起服务进程，会继承训练 actor 的整堆，每 rank 白占 ~10GB。
     "DUPLEX_MAX_SESSIONS=${DUPLEX_MAX_SESSIONS:-}" # Huanyu duplex 自带部署配置的单副本并发，空值沿用 profile。
-    "DUPLEX_STREAMING_ASSEMBLY=${DUPLEX_STREAMING_ASSEMBLY:-1}" # 1=逐 unit 拼接：unit input(mask=0)+生成 token(mask=1)；需 MAX_RESPONSE_LENGTH>=4096。
-    "DUPLEX_STREAMING_ALLOW_TRUNCATION=${DUPLEX_STREAMING_ALLOW_TRUNCATION:-0}" # 预算不足时是否允许在 unit 边界截断（默认 fail-fast）。
-    "DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES=${DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES:-1}" # unit 输入是否保留 </unit><unit> 帧。
-    "DUPLEX_STREAMING_MAX_UNITS=$DUPLEX_STREAMING_MAX_UNITS" # >0 时只保留前 N 个 unit（长样本/显存排查用，0=不限制）。
-    "DUPLEX_STREAMING_DROP_LISTEN_OUT=${DUPLEX_STREAMING_DROP_LISTEN_OUT:-0}" # 1=训练序列跳过 listen-only 输出（与引擎实际流对齐；2026-11-17 训推不一致根因修复）。
-    "DUPLEX_STREAMING_ENGINE_ORDER=${DUPLEX_STREAMING_ENGINE_ORDER:-0}" # 历史实验开关；exact-stream 与它互斥。
-    "DUPLEX_STREAMING_EXACT_STREAM=${DUPLEX_STREAMING_EXACT_STREAM:-0}" # 1=按引擎真实 token 流重建；需 REAL_STREAM=1 与 engine observation。
+
+
+
+
+
     "VLLM_OMNI_REAL_STREAM=${VLLM_OMNI_REAL_STREAM:-1}" # 1=发布逐请求真实流整数快照，不缓存媒体特征。
     "HUANYU_NATIVE_SDPA_REFERENCE=${HUANYU_NATIVE_SDPA_REFERENCE:-1}" # 1=原生文本注意力读取现有 KV cache 用 SDPA 计算；需 actor text=sdpa、eager、无 CP，不缓存媒体特征。
     "HUANYU_ACTOR_STREAM_SDPA_REFERENCE=${HUANYU_ACTOR_STREAM_SDPA_REFERENCE:-1}" # 1=actor 按真实 prefill/decode 边界和 rollout TP 头分区计算 SDPA；需上述 native SDPA、GDN stream 和 text=sdpa。
     "HUANYU_SDPA_BATCH_TP=${HUANYU_SDPA_BATCH_TP:-1}" # 在 SDPA 的 batch 维并行计算 rollout TP 分片。
-    "DUPLEX_STREAMING_AUDIO_GROUP_UNITS=${DUPLEX_STREAMING_AUDIO_GROUP_UNITS:-1}" # >1 时把连续 N 个 unit 合成一个音频 span，降低 encoder chunk/插入 span 数；1=逐 unit 精确。
+
     "HUANYU_RAW_ROLLOUT_LOGPROBS=${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" # 1=引擎报告原始模型 logprob（不做重复惩罚/温度），仅影响诊断字段，便于与 actor old_log_probs 对齐比较。
     "HUANYU_BULK_EXPERT_LOAD=${HUANYU_BULK_EXPERT_LOAD:-0}" # 1=未量化 Huanyu MoE 整块加载；保留原生 TP 切分，减少逐专家小拷贝。
-    "DUPLEX_STREAMING_OBSERVATION_SOURCE=${DUPLEX_STREAMING_OBSERVATION_SOURCE:-synthetic}" # engine=用引擎 timeline.input_token_ids 的真实逐 unit 观测区（需 group=1）；synthetic=按 unit 帧+音频 span 合成。
-    "B800_INPUT_TRANSPORT=$B800_INPUT_TRANSPORT"
-    "HUANYU_ENGINE_EMBED_CACHE_DIR=$HUANYU_ENGINE_EMBED_CACHE_DIR"
+
+
     "B800_ALIGNMENT_ENCODER_AUDIT=${B800_ALIGNMENT_ENCODER_AUDIT:-0}"
     "B800_SHARE_ROOT=$B800_SHARE_ROOT"
-    "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
+
     "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
     "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
     "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
@@ -191,7 +180,7 @@ RUNTIME_ENV+=(
     "HUANYU_USE_PRECOMPUTE=${HUANYU_USE_PRECOMPUTE:-0}" # 设为 1 时使用 Huanyu 预计算 embedding。
     "HUANYU_EMBED_CACHE_DIR=${HUANYU_EMBED_CACHE_DIR:-}" # 启用缓存时填写与模型、数据匹配的缓存目录。
     "ROLLOUT_CORR_DUMP_DIR=${ROLLOUT_CORR_DUMP_DIR:-}" # 非空时 verl 每步 dump 逐 token 训练/引擎 logprob 及 position_ids（训推一致性定位，输出目录）。
-    "VLLM_OMNI_MROPE_DUMP_DIR=${VLLM_OMNI_MROPE_DUMP_DIR:-}" # 非空时引擎 dump 每次调度实际使用的 mrope 位置（与训练侧 position_ids 对比）。
+
     "MINICPMO_USE_PRECOMPUTE=0" # 禁用不兼容的 Whisper 旧缓存路径。
     "MINICPMO_TUNE_AUDIO=0" # 关闭旧路径的音频解冻开关。
     "MINICPMO_TUNE_VISION=0" # 冻结视觉编码器。
@@ -470,7 +459,6 @@ ARGS+=(
     "reward.reward_model.enable=false"
 )
 
-
 # ===== 15. 算法、训练调度、验证与 checkpoint =====
 ARGS+=(
     "algorithm.adv_estimator=grpo" # 根据同一 prompt 的多条奖励计算组内优势。
@@ -575,15 +563,8 @@ printf '[duplex-train] model=%s data=%s val=%s\n' "$MODEL_PATH" "$B800" "$VAL_FI
 printf '[duplex-train] Q36_CKPT_DIR=%s (exported; forwarded to Ray runtime_env)\n' "$Q36_CKPT_DIR"
 printf '[duplex-train] actor=%sx%s reward=duplex_audio_reward ray=%s run=%s\n' "$NUM_NPUS" "$NNODES" "$RAY_ADDRESS" "$HUANYU_RUN_DIR"
 # 把直接影响「音频 span 数 / host 权重同步峰值」的实际取值写进日志；少一个 export 就能在这里看出来。
-printf '[duplex-train] streaming assembly=%s group_units=%s max_units=%s truncation=%s unit_frames=%s raw_logprobs=%s observation=%s drop_listen=%s\n' \
-    "${DUPLEX_STREAMING_ASSEMBLY:-0}" "${DUPLEX_STREAMING_AUDIO_GROUP_UNITS:-1}" \
-    "${DUPLEX_STREAMING_MAX_UNITS:-0}" "${DUPLEX_STREAMING_ALLOW_TRUNCATION:-0}" \
-    "${DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES:-1}" "${HUANYU_RAW_ROLLOUT_LOGPROBS:-0}" \
-    "${DUPLEX_STREAMING_OBSERVATION_SOURCE:-synthetic}" "${DUPLEX_STREAMING_DROP_LISTEN_OUT:-0}"
-printf '[duplex-train] B800 input transport=%s engine audio cache dir=%s contract=%s bypass_mode=%s\n' \
-    "$B800_INPUT_TRANSPORT" \
-    "${HUANYU_ENGINE_EMBED_CACHE_DIR:-<off>}" "${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-<default>}" \
-    "${ROLLOUT_CORRECTION_BYPASS:-false}"
+printf '[duplex-train] B800 input transport=tq max_units=%s raw_logprobs=%s bypass_mode=%s\n' \
+    "$DUPLEX_MAX_UNITS" "${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" "${ROLLOUT_CORRECTION_BYPASS:-false}"
 printf '[duplex-train] host-memory offload: actor_param=%s actor_optim=%s ref_param=%s offload_policy=%s bucket_mb=%s TE_PARALLEL_COMPILER=%s\n' \
     "$ACTOR_PARAM_OFFLOAD" "$ACTOR_OPTIMIZER_OFFLOAD" "${REF_PARAM_OFFLOAD:-true}" \
     "$ACTOR_OFFLOAD_POLICY" "${UPDATE_WEIGHTS_BUCKET_MB:-1024}" "${TE_PARALLEL_COMPILER:-1}"
@@ -602,9 +583,7 @@ elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
     _cg_events="$(grep -E '^(oom_kill)' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null | tr '\n' ' ')"
 fi
 printf '[duplex-train] cgroup memory: limit=%s current=%s events=%s\n' "$_cg_limit" "$_cg_current" "$_cg_events"
-if [[ "${DUPLEX_STREAMING_ASSEMBLY:-0}" == "1" ]]; then
-    printf '[duplex-train] cgroup memory note: host MemTotal above can exceed the job cgroup limit; the actor SIGKILL at update_weights is judged by the cgroup limit shown here.\n'
-fi
+printf '[duplex-train] cgroup memory note: host MemTotal above can exceed the job cgroup limit; the actor SIGKILL at update_weights is judged by the cgroup limit shown here.\n'
 # 每 10s 采样 host/cgroup 与 RSS 前 5 进程，供下一次 update_weights 崩溃时还原内存曲线。
 # 监控进程以脚本 PID 为父进程，exec 后 PID 不变，python 退出时监控自行结束。
 if [[ "${HOST_MEM_MONITOR:-1}" == "1" ]]; then

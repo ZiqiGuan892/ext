@@ -145,12 +145,6 @@ patch_reward_router()
 from verl_omni_ext.features.fullduplex.trainer import _install_compute_score_metrics_patch
 _install_compute_score_metrics_patch()
 
-if os.environ.get("MINICPMO_HUANYU_ALIGNMENT_CAPTURE_DIR", "").strip():
-    from verl_omni_ext.models.qwen3_6_huanyu.alignment_capture import install_alignment_capture
-
-    install_alignment_capture()
-
-
 # Generation defaults are resolved per server in reward/genrm_verifier.py.
 # Do not add a second global repetition-penalty override here: actor and judge
 # may use different checkpoints and sampling parameters.

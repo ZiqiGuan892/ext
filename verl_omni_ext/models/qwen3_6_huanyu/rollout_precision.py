@@ -34,6 +34,40 @@ def _shared(name):
     return import_module(_SHARED + name)
 
 
+#: vLLM ``MambaDType`` 取值 → torch dtype（gdn cache 的 state 精度）。
+_GDN_CACHE_TORCH_DTYPE = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
+
+
+def gdn_cache_dtype(vllm_config):
+    """本次引擎真正分配给 recurrent cache 的 torch dtype；未知时返回 None。
+
+    ``CacheConfig.mamba_ssm_cache_dtype`` 在 ``VllmConfig.__post_init__`` 里
+    已被 ``Qwen3_5ForConditionalGenerationConfig.verify_and_update_config``
+    把 ``auto`` 解析成 HF config 的 ``mamba_ssm_dtype``；这里仍保留同样的
+    兜底，让校验在解析顺序变化时也成立。拿不到配置不猜——返回 None 让调用方
+    跳过校验，由 decode 期的 dtype 分支兜底。
+    """
+    cache = _get(vllm_config, "cache_config", None)
+    if cache is None:
+        return None
+    name = _get(cache, "mamba_ssm_cache_dtype", None)
+    if not isinstance(name, str):
+        return None
+    model = _get(vllm_config, "model_config", None)
+    if name == "auto":
+        declared = _get(_get(model, "hf_text_config", model), "mamba_ssm_dtype", None)
+        if isinstance(declared, str) and declared in _GDN_CACHE_TORCH_DTYPE:
+            name = declared
+        else:
+            dtype = _get(model, "dtype", None)
+            return dtype if isinstance(dtype, torch.dtype) else None
+    return _GDN_CACHE_TORCH_DTYPE.get(name)
+
+
 def _install_audio(native):
     from .audio_rollout import install_audio_isolation
     from .audio_schema import install_huanyu_audio_schema
@@ -43,7 +77,13 @@ def _install_audio(native):
 
 
 def install_recurrent_fp32():
-    """Keep FP32 cache values, updating only the slots scheduled this step."""
+    """Strict state math for FP32 caches; a non-FP32 cache keeps the native op.
+
+    The dtype fork is the whole contract: an FP32 recurrent cache runs the
+    torch reference above, anything else is handed back to the operator it was
+    called on (the CANN op, or the native fallback the inherited initializer
+    installed). The precision profile pins which one the run is allowed to use.
+    """
     if os.environ.get("MINICPMO_GDN_FP32_REFERENCE", "1") != "1":
         print("[huanyu-precision] component=gdn_decode phase=disabled", flush=True)
         return False
@@ -54,24 +94,36 @@ def install_recurrent_fp32():
     if getattr(original, "_huanyu_fp32_state", False):
         return True
     reference = _shared("gdn_precision").recurrent_gdn_fp32
-    reported = False
+    reported = {}
+    # full profile 承诺训推同精度；deploy yaml 手滑写成 bfloat16 时不能静默
+    # 退回原生 bf16 算子。custom 才是「我知道这是对照实验」的口径。
+    strict = os.environ.get("HUANYU_PRECISION_PROFILE", "custom") == "full"
 
     @wraps(original)
     def recurrent(*args, **kwargs):
-        nonlocal reported
         if not _active.get():
             return original(*args, **kwargs)
         state = kwargs.get("state", args[3] if len(args) > 3 else None)
         if state is None or state.dtype != torch.float32:
-            raise RuntimeError(
-                "Huanyu FP32 GDN requires a float32 recurrent cache; check "
-                "text_config.mamba_ssm_dtype / mamba_ssm_cache_dtype. "
-                "Set MINICPMO_GDN_FP32_REFERENCE=0 only for an explicit legacy comparison."
-            )
+            if strict:
+                raise RuntimeError(
+                    "Huanyu full precision profile requires a float32 recurrent cache; "
+                    f"got state.dtype={getattr(state, 'dtype', None)}. Check "
+                    "text_config.mamba_ssm_dtype / deploy stage mamba_ssm_cache_dtype, "
+                    "or run with HUANYU_PRECISION_PROFILE=custom for a BF16 comparison.")
+            # Not an error: this is the serving / A/B cache dtype. Delegate to
+            # the op we shadowed so the native implementation owns the math.
+            # Never call the raw Ascend op directly — that would bypass the
+            # inherited splitter and its idempotency marker.
+            if "delegated" not in reported:
+                reported["delegated"] = True
+                print(f"[huanyu-precision] component=gdn_decode phase=delegated "
+                      f"cache_dtype={getattr(state, 'dtype', None)} native_op=True", flush=True)
+            return original(*args, **kwargs)
         with torch.autocast(device_type=state.device.type, enabled=False):
             result = reference(*args, **kwargs)
-        if not reported:
-            reported = True
+        if "executed" not in reported:
+            reported["executed"] = True
             print("[huanyu-precision] component=gdn_decode phase=executed "
                   "GDN decode executing FP32; only scheduled cache slots updated", flush=True)
         return result
@@ -138,11 +190,30 @@ def _isolate_vision(native):
     return True
 
 
+def _require_full_profile_cache(vllm_config):
+    """fail-fast：full profile 下引擎必须真的分到 fp32 recurrent cache。
+
+    ``MINICPMO_GDN_FP32_REFERENCE=1`` 只说明参考实现装了；引擎最终用哪个
+    dtype 由 deploy stage 的 ``mamba_ssm_cache_dtype`` 决定。两者脱钩时若不
+    在这里拦住，bf16 会一路跑完只是数字偏，属于静默失败。
+    拿不到配置时跳过（由 decode 期的 dtype 分支兜底），不猜。
+    """
+    if os.environ.get("HUANYU_PRECISION_PROFILE", "custom") != "full":
+        return None
+    dtype = gdn_cache_dtype(vllm_config)
+    if dtype is not None and dtype != torch.float32:
+        raise RuntimeError(
+            f"Huanyu full precision profile requires a float32 GDN recurrent cache, got {dtype}; "
+            "set the stage's mamba_ssm_cache_dtype to float32, or select "
+            "HUANYU_PRECISION_PROFILE=custom for a BF16 comparison.")
+
+
 def configure_huanyu_rollout(native, vllm_config):
     if not is_huanyu_config(vllm_config):
         return False
     if getattr(native, "_huanyu_precision_configured", False):
         return True
+    _require_full_profile_cache(vllm_config)
     if os.environ.get("MINICPMO_NATIVE_VISION_REFERENCE", "0") == "1":
         raise ValueError(
             "MINICPMO_NATIVE_VISION_REFERENCE uses Whisper's HF SDPA/FSDP vision "
@@ -169,8 +240,6 @@ def configure_huanyu_rollout(native, vllm_config):
     if os.environ.get("HUANYU_NATIVE_SDPA_REFERENCE", "0") == "1":
         _shared("native_sdpa_precision").install_rollout(native)
     if os.environ.get("HUANYU_DUPLEX_ACTOR_IMAGE_PROCESSOR", "0") == "1":
-        if os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip():
-            raise ValueError("Actor pixel preprocessing requires engine feature caching to be disabled")
         from .duplex_vision_pixels import install
         install(native, vllm_config.model_config.model)
     vision = _isolate_vision(native)
@@ -187,6 +256,18 @@ def configure_huanyu_rollout(native, vllm_config):
         from .prompt_embedding_probe import attach_model_probe
 
         attach_model_probe(native, vllm_config)
+    # duplex wire 通道：声明客户端消费的非 tensor payload，runner 据此放行
+    # pooler payload（单 stage 请求默认被 omni_final_stage_id=0 丢弃）。
+    if getattr(native, "model_stage", None) == "llm":
+        native.omni_client_multimodal_output_keys = (
+            "duplex_prompt_token_ids",
+            "duplex_token_offset",
+            "duplex_real_stream_token_ids",
+            "scheme01_unit_index",
+            "scheme01_previous_token_id",
+            "scheme01_unit_input_ids",
+            "scheme01_embedding_shape",
+        )
     native._huanyu_precision_configured = True
     print(f"[huanyu-precision] rollout installed: gdn_fp32={fp32} isolated_vision={vision} "
           f"isolated_audio={audio}; native Huanyu audio retained", flush=True)

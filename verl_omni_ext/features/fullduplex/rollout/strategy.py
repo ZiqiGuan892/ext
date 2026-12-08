@@ -636,7 +636,7 @@ class DuplexStrategy(ARStrategy):
         b800 = scheme01_audio.uses_share_audio(duplex_meta)
         context_prefill = duplex_meta.get("scheme01_context_prefill") is True
         if context_prefill:
-            if b800 or scheme01_audio.input_transport() != "tq":
+            if b800:
                 raise ValueError("B800 context prefill requires the vllm-omni native frontend and TQ")
             if input_sample_rate_hz != scheme01_audio.SAMPLE_RATE or duplex.unit_ms != scheme01_audio.UNIT_MS:
                 raise ValueError("B800 context prefill expects the native 16 kHz / 960 ms grid")
@@ -663,7 +663,7 @@ class DuplexStrategy(ARStrategy):
             instructions = duplex_meta["instructions"]
             initial_user_text = None
             runtime_config["scheme01_input_schema"] = scheme01_audio.INPUT_SCHEMA
-            runtime_config["scheme01_input_transport"] = scheme01_audio.input_transport()
+            runtime_config["scheme01_input_transport"] = "tq"
             model_cfg = self.server.model_config
             checkpoint = getattr(model_cfg, "local_path", None) or getattr(model_cfg, "path", None)
             if not checkpoint:
@@ -864,17 +864,13 @@ class DuplexStrategy(ARStrategy):
             context_token_limit=self._duplex_context_token_limit(),
             stage0_max_tokens=self.server.config.duplex.stage0_max_tokens,
         )
-        max_units = self.server.config.duplex.max_units
+        # max_units 唯一真源是 config.duplex.max_units；0 归一化为 None（不设上限），
+        # 否则 driver.feed_unit 的 ``len(timeline) >= 0`` 会一个 unit 都不喂。
+        max_units = int(self.server.config.duplex.max_units or 0) or None
         response_length = self._duplex_response_length()
         # 预算截断标志挂在 driver 上：喂流循环里停喂时可能刚好等于预算（没有溢出
         # token 可裁），process_output 单看长度差会漏报。
         driver.response_length_capped = False
-        # Cap generation as well as training assembly. Otherwise the engine
-        # consumes the entire recording even when only its first units train,
-        # potentially overflowing the resumable request's context allocation.
-        streaming_limit = int(os.environ.get("DUPLEX_STREAMING_MAX_UNITS", "0") or 0)
-        if os.environ.get("DUPLEX_STREAMING_ASSEMBLY", "0") == "1" and streaming_limit > 0:
-            max_units = min(max_units, streaming_limit) if max_units > 0 else streaming_limit
         try:
             if (runtime_config or {}).get("scheme01_input_transport") == "tq":
                 server = self.server
@@ -939,7 +935,7 @@ class DuplexStrategy(ARStrategy):
                 )
                 logger.log(
                     log_level,
-                    "[%s] continuous stream truncated (units=%d, tokens=%d, max_units=%d, response_length=%s, "
+                    "[%s] continuous stream truncated (units=%d, tokens=%d, max_units=%s, response_length=%s, "
                     "context_truncated=%s, context_token_limit=%s, prefill_context=%d)",
                     request_id,
                     len(driver.timeline),

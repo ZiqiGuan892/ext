@@ -42,8 +42,6 @@ f32le unit 喂 :meth:`feed_unit`、持续抽 stage-0 token 流与最终语音波
 
 import asyncio
 import inspect
-import json
-import os
 import time
 import base64
 import logging
@@ -141,25 +139,10 @@ _UNIT_FRAME_TOKENS = 4
 # unit 至多 +50ms。
 _PROBE_POLL_TIMEOUT_S = 0.05
 
-# 引擎输入快照磁盘 cache 的子目录（写侧 = vllm_omni_worker_patch 的
-# ``_DUPLEX_SNAPSHOT_SUBDIR``，同根 ``HUANYU_ENGINE_EMBED_CACHE_DIR``）。
-_SNAPSHOT_CACHE_SUBDIR = "duplex_input_snapshots"
-# close 后最后一个 append 的 prefill 常晚 0.3-1s 落盘（收尾竞态）。短轮询捕获
-# 在途快照，把「已处理但文件晚到」的 unit 也算进观测；真正未处理的 append 不会
-# 出现，仍由装配侧收口裁剪。
-_SNAPSHOT_WAIT_S = 2.0
-_SNAPSHOT_POLL_S = 0.2
+# 引擎逐 unit 观测的 TQ 收口轮询（b800_take_inputs 等待 worker 发布 receipt）。
+_TQ_WAIT_S = 2.0
+_TQ_POLL_S = 0.2
 _B800_RECEIPT_WAIT_S = 30.0
-
-
-def _snapshot_cache_root() -> str:
-    """快照 cache 根目录；空字符串表示未启用。"""
-    try:
-        from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-        return engine_cache.cache_dir()
-    except Exception:  # noqa: BLE001 - 读侧旁路，缺依赖时按 env 兜底
-        return os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
 
 
 def _strip_reinjected_terminator(content: list[int]) -> list[int]:
@@ -370,8 +353,6 @@ class DuplexSessionDriver:
         self._fence = fence or DuplexFence(self.session_id)
         self._runtime_config = dict(runtime_config) if runtime_config else None
         self._context_prefill = (self._runtime_config or {}).get("scheme01_context_prefill") is True
-        if self._context_prefill and self._runtime_config.get("scheme01_input_transport") != "tq":
-            raise ValueError("vllm-omni context prefill requires B800_INPUT_TRANSPORT=tq")
         self._context_prompt_length = 0
         self._session_config = dict(session_config) if session_config else None
         self._capabilities = dict(capabilities) if capabilities else dict(_DUPLEX_CAPABILITIES)
@@ -822,8 +803,8 @@ class DuplexSessionDriver:
         # unit>0 且 offset=0：引擎会重复发布旧 prompt 快照（snapshot_seq 增长但
         # 长度不变），继续等待只会空耗 60×2s 的预算后才退化为 pending。直接按
         # pending 交给真实流回填，避免每个 unit 白等 120 秒。
-        # synthetic 观测模式下装配完全不读引擎观测：等待快照纯属浪费，全部短路。
-        if scheme01_unit is not None or os.environ.get("DUPLEX_STREAMING_OBSERVATION_SOURCE", "synthetic").strip().lower() == "synthetic":
+        # scheme01/TQ 走 buffer 逐 unit 回执，装配不读引擎快照：等待纯属浪费，直接短路。
+        if scheme01_unit is not None:
             snapshot_arrived = False
         elif len(self._timeline) > 0 and (self._input_token_offset or 0) == 0:
             snapshot_arrived = False
@@ -1386,56 +1367,6 @@ class DuplexSessionDriver:
         else:
             self._has_log_probs = False
 
-    # ------------------------------------------------------------------
-    # 引擎输入快照磁盘 cache（观测回填）
-    # ------------------------------------------------------------------
-
-    def _snapshot_cache_dir(self) -> Optional[str]:
-        root = _snapshot_cache_root()
-        if not root or not self._stage0_request_id:
-            return None
-        return os.path.join(root, _SNAPSHOT_CACHE_SUBDIR)
-
-    def _load_snapshot_token_ids(self) -> list[list[int]]:
-        """按 seq 顺序读回本请求的全部快照（写侧 = worker duplex_preprocess）。
-
-        文件名 = ``{request_id}.{seq:08d}.json``。``request_id`` 含 session_id
-        的 base64，跨会话不冲突；读不到（cache 未开 / 写侧没生效）返回空表。
-        """
-        directory = self._snapshot_cache_dir()
-        if directory is None:
-            return []
-        prefix = f"{self._stage0_request_id}."
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            return []
-        entries: list[tuple[int, str]] = []
-        for name in names:
-            if not (name.startswith(prefix) and name.endswith(".json")):
-                continue
-            try:
-                seq = int(name[len(prefix) : -len(".json")])
-            except ValueError:
-                continue
-            entries.append((seq, name))
-        entries.sort(key=lambda item: item[0])
-        snapshots: list[list[int]] = []
-        for _, name in entries:
-            try:
-                with open(os.path.join(directory, name), encoding="utf-8") as handle:
-                    payload = json.load(handle)
-            except (OSError, ValueError):
-                continue
-            tokens = payload.get("token_ids") if isinstance(payload, dict) else None
-            if not isinstance(tokens, list) or not tokens:
-                continue
-            try:
-                snapshots.append([int(token) for token in tokens])
-            except (TypeError, ValueError):
-                continue
-        return snapshots
-
     @staticmethod
     def _set_scheme01_observation(row, unit):
         if not isinstance(unit, dict) or unit.get("unit_index") != row.unit_idx:
@@ -1449,10 +1380,8 @@ class DuplexSessionDriver:
 
     async def collect_scheme01_inputs(self):
         """Keep the native session open until its completed timeline has all worker receipts."""
-        if (self._runtime_config or {}).get("scheme01_input_transport") == "tq":
-            await self.take_scheme01_inputs(wait_s=_B800_RECEIPT_WAIT_S)
-        else:
-            await asyncio.to_thread(self._load_scheme01_observations, wait_s=_B800_RECEIPT_WAIT_S)
+        # B800 统一走 TQ 内存传输（b800_take_inputs RPC）；无 file 落盘模式。
+        await self.take_scheme01_inputs(wait_s=_B800_RECEIPT_WAIT_S)
 
     async def collect_context_inputs(self):
         """Transfer vllm-omni's actual scheduled prefill and logprob records before closing its session."""
@@ -1503,7 +1432,7 @@ class DuplexSessionDriver:
             if remaining <= 0:
                 raise ValueError(f"Incomplete B800 transfer for {self.session_id}: "
                                  f"first missing unit={available}; got {available}, expected {count}")
-            await asyncio.sleep(min(remaining, _SNAPSHOT_POLL_S))
+            await asyncio.sleep(min(remaining, _TQ_POLL_S))
         units = bundle["units"]
         shape, data = bundle["shape"], bundle["bf16"]
         if (not isinstance(units, list) or not count or len(units) != count
@@ -1516,295 +1445,6 @@ class DuplexSessionDriver:
         self.scheme01_audio_bundle = {"session_id": self.session_id, "shape": list(shape), "bf16": data}
         self._snapshot_backfilled = True
 
-    def _load_scheme01_observations(self, *, wait_s=None):
-        from ..scheme01_audio import snapshot_path
-
-        if self._snapshot_backfilled or not self._timeline:
-            return
-        if (self._runtime_config or {}).get("scheme01_input_transport") == "tq":
-            raise RuntimeError(f"B800 session {self.session_id}: Stage 0 inputs were not collected before close")
-        root = _snapshot_cache_root()
-        if not root:
-            raise RuntimeError("B800 requires HUANYU_ENGINE_EMBED_CACHE_DIR shared by rollout and actor")
-        deadline = time.monotonic() + (_SNAPSHOT_WAIT_S if wait_s is None else wait_s)
-        for row in self._timeline:
-            path = snapshot_path(root, self.session_id, row.unit_idx)
-            while True:
-                try:
-                    with path.open(encoding="utf-8") as handle:
-                        payload = json.load(handle)
-                    break
-                except FileNotFoundError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"Missing B800 worker observation {path}; session={self.session_id}, "
-                                           f"first missing unit={row.unit_idx}, expected {len(self._timeline)} units")
-                    time.sleep(_SNAPSHOT_POLL_S)
-            unit = payload.get("scheme01_unit")
-            if payload.get("session_id") != self.session_id or not isinstance(unit, dict) or unit.get("unit_index") != row.unit_idx:
-                raise ValueError(f"Wrong B800 worker observation in {path}")
-            ids = unit.get("input_ids")
-            if not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids):
-                raise ValueError(f"B800 worker returned invalid input IDs for unit {row.unit_idx}")
-            row.scheme01_unit = unit
-            row.input_token_ids = list(ids)
-            row.snapshot_pending = False
-        self._snapshot_backfilled = True
-
-    def _split_unit_observations(self, content: list[int]) -> list[list[int]]:
-        """把一段增量切成逐 unit 观测。
-
-        一个 append 通常只建一个 unit，但 ``final`` 冲刷 / 音频缓冲会让一次
-        append 建出多个 unit 帧。帧起点 = ``<unit>`` 连同它前面的
-        ``[终止符]</unit>`` 前缀（walker 认可的三种合法开头）；终止符是上一
-        unit 的采样 stop token，引擎把它重注入到下一 unit 头部，必须归下一段
-        而不是上一段。``<unit>`` 后必须紧跟 ``<|audio_start|>``（system prompt
-        文本里的字面 ``<unit>`` 因此不会被误判）。首个帧之前的内容并回首段。
-        """
-        unit_id = self._reinject_token_ids.get("unit_token_id")
-        audio_start = self._reinject_token_ids.get("audio_start_token_id")
-        unit_end = self._reinject_token_ids.get("unit_end_token_id")
-        if not isinstance(unit_id, int) or unit_id < 0:
-            return [list(content)] if content else []
-        starts: list[int] = []
-        for index, token in enumerate(content):
-            if token != unit_id:
-                continue
-            following = content[index + 1] if index + 1 < len(content) else None
-            if isinstance(audio_start, int) and audio_start >= 0 and following != audio_start:
-                continue
-            start = index
-            if isinstance(unit_end, int) and unit_end >= 0 and index >= 1 and content[index - 1] == unit_end:
-                start = index - 1
-                if index >= 2 and content[index - 2] in self._unit_terminal_token_ids:
-                    start = index - 2
-            starts.append(start)
-        if not starts:
-            return [list(content)] if content else []
-        starts = sorted(set(starts))
-        segments: list[list[int]] = []
-        for index, start in enumerate(starts):
-            end = starts[index + 1] if index + 1 < len(starts) else len(content)
-            segments.append(list(content[start:end]))
-        if starts[0] > 0:
-            segments[0] = list(content[: starts[0]]) + segments[0]
-        return segments
-
-    def _unit_observations_from_snapshots(self, snapshots: list[list[int]]) -> list[list[int]]:
-        """每份快照还原成该 append 的真实输入 span（后缀差分，**含 pad**）。
-
-        新引擎口径（2026-11-30 快照实测）：快照 = ``[</unit>] * pad + chunk``
-        （prompt 相对布局，总长 = 调度器累计预算 prompt_len）。调度器每个
-        append 调度的 span = ``[prompt_len_prev, prompt_len)``，其头部的 pad
-        ``</unit>`` **是真实输入**——``duplex_preprocess`` 把 pad 前置到
-        chunk 前填满预算，runner 对整个 span forward。预算每 unit 比 chunk
-        多 +1（后期 +6~9），因此本 append 的真实输入 =
-        ``snapshot[k][len(snapshot[k-1]):]``（纯后缀差分 = span pads + chunk）。
-
-        **不能剥头部 ``</unit>`` run**：那不是惰性 padding 而是喂给模型的
-        token——剥掉会让训练序列每 unit 丢 1~9 个真实输入，位置漂移 +
-        unit 边界错位（2026-11-30 实测 pearson 卡 0.86 的根因）。首快照 =
-        context + unit0（预算与 chunk 齐、无 pad），整段保留供装配侧剥
-        context 并对齐引擎 prefix。
-        """
-        observations: list[list[int]] = []
-        previous: Optional[list[int]] = None
-        for index, snapshot in enumerate(snapshots):
-            if previous is None:
-                # 首快照不切分：context 文本里可能有字面 <unit> token。
-                observations.append(list(snapshot))
-            else:
-                if len(snapshot) >= len(previous):
-                    delta = list(snapshot[len(previous) :])
-                else:
-                    common = 0
-                    limit = min(len(previous), len(snapshot))
-                    while common < limit and snapshot[common] == previous[common]:
-                        common += 1
-                    delta = list(snapshot[common:])
-                    logger.warning(
-                        "[%s] snapshot seq index %d shrank (prev=%d cur=%d common=%d); "
-                        "using the tail after the common prefix",
-                        self.session_id,
-                        index,
-                        len(previous),
-                        len(snapshot),
-                        common,
-                    )
-                observations.extend(self._split_unit_observations(delta))
-            previous = snapshot
-        return observations
-
-    def _synthesize_stream_from_observations(self, aligned: list[Optional[list[int]]]) -> list[int]:
-        """用观测 + timeline 生成 token 交错合成引擎流骨架。
-
-        新引擎的 mm_output / 标准 prompt 字段都拿不到真实流（前者协议层关死、
-        后者是 ``[<unit>]*budget`` 占位预留），而 exact-stream 装配需要
-        ``[槽位 run][生成 run]`` 交替的骨架。真实流的语义就是「每 unit 先
-        prefill 输入槽、再 decode 生成 token」，观测（输入槽数）+ timeline
-        （逐 unit 生成 token）已经完整表达这个顺序，因此可以逐位重建：
-
-        ``[<unit>] * engine_prefix + Σ_k ([<unit>] * len(obs_k) + gen_k)``
-
-        ``engine_prefix`` = 首份快照里第一个 ``<unit><|audio_start|>`` 帧的
-        位置（引擎 session context 长度，含固定的 2 个 ``</unit>``）。生成侧
-        按 walker 同口径跳过 listen/chunk_eos/turn_eos（引擎把它们重注入为
-        下一 unit 的输入槽，不作为生成 token 入流）。
-
-        只在「引擎真实流缺失 + 无 prior-unit 预填 + 每行都有观测」时合成；
-        任何条件不满足返回空表，让装配侧按原语义 fail-fast。
-        """
-        if self._real_stream_token_ids or self._prior_unit_count() > 0:
-            return []
-        # 尾部 None 合法（收尾竞态）：只合成已覆盖前缀，遇到第一个 None 停止。
-        if not aligned or not aligned[0]:
-            return []
-        unit_id = self._reinject_token_ids.get("unit_token_id")
-        audio_start = self._reinject_token_ids.get("audio_start_token_id")
-        if not isinstance(unit_id, int) or unit_id < 0:
-            return []
-        first = aligned[0]
-        prefix = None
-        for index in range(len(first) - 1):
-            if first[index] != unit_id:
-                continue
-            if isinstance(audio_start, int) and audio_start >= 0 and first[index + 1] != audio_start:
-                continue
-            prefix = index
-            break
-        if prefix is None or prefix <= 0:
-            return []
-        skip_ids = {
-            value
-            for value in (
-                self._reinject_token_ids.get("listen_token_id"),
-                self._reinject_token_ids.get("chunk_eos_token_id"),
-                self._reinject_token_ids.get("turn_eos_token_id"),
-            )
-            if isinstance(value, int) and value >= 0
-        }
-
-        def _has_unit_frame(tokens: list[int]) -> bool:
-            for index in range(len(tokens) - 1):
-                if tokens[index] != unit_id:
-                    continue
-                if isinstance(audio_start, int) and audio_start >= 0 and tokens[index + 1] != audio_start:
-                    continue
-                return True
-            return False
-
-        stream: list[int] = [unit_id] * prefix
-        covered = 0
-        for index, (row, observation) in enumerate(zip(self._timeline, aligned)):
-            if not observation:
-                # 尾部收尾竞态：最后若干行没有快照（引擎侧 prefill 被 abort）。
-                # 只合成已覆盖前缀，装配侧按「引擎流覆盖数」裁掉未覆盖尾行。
-                break
-            content = list(observation)
-            if index == 0:
-                # 首行观测是整段 prompt（引擎 context + unit 0 帧）：剥到帧起点。
-                if len(content) < prefix or content[prefix] != unit_id:
-                    return []
-                content = content[prefix:]
-            # 行内必须含真实 unit 帧（行>0 允许 [终止符]</unit> 前缀）。
-            if not content or not _has_unit_frame(content):
-                return []
-            stream.extend([unit_id] * len(content))
-            stream.extend(int(token) for token in row.token_ids if int(token) not in skip_ids)
-            covered += 1
-        if covered <= 0:
-            return []
-        return stream
-
-    def _backfill_observations_from_snapshot_cache(self) -> None:
-        """用共享盘快照回填 pending 行的 ``input_token_ids``。
-
-        写侧每个 append 落一份累计快照；这里 diff 出逐 unit 观测后按**尾部对齐**
-        回填（prior-unit 预填的额外快照在序列前部，被丢弃；行数多于观测数时前
-        部行保持 pending）。只填 pending / 空观测的行，不覆盖实时通道已落账的
-        切片。
-        """
-        if self._snapshot_backfilled:
-            return
-        snapshots = self._load_snapshot_token_ids()
-        if self._closed and self._timeline and len(snapshots) < len(self._timeline):
-            # 收尾竞态：driver 关会话时最后一个 append 的 prefill 可能还在途，
-            # 文件晚 0.3-1s 才落盘（实测 seq 60 比 listdir 晚 0.4s）。短轮询
-            # 捕获它——多一个 unit 的真实音频观测，尾部生成 token 的上下文就
-            # 不再缺这一段。连续 3 次无新增即认为剩余 append 真未处理。
-            deadline = time.monotonic() + _SNAPSHOT_WAIT_S
-            last_count = len(snapshots)
-            stable = 0
-            while time.monotonic() < deadline:
-                time.sleep(_SNAPSHOT_POLL_S)
-                snapshots = self._load_snapshot_token_ids()
-                if len(snapshots) > last_count:
-                    last_count = len(snapshots)
-                    stable = 0
-                else:
-                    stable += 1
-                    if stable >= 3:
-                        break
-        if not snapshots or not self._timeline:
-            # 不置位：``result()`` 可能在 close 之前被调用（写侧还没收尾），允许
-            # 之后的调用重试；cache 真没开时每次调用只是一次空目录 list。
-            logger.warning(
-                "[%s] snapshot cache empty (request=%s dir=%s); observations stay pending",
-                self.session_id,
-                self._stage0_request_id,
-                self._snapshot_cache_dir(),
-            )
-            return
-        self._snapshot_backfilled = True
-        observations = self._unit_observations_from_snapshots(snapshots)
-        rows = self._timeline
-        count = len(rows)
-        # 对齐：prior-unit 预填的快照在序列前部（每条 append 一个 unit），先丢掉；
-        # 剩下的按 append 顺序与 live 行一一对应（**头部对齐**）。缺快照只可能
-        # 出现在尾部（收尾竞态：driver 等最后一个决策超时后关会话，引擎侧该
-        # unit 的 prefill 被 abort，永远不会有快照），所以尾部行留 pending，
-        # 由装配侧的收口裁剪处理——绝不能尾部对齐（会把整段观测错位一行）。
-        prior = self._prior_unit_count()
-        live_observations = observations[prior:] if prior > 0 else observations
-        if len(live_observations) >= count:
-            aligned: list[Optional[list[int]]] = list(live_observations[:count])
-        else:
-            aligned = list(live_observations) + [None] * (count - len(live_observations))
-        filled = 0
-        for row, observation in zip(rows, aligned):
-            if not observation:
-                continue
-            if not (row.snapshot_pending or not row.input_token_ids):
-                continue
-            row.input_token_ids = list(observation)
-            row.snapshot_pending = False
-            filled += 1
-        # 真实流缺失时用观测 + 生成 token 合成骨架（引擎真实流优先，绝不覆盖）。
-        synthesized = self._synthesize_stream_from_observations(aligned)
-        if synthesized:
-            self._real_stream_token_ids = synthesized
-            logger.warning(
-                "[%s] synthesized engine stream from snapshot observations: tokens=%d "
-                "units=%d/%d (real stream absent; exact-stream skeleton rebuilt from slots+generated)",
-                self.session_id,
-                len(synthesized),
-                sum(1 for observation in aligned if observation),
-                count,
-            )
-        # 探针：两侧 request_id 是否同一 id 空间（worker 侧同字段有 [duplex-snapshot] 行）。
-        logger.warning(
-            "[%s] snapshot cache backfill: request=%s snapshots=%d observations=%d units=%d "
-            "filled=%d still_pending=%d first_obs=%d last_obs=%d stream=%d",
-            self.session_id,
-            self._stage0_request_id,
-            len(snapshots),
-            len(observations),
-            count,
-            filled,
-            sum(1 for row in rows if row.snapshot_pending),
-            len(aligned[0] or []) if aligned else 0,
-            len(aligned[-1] or []) if aligned else 0,
-            len(self._real_stream_token_ids),
-        )
 
     # ------------------------------------------------------------------
     # 结果
@@ -1814,14 +1454,18 @@ class DuplexSessionDriver:
         """返回累积的会话结果。"""
         if not self._closed:
             logger.warning("[%s] result() called before close()", self.session_id)
-        # B800 normally collects while the native session is open.
+        # B800 normally collects while the native session is open（TQ: b800_take_inputs
+        # 已把逐 unit receipt/embedding 拉进 _timeline/scheme01_audio_bundle）；NQNA 的
+        # 观测已由 live 真实流（duplex_preprocess 的 duplex_prompt_token_ids）逐 unit
+        # 落进 timeline，无盘回填。
         if (self._runtime_config or {}).get("scheme01_input_schema") == "huanyu_scheme01_input_v1":
-            self._load_scheme01_observations()
-        else:
-            self._backfill_observations_from_snapshot_cache()
-        # unit 节奏账本：``pending`` 是快照未落账、退回真实流回填的行数；
+            if not self._snapshot_backfilled:
+                raise RuntimeError(
+                    f"B800 session {self.session_id}: Stage 0 inputs were not collected before close"
+                )
+        # unit 节奏账本：``pending`` 是真实流未落账、退回装配侧流回填的行数；
         # ``obs_per_unit`` 是本会话每行观测长度。两者配合装配侧的
-        # ``stream diagnosis`` 可区分对账失败成因（快照滞后 / 输入预算 / 停调度）。
+        # ``stream diagnosis`` 可区分对账失败成因（流滞后 / 输入预算 / 停调度）。
         obs_lens = [len(getattr(row, "input_token_ids", None) or []) for row in self._timeline]
         pending = sum(1 for row in self._timeline if getattr(row, "snapshot_pending", False))
         logger.info(

@@ -135,17 +135,12 @@ class Qwen36HuanyuThinkerAdapter(OmniModelBase):
         train_encoder, train_projector = resolve_audio_train_components(model_config)
         if os.environ.get("MINICPMO_USE_PRECOMPUTE", "0") == "1":
             raise ValueError("Set MINICPMO_USE_PRECOMPUTE=0 for Huanyu: Whisper caches are not compatible; use online encoding")
-        engine_cache_dir = os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
-        b800_tq = os.environ.get("B800_INPUT_TRANSPORT") == "tq"
-        if b800_tq and not freeze_audio:
-            raise ValueError("B800 TQ sends projected audio embeddings and requires a frozen audio encoder and projector")
-        use_cache = b800_tq or bool(engine_cache_dir) or os.environ.get("HUANYU_USE_PRECOMPUTE", "0") == "1"
+        # 缓存 embedding forward 触发信号：b800/context 由 HUANYU_USE_PRECOMPUTE=1
+        # （投影 embedding 经 TQ per-sample 供入，无盘缓存）；``validate_audio_mode``
+        # 已强制 frozen audio（scheme01 经投影 audio embedding 必需冻结 encoder/
+        # projector）。NQNA/plain 在线编码，不进缓存 forward。
+        use_cache = os.environ.get("HUANYU_USE_PRECOMPUTE", "0") == "1"
         if use_cache:
-            if not b800_tq and not engine_cache_dir and not os.environ.get("HUANYU_EMBED_CACHE_DIR"):
-                raise ValueError(
-                    "Huanyu cached forward requires HUANYU_EMBED_CACHE_DIR "
-                    "or HUANYU_ENGINE_EMBED_CACHE_DIR"
-                )
             if os.environ.get("MINICPMO_TUNE_VISION", "0") == "1":
                 raise ValueError("Huanyu cached forward requires frozen vision and audio")
             vision_config = _value(module.config, "vision_config")

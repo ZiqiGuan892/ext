@@ -84,7 +84,7 @@ def test_scheduled_preprocess_uses_actual_runner_tensor_without_disk(modules, tm
         if kwargs["duplex_token_offset"] >= kwargs["duplex_prompt_len"]:
             return None
         return ids, embeds, {"duplex": {"prefill_success": True, "duplex_prompt_token_ids": [0, *ids.tolist()]}}
-    pre = worker._patch_50_duplex_input_snapshot(native)
+    pre = worker._patch_50_duplex_tq_transfer(native)
     for offset in (1, 4):
         pre(model, torch.zeros_like(ids), request_id="req-e", duplex=duplex, duplex_token_offset=offset, duplex_prompt_len=4)
     packet = buf.b800_take_context_inputs(None, "e", 1, 0)

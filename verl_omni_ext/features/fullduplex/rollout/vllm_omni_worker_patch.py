@@ -23,11 +23,9 @@
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 import os
 from contextvars import ContextVar
-from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -324,73 +322,13 @@ def _wrap_forward_45(original):
     return forward
 
 
-_ENGINE_CACHE_REPORTED: set[str] = set()
-# duplex 输入快照落盘子目录（与逐 unit embedding cache 同根、不同子目录，避免
-# 与 sha256 内容寻址的 ``xx/xxxx.pt`` 分片混在一起）。
-_DUPLEX_SNAPSHOT_SUBDIR = "duplex_input_snapshots"
 _DUPLEX_SNAPSHOT_REPORTED: set[str] = set()
-# 一次性诊断：dump 双工行原始分布 top-k（env 门控）。
-_DUPLEX_LOGIT_DUMP_ENV = "HUANYU_DUPLEX_LOGIT_DUMP_DIR"
-_DUPLEX_LOGIT_DUMP_MAX_ROWS = 2000
 
 
 def _report_duplex_snapshot_once(tag: str, message: str) -> None:
     if tag in _DUPLEX_SNAPSHOT_REPORTED:
         return
     _DUPLEX_SNAPSHOT_REPORTED.add(tag)
-    logger.warning(message)
-    print(message, flush=True)
-
-
-def _dump_duplex_row_distribution(self, row_idx: int, emitted: int, row_lprobs) -> None:
-    """诊断（env 门控，默认关）：dump 双工 decode 行的**原始**分布。
-
-    用于判定引擎报告 logprob 的口径：若发出 token（如 unit 头的 speak）在
-    原始分布里排在 top5 之外、logprob 很低，而上报值却接近 0，说明报告被
-    gate 重归一化；若原始分布本来就偏向它，则差异在训练侧上下文。
-    """
-    directory = os.environ.get(_DUPLEX_LOGIT_DUMP_ENV, "").strip()
-    if not directory:
-        return
-    tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
-    if callable(tp0):
-        try:
-            if not tp0():
-                return
-        except Exception:  # noqa: BLE001
-            pass
-    counter = int(getattr(self, "_duplex_logit_dump_count", 0))
-    if counter >= _DUPLEX_LOGIT_DUMP_MAX_ROWS:
-        return
-    self._duplex_logit_dump_count = counter + 1
-    try:
-        top_lp, top_ids = torch.topk(row_lprobs, k=5, dim=-1)
-        payload = {
-            "pid": os.getpid(),
-            "seq_no": counter,
-            "row_idx": int(row_idx),
-            "emitted": int(emitted),
-            "emitted_raw_logprob": float(row_lprobs[int(emitted)].item()),
-            "top5": [
-                [int(t), round(float(v), 4)]
-                for t, v in zip(top_ids.reshape(-1).tolist(), top_lp.reshape(-1).tolist())
-            ],
-        }
-        os.makedirs(directory, exist_ok=True)
-        path = os.path.join(directory, "duplex_logit_dump_%d.jsonl" % os.getpid())
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
-    except Exception as exc:  # noqa: BLE001 - 诊断 dump 永不打断推理
-        _report_duplex_snapshot_once(
-            "logit_dump_error",
-            f"[duplex-logit-dump] failed: {type(exc).__name__}: {exc}",
-        )
-
-
-def _report_engine_cache_once(tag: str, message: str) -> None:
-    if tag in _ENGINE_CACHE_REPORTED:
-        return
-    _ENGINE_CACHE_REPORTED.add(tag)
     logger.warning(message)
     print(message, flush=True)
 
@@ -407,207 +345,6 @@ def _engine_cache_runtime_config(args, kwargs) -> dict:
     if runtime_config is None and len(args) >= 3:
         runtime_config = args[2]
     return runtime_config if isinstance(runtime_config, dict) else {}
-
-
-def _write_engine_unit_embeddings(self, state, result, start_index: int) -> None:
-    from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-    root = engine_cache.cache_dir()
-    if not root or state is None or not isinstance(result, dict) or not result.get("success"):
-        return
-    waveform_sha = getattr(state, "_duplex_waveform_sha256", None)
-    if not isinstance(waveform_sha, str) or not waveform_sha:
-        _report_engine_cache_once(
-            "waveform_hash_missing",
-            "[huanyu-engine-cache] dataset audio sha256 missing on session state; per-unit cache "
-            "disabled. Check that duplex_meta.audio_fingerprint.sha256 reaches runtime_config.",
-        )
-        return
-    token_ids = list(result.get("input_token_ids") or [])
-    embeds = result.get("inputs_embeds")
-    if not token_ids or embeds is None:
-        return
-    append = scheme01_worker.CURRENT_APPEND.get()
-    if append is not None:
-        if int(state.audio_chunk_idx) > start_index:
-            # finish() verified the suffix of this exact append. The system
-            # text is free to quote an audio pad and must not create a span.
-            key = engine_cache.unit_key(waveform_sha, append.index)
-            engine_cache.write_entry(root, key, embeds[-13:-1])
-        return
-    try:
-        placeholder = int(self._audio_embedding_placeholder_token_id())
-    except Exception:
-        _report_engine_cache_once(
-            "placeholder",
-            "[huanyu-engine-cache] runtime exposes no audio placeholder id; per-unit cache disabled",
-        )
-        return
-    built = int(getattr(state, "audio_chunk_idx", 0)) - int(start_index)
-    if built <= 0:
-        # 准备结果的重复读取：本次 append 没有新建 unit，不写缓存。
-        return
-    runs: list[tuple[int, int]] = []
-    index = 0
-    while index < len(token_ids):
-        if int(token_ids[index]) != placeholder:
-            index += 1
-            continue
-        end = index
-        while end < len(token_ids) and int(token_ids[end]) == placeholder:
-            end += 1
-        runs.append((index, end))
-        index = end
-    if len(runs) != built:
-        _report_engine_cache_once(
-            "count",
-            f"[huanyu-engine-cache] unit observation mismatch built={built} runs={len(runs)}; "
-            "skip caching this append",
-        )
-        return
-    for offset, (begin, end) in enumerate(runs):
-        unit_index = int(start_index) + offset
-        try:
-            engine_cache.write_entry(
-                root,
-                engine_cache.unit_key(waveform_sha, unit_index),
-                embeds[begin:end],
-            )
-        except Exception as error:  # noqa: BLE001 - 缓存是加速项，不能中断 rollout
-            _report_engine_cache_once(
-                "write",
-                f"[huanyu-engine-cache] unit {unit_index} write failed: "
-                f"{type(error).__name__}: {error}",
-            )
-            return
-    _report_engine_cache_once(
-        "unit_written",
-        f"[huanyu-engine-cache] unit entries written: units={len(runs)} "
-        f"first={int(embeds[runs[0][0]:runs[0][1]].shape[0])} tokens "
-        f"waveform={waveform_sha[:12]}",
-    )
-
-
-def _write_engine_ref_embedding(self, state, result) -> None:
-    from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-    root = engine_cache.cache_dir()
-    if not root or state is None or result is None:
-        return
-    ref_sha = getattr(state, "_duplex_ref_audio_sha256", None)
-    if not isinstance(ref_sha, str) or not ref_sha:
-        _report_engine_cache_once(
-            "ref_hash_missing",
-            "[huanyu-engine-cache] ref audio sha256 missing on session state; the training ref span "
-            "will miss the cache. Check that duplex_meta.ref_audio_sha256 reaches runtime_config.",
-        )
-        return
-    try:
-        engine_cache.write_entry(root, engine_cache.ref_key(ref_sha), result)
-        _report_engine_cache_once(
-            "ref_written",
-            f"[huanyu-engine-cache] ref entry written: tokens={int(result.shape[0])} "
-            f"ref={ref_sha[:12]}",
-        )
-    except Exception as error:  # noqa: BLE001
-        _report_engine_cache_once(
-            "ref_write",
-            f"[huanyu-engine-cache] ref write failed: {type(error).__name__}: {error}",
-        )
-
-
-def _duplex_snapshot_dir() -> str:
-    """快照落盘目录；空字符串表示 ``HUANYU_ENGINE_EMBED_CACHE_DIR`` 未开启。"""
-    from verl_omni_ext.models.qwen3_6_huanyu import engine_cache
-
-    root = engine_cache.cache_dir()
-    if not root:
-        return ""
-    return os.path.join(root, _DUPLEX_SNAPSHOT_SUBDIR)
-
-
-def _write_duplex_input_snapshot(self, kwargs: dict, result: Any) -> None:
-    """把 ``duplex_preprocess`` 的全量输入快照按 ``(request_id, seq)`` 落盘。
-
-    引擎侧唯一能看到内容形态全量输入的地方就是 ``duplex_preprocess`` 的返回
-    （``update_result["duplex_prompt_token_ids"]`` = 该请求截至本 append 的
-    ``full_input_token_ids``）。新引擎把 mm_output 通道关死后，客户端只剩
-    ``output.prompt_token_ids`` 的 ``<unit>`` 占位预留，拿不到逐 unit 观测；
-    这里走共享盘旁路（与 engine embed cache 同一模式：引擎 worker 写、verl
-    driver 读）。
-
-    每个 session 记录自己的动作。B800 的 driver 按 session 和 unit 定位快照；
-    旧协议继续以 request_id 和 seq 定位。重复 preprocess 写入同一路径。
-    """
-    directory = _duplex_snapshot_dir()
-    if not directory:
-        return
-    duplex_in = kwargs.get("duplex")
-    if not isinstance(duplex_in, dict) or duplex_in.get("data_plane") is not True:
-        return
-    request_id = kwargs.get("request_id")
-    if not isinstance(request_id, str) or not request_id:
-        return
-    try:
-        seq = int(duplex_in.get("seq"))
-    except (TypeError, ValueError):
-        return
-    # TP 每个 rank 都会执行模型级钩子：只让 TP0 落盘（单进程/未初始化按 rank0）。
-    tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
-    if callable(tp0):
-        try:
-            if not tp0():
-                return
-        except Exception:  # noqa: BLE001 - 门控失败按 rank0 继续，不吞数据
-            pass
-    info = result[2] if isinstance(result, tuple) and len(result) == 3 else None
-    duplex_out = info.get("duplex") if isinstance(info, dict) else None
-    if not isinstance(duplex_out, dict):
-        return
-    token_ids = duplex_out.get("duplex_prompt_token_ids")
-    if not isinstance(token_ids, (list, tuple)) or not token_ids:
-        return
-    epoch = duplex_in.get("epoch")
-    try:
-        epoch = int(epoch) if epoch is not None else None
-    except (TypeError, ValueError):
-        epoch = None
-    payload = {
-        "request_id": request_id,
-        "seq": seq,
-        "epoch": epoch,
-        "session_id": duplex_in.get("session_id"),
-        "token_ids": [int(token) for token in token_ids],
-    }
-    append = scheme01_worker.CURRENT_APPEND.get()
-    if append is not None:
-        from ..scheme01_audio import snapshot_path
-
-        if append.observed is None or "input_ids" not in append.observed:
-            return
-        payload["scheme01_unit"] = append.observed
-        path = snapshot_path(os.path.dirname(directory), duplex_in["session_id"], append.index)
-    else:
-        path = os.path.join(directory, f"{request_id}.{seq:08d}.json")
-    if os.path.isfile(path):
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        os.replace(tmp, path)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-    _report_duplex_snapshot_once(
-        "first_write",
-        f"[duplex-snapshot] request={request_id} seq={seq} session={payload['session_id']} "
-        f"epoch={epoch} tokens={len(payload['token_ids'])} dir={directory}",
-    )
 
 
 # 引擎 worker 侧 duplex session 状态逐出上限（防跨 step 累积泄漏）。
@@ -655,15 +392,15 @@ def _evict_duplex_worker_sessions(model_stage) -> None:
 
 
 @idempotent_patch(
-    name="vllm_omni_minicpmo50_duplex_input_snapshot",
+    name="vllm_omni_minicpmo50_duplex_tq_transfer",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="duplex_preprocess",
     probe_signature=True,
 )
-def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
-    """在单次 preprocess 调用中关联 B800 包与实际编码，再写入请求快照。"""
+def _patch_50_duplex_tq_transfer(original, __patch_signature__=None):
+    """单次 preprocess 调用中关联 B800 包与实际编码，TQ put_unit 交付观测。"""
     del __patch_signature__
 
     def duplex_preprocess(self, input_ids, input_embeds=None, **kwargs):
@@ -721,14 +458,10 @@ def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
                             owner = get_tensor_model_parallel_rank() == 0
                         if owner:
                             b800_worker_buffer.put_unit(append.identity[0], append.observed, append.transfer_rows)
+                # 输入观测已由真实流（duplex_preprocess 的 duplex_prompt_token_ids）
+                # 与 TQ put_unit 交付，不再落盘快照。
                 if transfer:
                     return result
-                try:
-                    _write_duplex_input_snapshot(self, kwargs, result)
-                except Exception as exc:  # noqa: BLE001 - 观测旁路不能拖垮引擎
-                    _report_duplex_snapshot_once(
-                        "write_error", f"[duplex-snapshot] write failed: {type(exc).__name__}: {exc}",
-                    )
             return result
         except Exception:
             if transfer:
@@ -749,18 +482,12 @@ def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
     probe_signature=True,
 )
 def _patch_50_engine_cache_context(original, __patch_signature__=None):
-    """把 session 的 waveform/ref 内容哈希挂到 state 上，供缓存写入使用。"""
+    """B800 session context 建立：铺 prefix、校验原生流式网格。"""
     del __patch_signature__
 
     def _prepare_session_context(self, *args, **kwargs):
-        # 必须在 original 之前写入：ref audio 的 embedding 是在
-        # ``_prepare_session_context`` 内部计算的，写在返回之后会看到空哈希。
         state = _engine_cache_state(args, kwargs)
         runtime_config = _engine_cache_runtime_config(args, kwargs)
-        if state is not None and isinstance(runtime_config, dict):
-            state._duplex_waveform_sha256 = runtime_config.get("duplex_waveform_sha256")
-            state._duplex_ref_audio_sha256 = runtime_config.get("duplex_ref_audio_sha256")
-            state._b800_tq_input_transport = runtime_config.get("scheme01_input_transport") == "tq"
         result = original(self, *args, **kwargs)
         scheme01_worker.set_context(self, state, runtime_config)
         return result
@@ -777,12 +504,11 @@ def _patch_50_engine_cache_context(original, __patch_signature__=None):
     probe_signature=True,
 )
 def _patch_50_engine_cache_units(original, __patch_signature__=None):
-    """每次 append 成功后，把每个 unit 的真实音频 embedding 落到共享缓存。"""
+    """B800 每次 append 成功后取回本 unit 的真实投影 embedding（TQ put_unit）。"""
     del __patch_signature__
 
     def _stage_prefill_embeddings_only(self, *args, **kwargs):
         state = _engine_cache_state(args, kwargs)
-        start_index = int(getattr(state, "audio_chunk_idx", 0)) if state is not None else 0
         append = scheme01_worker.CURRENT_APPEND.get()
         if append is not None:
             append.prepare(self, state)
@@ -792,8 +518,7 @@ def _patch_50_engine_cache_units(original, __patch_signature__=None):
             if append.config.get("scheme01_input_transport") == "tq":
                 append.transfer_rows = result["inputs_embeds"][-13:-1]
                 return result
-        if not getattr(state, "_b800_tq_input_transport", False):
-            _write_engine_unit_embeddings(self, state, result, start_index)
+        # NQNA/plain 音频训练侧走在线编码（引擎逐 unit 盘缓存已移除）。
         return result
 
     return _stage_prefill_embeddings_only
@@ -820,34 +545,10 @@ def _patch_50_b800_grid(original, __patch_signature__=None):
 
 
 @idempotent_patch(
-    name="vllm_omni_minicpmo50_engine_embed_cache_ref",
-    target_module=_STAGE0_RUNTIME_MODULE,
-    target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni",
-    expected_signature="_stage_ref_audio_embeddings",
-    probe_signature=True,
-)
-def _patch_50_engine_cache_ref(original, __patch_signature__=None):
-    """把 ref audio 的非流式 embedding 也缓存起来（训练侧 ref span 要用）。"""
-    del __patch_signature__
-
-    def _stage_ref_audio_embeddings(self, *args, **kwargs):
-        state = kwargs.get("state")
-        if state is None and len(args) > 1:
-            state = args[1]
-        result = original(self, *args, **kwargs)
-        if not getattr(state, "_b800_tq_input_transport", False):
-            _write_engine_ref_embedding(self, state, result)
-        return result
-
-    return _stage_ref_audio_embeddings
-
-
-@idempotent_patch(
     name="vllm_omni_minicpmo45_rl_logprobs",
     target_module=_MODEL_MODULES["minicpmo45"],
     target_attr="MiniCPMO45OmniForConditionalGeneration",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_sample_minicpmo45_native_duplex_stage0",
     probe_signature=True,
 )
@@ -860,7 +561,7 @@ def _patch_45_sampler(original, __patch_signature__=None):
     name="vllm_omni_minicpmo45_prepare_report_logits",
     target_module=_MODEL_MODULES["minicpmo45"],
     target_attr="MiniCPMO45OmniForConditionalGeneration",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="prepare_duplex_sampling",
     probe_signature=True,
 )
@@ -873,7 +574,7 @@ def _patch_45_prepare(original, __patch_signature__=None):
     name="vllm_omni_minicpmo45_preprocess_token_offset",
     target_module=_MODEL_MODULES["minicpmo45"],
     target_attr="MiniCPMO45OmniForConditionalGeneration",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="preprocess",
     probe_signature=True,
 )
@@ -886,7 +587,7 @@ def _patch_45_preprocess(original, __patch_signature__=None):
     name="vllm_omni_minicpmo45_forward_offsets_squeeze",
     target_module=_MODEL_MODULES["minicpmo45"],
     target_attr="MiniCPMO45OmniForConditionalGeneration",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="forward",
     probe_signature=True,
 )
@@ -899,7 +600,7 @@ def _patch_45_forward(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_rl_logprobs",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_sample_minicpmo50_native_duplex_stage0",
     probe_signature=True,
 )
@@ -975,7 +676,6 @@ def _patch_50_sampler(original, __patch_signature__=None):
                 row_logits = logits[row_idx : row_idx + 1].clone()
                 row_lprobs = _report_distribution(self, row_logits, sampling_metadata, row_idx, prefix="minicpmo50")
                 logp_val = float(row_lprobs[emitted].item())
-            _dump_duplex_row_distribution(self, row_idx, emitted, row_lprobs)
             sampled_logprobs.append((logp_val, row_lprobs))
         if not wants:
             return sampled
@@ -1141,77 +841,11 @@ def _patch_50_prepare_report_logits(original, __patch_signature__=None):
     return _wrap_prepare_duplex_sampling(original, prefix="minicpmo50")
 
 
-_OMNI_WRAPPER_MODULE = "vllm_omni.model_executor.models.minicpmo_5_0.minicpmo_5_0_omni"
-
-_MROPE_DUMP_CALLS = 0
-
-
-def _dump_mrope_positions(input_tokens, result) -> None:
-    """VLLM_OMNI_MROPE_DUMP_DIR：落盘引擎每次调度实际使用的 mrope 位置。
-
-    与训练侧 ROLLOUT_CORR_DUMP_DIR 的 position_ids 对齐 diff，定位双工流式
-    decode 与全序列 forward 的位置记账差异。VLLM_OMNI_MROPE_DUMP_MAX_CALLS
-    （默认 5000）防止 debug run 写爆磁盘。异常只打印，不打断推理。
-    """
-    global _MROPE_DUMP_CALLS
-    dump_dir = os.environ.get("VLLM_OMNI_MROPE_DUMP_DIR", "").strip()
-    if not dump_dir:
-        return
-    try:
-        max_calls = int(os.environ.get("VLLM_OMNI_MROPE_DUMP_MAX_CALLS", "5000"))
-        if _MROPE_DUMP_CALLS >= max_calls:
-            return
-        _MROPE_DUMP_CALLS += 1
-        import json
-
-        positions, delta = result
-        os.makedirs(dump_dir, exist_ok=True)
-        path = os.path.join(dump_dir, "mrope_%d.jsonl" % os.getpid())
-        row = {
-            "call": _MROPE_DUMP_CALLS,
-            "n_tokens": len(input_tokens),
-            "input_tokens": [int(t) for t in input_tokens],
-            "positions": positions.detach().cpu().tolist(),
-            "delta": int(delta),
-        }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-        if _MROPE_DUMP_CALLS <= 3:
-            print("[mrope_dump] call %d -> %s" % (_MROPE_DUMP_CALLS, path))
-    except Exception as exc:  # 诊断 dump 永不打断推理
-        print("[mrope_dump] failed: %r" % (exc,))
-
-
-@idempotent_patch(
-    name="vllm_omni_minicpmo50_mrope_position_dump",
-    target_module=_OMNI_WRAPPER_MODULE,
-    target_attr="MiniCPMO50OmniForConditionalGeneration",
-    fingerprint="vllm-omni",
-    expected_signature="get_mrope_input_positions",
-    probe_signature=True,
-)
-def _patch_50_mrope_position_dump(original, __patch_signature__=None):
-    """VLLM_OMNI_MROPE_DUMP_DIR 非空时落盘引擎实际使用的 mrope 位置。
-
-    引擎的 duplex 流式 decode 每次 follow-up 都经由 wrapper 的
-    ``get_mrope_input_positions`` 重算全量位置（gpu_model_runner._calc_mrope_positions），
-    在这里落盘即引擎侧位置的完整记录。
-    """
-    del __patch_signature__
-
-    def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
-        result = original(self, input_tokens, mm_features, **kwargs)
-        _dump_mrope_positions(input_tokens, result)
-        return result
-
-    return get_mrope_input_positions
-
-
 def _wrap_attach_duplex_metadata_real_stream(original):
     """真实流发布段：把 _gather 补丁注入的引擎真实流按行发布到客户端。
 
     自 xy_rl_omni_hfy 移植（0.997 walker 的发布链；1a880ad0 重写 worker_patch 时
-    丢失该段，walker（DUPLEX_STREAMING_EXACT_STREAM=1）fail-closed 拿不到
+    丢失该段，真实流重建fail-closed 拿不到
     ground truth 直接 raise）。``duplex_token_offset`` 不在此处理（本仓由
     _wrap_forward_45 负责）。
     """
@@ -1238,7 +872,7 @@ def _wrap_attach_duplex_metadata_real_stream(original):
     name="vllm_omni_minicpmo50_attach_real_stream",
     target_module=_MODEL_MODULES["minicpmo50_omni"],
     target_attr="MiniCPMO50OmniForConditionalGeneration",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_attach_duplex_metadata",
     probe_signature=True,
 )
@@ -1251,7 +885,7 @@ def _patch_50_attach_real_stream(original, __patch_signature__=None):
     name="vllm_omni_omni_npu_real_stream_gather",
     target_module="vllm_omni.platforms.npu.worker.npu_model_runner",
     target_attr="OmniNPUModelRunner",
-    fingerprint="vllm_omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_gather_runtime_additional_information",
     probe_signature=True,
 )
@@ -1311,14 +945,12 @@ def _patch_omni_npu_real_stream_gather(original, __patch_signature__=None):
 
 
 def install_vllm_omni_worker_patches() -> bool:
-    if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
-        npu_worker = importlib.import_module("vllm_omni.platforms.npu.worker.npu_ar_worker").NPUARWorker
-        worker_cls = next((base for base in npu_worker.__mro__ if base.__name__ == "WorkerBase"), npu_worker)
-        b800_worker_buffer.install_rpc(worker_cls)
     """安装 worker 侧全部补丁；目标缺失/签名漂移直接 raise。"""
+    npu_worker = importlib.import_module("vllm_omni.platforms.npu.worker.npu_ar_worker").NPUARWorker
+    worker_cls = next((base for base in npu_worker.__mro__ if base.__name__ == "WorkerBase"), npu_worker)
+    b800_worker_buffer.install_rpc(worker_cls)
     applied = {
         "minicpmo50_engine_embed_cache_units": _patch_50_engine_cache_units(),
-        "minicpmo50_engine_embed_cache_ref": _patch_50_engine_cache_ref(),
         "minicpmo50_engine_embed_cache_context": _patch_50_engine_cache_context(),
         "minicpmo45_sampler": _patch_45_sampler(),
         "minicpmo45_prepare": _patch_45_prepare(),
@@ -1326,23 +958,19 @@ def install_vllm_omni_worker_patches() -> bool:
         "minicpmo45_forward": _patch_45_forward(),
         "minicpmo50_sampler": _patch_50_sampler(),
         "minicpmo50_prepare_report_logits": _patch_50_prepare_report_logits(),
-        "minicpmo50_duplex_input_snapshot": _patch_50_duplex_input_snapshot(),
+        "minicpmo50_duplex_tq_transfer": _patch_50_duplex_tq_transfer(),
         "minicpmo50_attach_real_stream": _patch_50_attach_real_stream(),
         "omni_npu_real_stream_gather": _patch_omni_npu_real_stream_gather(),
     }
-    if os.environ.get("B800_INPUT_TRANSPORT") == "tq":
-        applied["minicpmo50_context_policy_draw"] = _patch_context_policy_draw()
-        applied["minicpmo50_context_speak_seed"] = _patch_context_speak_seed()
-        policy = getattr(importlib.import_module(_MODEL_MODULES["minicpmo50"]), "MiniCPMO50DuplexPolicy", None)
-        if hasattr(policy, "unit_output_gate"):
-            applied["minicpmo50_context_unit_gate"] = _patch_context_unit_gate()
+    applied["minicpmo50_context_policy_draw"] = _patch_context_policy_draw()
+    applied["minicpmo50_context_speak_seed"] = _patch_context_speak_seed()
+    policy = getattr(importlib.import_module(_MODEL_MODULES["minicpmo50"]), "MiniCPMO50DuplexPolicy", None)
+    if hasattr(policy, "unit_output_gate"):
+        applied["minicpmo50_context_unit_gate"] = _patch_context_unit_gate()
     # Earlier deployments can still serve their original non-grid requests.
     runtime = importlib.import_module(_STAGE0_RUNTIME_MODULE).MiniCPMO50Stage0DuplexRuntime
     if hasattr(runtime, "_stage_grid_audio_embeddings"):
         applied["minicpmo50_b800_grid_audio"] = _patch_50_b800_grid()
-    if os.environ.get("VLLM_OMNI_MROPE_DUMP_DIR", "").strip():
-        # 诊断开关：引擎 mrope 位置落盘（与训练侧 ROLLOUT_CORR_DUMP_DIR 对齐 diff）。
-        applied["minicpmo50_mrope_position_dump"] = _patch_50_mrope_position_dump()
 
     failed = [name for name, ok in applied.items() if not ok]
     if failed:

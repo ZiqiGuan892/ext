@@ -1,9 +1,6 @@
 """Audio available at each B800 decision, following share's stream_window."""
 
-import os
 from dataclasses import dataclass
-from hashlib import sha256
-from pathlib import Path
 
 import numpy as np
 
@@ -15,20 +12,8 @@ UNITS_PER_SEGMENT = 30_000 // UNIT_MS
 INPUT_SCHEMA = "huanyu_scheme01_input_v1"
 
 
-def input_transport():
-    mode = os.environ.get("B800_INPUT_TRANSPORT", "file")
-    if mode not in {"file", "tq"}:
-        raise ValueError(f"Unknown B800_INPUT_TRANSPORT={mode!r}; expected file or tq")
-    return mode
-
-
 def uses_share_audio(meta):
     return meta.get("scheme01_input_schema") == INPUT_SCHEMA
-
-
-def snapshot_path(root, session_id, index):
-    session_key = sha256(session_id.encode("utf-8")).hexdigest()
-    return Path(root) / "duplex_input_snapshots" / "b800" / session_key / f"{index:08d}.json"
 
 
 def decision_kind(decision):

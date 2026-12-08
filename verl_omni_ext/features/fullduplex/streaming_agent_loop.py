@@ -11,12 +11,11 @@
 先让引擎跑完整条样本拿到 per-unit ``token_ids``，再用
 :mod:`verl_omni_ext.features.fullduplex.streaming_assembly` 重建训练序列。
 
-启用方式（默认关闭，保持旧 ``omni_single_turn_agent`` 行为）::
+启用方式（``duplex_streaming_agent`` 是唯一的双工装配路径，重建依赖引擎真实流）::
 
-    export DUPLEX_STREAMING_ASSEMBLY=1
     export MAX_RESPONSE_LENGTH=4096   # 133 s 样本约 2.4k token
 
-``AgentLoopWorkerTQDuplex`` 会在该 env 下把 ``agent_name`` 切到
+``AgentLoopWorkerTQDuplex`` 把 ``agent_name`` 固定切到
 ``duplex_streaming_agent``。
 """
 
@@ -38,7 +37,7 @@ from verl.experimental.agent_loop.agent_loop import (
 )
 
 from .prefill_assembly_dump import prefill_record, write_prefill_assembly
-from .scheme01_audio import embedding_cache_identity, input_transport, uses_share_audio
+from .scheme01_audio import embedding_cache_identity, uses_share_audio
 from .streaming_assembly import (
     DuplexTokenIds,
     assemble_context_receipts,
@@ -145,50 +144,22 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         sample_rate = int(getattr(cfg, "input_sample_rate_hz", 16000) or 16000)
         unit_samples = int(round(sample_rate * unit_ms / 1000.0))
         response_length = int(getattr(self.rollout_config, "response_length", 4096) or 4096)
-        include_unit_frames = os.environ.get("DUPLEX_STREAMING_INCLUDE_UNIT_FRAMES", "1") != "0"
-        allow_truncation = os.environ.get("DUPLEX_STREAMING_ALLOW_TRUNCATION", "0") == "1"
-        drop_listen_out = os.environ.get("DUPLEX_STREAMING_DROP_LISTEN_OUT", "0") == "1"
-        engine_order = os.environ.get("DUPLEX_STREAMING_ENGINE_ORDER", "0") == "1"
-        exact_stream = os.environ.get("DUPLEX_STREAMING_EXACT_STREAM", "0") == "1"
-        observation_source = os.environ.get("DUPLEX_STREAMING_OBSERVATION_SOURCE", "synthetic").strip().lower()
-        if observation_source not in {"synthetic", "engine"}:
-            raise ValueError(
-                "duplex_streaming_agent: DUPLEX_STREAMING_OBSERVATION_SOURCE must be "
-                f"'synthetic' or 'engine', got {observation_source!r}"
-            )
-        try:
-            max_units = int(os.environ.get("DUPLEX_STREAMING_MAX_UNITS", "0") or 0)
-        except (TypeError, ValueError):
-            max_units = 0
-        try:
-            audio_group_units = int(os.environ.get("DUPLEX_STREAMING_AUDIO_GROUP_UNITS", "1") or 1)
-        except (TypeError, ValueError):
-            audio_group_units = 1
-        engine_cache_dir = os.environ.get("HUANYU_ENGINE_EMBED_CACHE_DIR", "").strip()
+        # max_units 唯一真源是 config.duplex.max_units（yaml `duplex.max_units`，
+        # CLI ++actor_rollout_ref.rollout.duplex.max_units=N 覆盖）。
+        max_units = int(getattr(cfg, "max_units", 0) or 0)
         scheme01 = uses_share_audio(duplex_meta)
         context_prefill = duplex_meta.get("scheme01_context_prefill") is True
-        transport = input_transport() if scheme01 or context_prefill else None
+        # b800/context 统一走 TQ 内存传输（b800_take_inputs RPC），无 file 落盘模式。
+        transport = "tq" if (scheme01 or context_prefill) else None
         request_id = uuid4().hex
-        if context_prefill:
-            if transport != "tq" or ref_audio is not None or duplex_meta.get("video_frames"):
-                raise ValueError("B800 context prefill requires TQ and a single live audio track")
-            from .rollout.prior_units import normalize_prior_turns
-            duplex_meta["prior_turns"] = normalize_prior_turns(
-                duplex_meta.get("prior_turns"), _as_waveform
-            ) or []
         if scheme01 and (ref_audio is not None or duplex_meta.get("video_frames")):
             raise ValueError("B800 replay requires a single user audio input")
-        if transport == "file" and not engine_cache_dir:
-            raise ValueError("B800 file transport requires a shared engine embedding cache")
-            raise ValueError("B800 replay requires a shared engine embedding cache and a single user audio input")
+        if context_prefill:
+            # context prefill 走 vllm-omni TQ 传输：单条 live 音轨、960ms 原生时钟。
+            if ref_audio is not None or duplex_meta.get("video_frames"):
+                raise ValueError("B800 context prefill requires a single live audio track")
         if scheme01 or context_prefill:
             duplex_meta["scheme01_cache_id"] = request_id
-        if (engine_cache_dir or scheme01 or context_prefill) and audio_group_units != 1:
-            raise ValueError(
-                "duplex_streaming_agent: HUANYU_ENGINE_EMBED_CACHE_DIR requires "
-                f"DUPLEX_STREAMING_AUDIO_GROUP_UNITS=1, got {audio_group_units}; the cache stores "
-                "per-unit embeddings, group spans cannot use them"
-            )
 
         token_ids = DuplexTokenIds.resolve(self.tokenizer, self.processor)
         prompt_ids, ref_trimmed, _ = build_system_prompt_ids(
@@ -226,10 +197,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         if ref_audio_sha256:
             engine_duplex_meta["ref_audio_sha256"] = ref_audio_sha256
         engine_mm["duplex_meta"] = engine_duplex_meta
-        _log_once(
-            "reply_meta_probe",
-            "[reply_meta_probe] agent_loop sending duplex_meta keys=%s scheme01_source=%s",
-        ) if False else logger.warning(
+        logger.warning(
             "[reply_meta_probe] agent_loop sending duplex_meta keys=%s scheme01_source=%s",
             sorted(engine_duplex_meta.keys()), "scheme01_source" in engine_duplex_meta,
         )
@@ -245,9 +213,9 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             priority=int(priority),
         )
 
-        server_extra = getattr(output, "extra_fields", None) or {}
-        audio_bundle = server_extra.pop("scheme01_audio_bundle", None)
-        context_packet = server_extra.pop("duplex_context_inputs", None)
+        extra = dict(getattr(output, "extra_fields", None) or {})
+        audio_bundle = extra.pop("scheme01_audio_bundle", None)
+        context_packet = extra.pop("duplex_context_inputs", None)
         if context_prefill:
             if (not isinstance(context_packet, dict) or context_packet.get("request_key") != request_id
                     or not context_packet.get("session_id") or audio_bundle is not None):
@@ -261,7 +229,6 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 raise ValueError(f"B800 TQ request {request_id}: audio bundle has no native session ID")
         elif audio_bundle is not None:
             raise ValueError("B800 audio bundle received outside TQ transport")
-        extra = dict(server_extra)
         timeline = list(extra.get("duplex_timeline") or [])
         stream_token_ids = list(extra.get("duplex_stream_token_ids") or [])
         if not timeline:
@@ -280,43 +247,17 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 ),
             )
 
-        # Keep the engine's unmodified observations when an assembly assertion
-        # fails, so missing metadata or reserve padding can be diagnosed without
-        # storing audio waveforms or rerunning the full recording.
-        diagnostic_dir = os.environ.get("ROLLOUT_CORR_DUMP_DIR", "").strip()
         assembly_dir = os.environ.get("DUPLEX_ASSEMBLY_DUMP_DIR", "").strip()
         readable = None
-        if context_prefill and (assembly_dir or diagnostic_dir):
+        if context_prefill and assembly_dir:
             try:
                 readable = prefill_record(duplex_meta, prior_reply_units, timeline, request_id, self.tokenizer)
             except (KeyError, TypeError, ValueError):
                 logger.exception("Could not build the prefill assembly timeline for request %s", request_id)
-        if diagnostic_dir:
-            import json
-            from pathlib import Path
 
-            directory = Path(diagnostic_dir)
-            directory.mkdir(parents=True, exist_ok=True)
-            diagnostic_meta = {"timeline": timeline}
-            if context_prefill:
-                diagnostic_meta = readable or {"request_id": request_id, "timeline": []}
-            with (directory / f"engine_timeline_{os.getpid()}.jsonl").open("a") as diagnostic:
-                diagnostic.write(json.dumps({
-                    **diagnostic_meta,
-                    "prompt_ids": prompt_ids,
-                    "ref_audio_samples": int(ref_trimmed.size) if ref_trimmed is not None else 0,
-                    "waveform_samples": int(waveform.size),
-                    "stream_token_ids": stream_token_ids,
-                    "output_log_probs": list(getattr(output, "log_probs", None) or []),
-                }, ensure_ascii=False) + "\n")
-            (directory / f"engine_timeline_{os.getpid()}_{uuid4().hex}.json").write_text(
-                json.dumps({**diagnostic_meta, "prompt_ids": prompt_ids,
-                            "ref_audio_samples": len(ref_trimmed) if ref_trimmed is not None else 0,
-                            "waveform_samples": len(waveform)}), encoding="utf-8")
-
-        import logging as _logging
-        _probe = lambda tag, seq: _logging.getLogger(__name__).warning(
+        _probe = lambda tag, seq: logger.warning(
             "[assembly_probe] %s len=%d head=%s tail=%s", tag, len(seq), list(seq[:16]), list(seq[-16:]))
+
         _probe("prompt", prompt_ids)
         if context_prefill or scheme01:
             envelopes = extra.get("reply_meta") or []
@@ -355,7 +296,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                     path.write_text(json.dumps(trace) + "\n", encoding="utf-8")
             else:
                 assembly = assemble_scheme01_sequence(
-                    timeline, token_ids, **limits, output_log_probs=getattr(output, "log_probs", None)
+                    timeline, token_ids, **limits, output_log_probs=getattr(output, "log_probs", None),
                 )
                 observation_source = "scheme01_native_receipt"
         else:
@@ -370,17 +311,11 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 response_length=response_length,
                 unit_samples=unit_samples,
                 sample_rate=sample_rate,
-                include_unit_frames=include_unit_frames,
-                allow_truncation=allow_truncation,
-                drop_listen_out=drop_listen_out,
-                engine_order=engine_order,
-                exact_stream=exact_stream,
                 stream_token_ids=stream_token_ids or None,
                 max_units=max_units or None,
-                audio_group_units=audio_group_units,
-                observation_source=observation_source,
                 token_ids=token_ids,
             )
+            observation_source = "engine_stream"
         _probe("response", assembly.response_ids)
 
         if readable is not None and assembly_dir:
@@ -391,52 +326,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             except OSError:
                 logger.exception("Could not write assembly dump for request %s to %s", request_id, assembly_dir)
 
-        # 训推一致性诊断：落盘装配结果（完整训练序列 + timeline 元数据），与
-        # VLLM_OMNI_MROPE_DUMP_DIR 的引擎实际流做同轮逐 token diff。env 门控，
-        # 异常只打印不打断训练。
-        _dump_dir = diagnostic_dir
-        if (readable is not None and assembly_dir and diagnostic_dir
-                and os.path.realpath(assembly_dir) == os.path.realpath(diagnostic_dir)):
-            _dump_dir = ""  # One assembly record per request in a given directory.
-        if _dump_dir:
-            try:
-                import json as _json
-
-                os.makedirs(_dump_dir, exist_ok=True)
-                _path = os.path.join(_dump_dir, "assembly_%d.jsonl" % os.getpid())
-                _row = {
-                    "prompt_ids": [int(t) for t in assembly.prompt_ids],
-                    "response_ids": [int(t) for t in assembly.response_ids],
-                    "response_mask": [int(m) for m in assembly.response_mask],
-                    "timeline": diagnostic_meta["timeline"] if context_prefill else [
-                        {
-                            "unit_idx": _i,
-                            "token_ids": [int(t) for t in (row.get("token_ids") or [])],
-                            "input_len": len(row.get("input_token_ids") or []),
-                            "out_text": (row.get("out_text") or "")[:120],
-                        }
-                        for _i, row in enumerate(timeline)
-                    ],
-                }
-                if readable is not None:
-                    _row.update(readable)
-                if assembly.response_logprobs is not None:
-                    _row["response_logprobs"] = [float(v) for v in assembly.response_logprobs]
-                if scheme01:
-                    _row.update(request_id=request_id, scheme01_input_schema=duplex_meta["scheme01_input_schema"],
-                                sample_id=duplex_meta["scheme01_source"]["sample_id"],
-                                mask_source=assembly.scheme01_mask_source)
-                if stream_token_ids:
-                    # 引擎真实流（最后一次完整 prompt 快照）：exact-stream 重建与
-                    # 离线对拍的 ground truth。每行重复携带（约 2.7k int/行）。
-                    _row["stream_token_ids"] = [int(t) for t in stream_token_ids]
-                with open(_path, "a", encoding="utf-8") as _f:
-                    _f.write(_json.dumps(_row, ensure_ascii=False) + "\n")
-                print("[assembly_dump] wrote %d response tokens -> %s" % (len(assembly.response_ids), _path))
-            except Exception as _exc:  # 诊断 dump 永不打断训练
-                print("[assembly_dump] failed: %r" % (_exc,))
-
-        audio_items = len(assembly.scheme01_audio_spans) if scheme01 or context_prefill else len(assembly.audios)
+        audio_items = len(assembly.scheme01_audio_spans) if (scheme01 or context_prefill) else len(assembly.audios)
         _log_once(
             "assembly",
             "[duplex-streaming] "
@@ -444,16 +334,14 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             f"units={assembly.kept_units}/{len(timeline)} audio_items={audio_items} "
             f"required={assembly.required_response_length} response_length={response_length} "
             f"ref_tokens={assembly.ref_audio_tokens} max_units={max_units or 'all'} "
-            f"audio_group_units={audio_group_units} observation={observation_source} "
-            f"engine_cache={'on' if engine_cache_dir else 'off'} "
-            f"include_unit_frames={include_unit_frames} truncated={assembly.truncated}",
+            f"observation={observation_source} truncated={assembly.truncated}",
         )
         if not assembly.truncated and assembly.required_response_length > int(response_length * 0.9):
             _log_once(
                 "budget_warning",
                 "[duplex-streaming] WARNING response budget is above 90%: "
                 f"required={assembly.required_response_length} response_length={response_length}; "
-                "raise MAX_RESPONSE_LENGTH or cap DUPLEX_STREAMING_MAX_UNITS",
+                "raise MAX_RESPONSE_LENGTH or cap duplex.max_units",
             )
         unit_seconds = unit_ms / 1000.0
         kept_timeline = list(assembly.kept_timeline)
@@ -473,11 +361,8 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "response_length": response_length,
             "ref_audio_tokens": assembly.ref_audio_tokens,
             "unit_samples": unit_samples,
-            "include_unit_frames": include_unit_frames,
             "observation_source": observation_source,
-            "engine_cache_dir": None if transport == "tq" else engine_cache_dir or None,
             "max_units": max_units or None,
-            "audio_group_units": audio_group_units,
             "audio_items": audio_items,
         }
         if assembly.truncated:
@@ -514,22 +399,27 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "duplex_ref_audio_sha256": ref_audio_sha256,
         }
         if context_prefill:
-            extra["duplex_streaming_assembly"].update(input_transport="tq", mask_source=assembly.scheme01_mask_source,
-                                                      request_id=request_id, native_session_id=context_packet["session_id"],
-                                                      sample_id=duplex_meta["scheme01_source"]["sample_id"],
-                                                      prompt_tokens=len(assembly.prompt_ids))
-            processor_kwargs.update(duplex_context_request_id=request_id,
-                                    duplex_context_ids=assembly.prompt_ids + assembly.response_ids,
-                                    duplex_context_refeeds=assembly.context_refeeds,
-                                    duplex_context_spans=assembly.scheme01_audio_spans,
-                                    duplex_context_prefills=assembly.scheduled_prefills)
+            extra["duplex_streaming_assembly"].update(
+                input_transport="tq", mask_source=assembly.scheme01_mask_source,
+                request_id=request_id, native_session_id=context_packet["session_id"],
+                sample_id=duplex_meta["scheme01_source"]["sample_id"],
+                prompt_tokens=len(assembly.prompt_ids),
+            )
+            processor_kwargs.update(
+                duplex_context_request_id=request_id,
+                duplex_context_ids=assembly.prompt_ids + assembly.response_ids,
+                duplex_context_refeeds=assembly.context_refeeds,
+                duplex_context_spans=assembly.scheme01_audio_spans,
+                duplex_context_prefills=assembly.scheduled_prefills,
+            )
         elif scheme01:
-            extra["duplex_streaming_assembly"]["input_transport"] = transport
             extra["duplex_streaming_assembly"]["mask_source"] = assembly.scheme01_mask_source
+            extra["duplex_streaming_assembly"]["input_transport"] = transport
             processor_kwargs.update(
                 duplex_waveform_sha256=request_id,
                 scheme01_input_transport=transport,
                 scheme01_audio_spans=assembly.scheme01_audio_spans,
+
                 scheme01_audio_placeholder_id=assembly.scheme01_audio_placeholder_id,
                 scheme01_embedding_digests=[
                     row["scheme01_unit"]["encoder_input"].get("embedding_sha256") for row in timeline

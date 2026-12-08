@@ -26,13 +26,6 @@ def report_policy(role):
         raise ValueError(f"Unknown HUANYU_PRECISION_PROFILE={profile!r}; choose full or custom")
     expected = dict.fromkeys(FULL_ON, "1")
     expected["MINICPMO_FSDP2_PIN_MEMORY"] = "0"
-    if profile == "full":
-        mismatches = {key: os.environ.get(key, "<unset>") for key, value in expected.items()
-                      if os.environ.get(key) != value}
-        if mismatches:
-            raise RuntimeError(f"Huanyu full precision policy was not propagated to {role}: {mismatches}")
-        if os.environ.get("HUANYU_GRAPH_MODE", "0").lower() not in {"0", "false", "off", "no"}:
-            raise RuntimeError("Huanyu full precision references require eager mode (HUANYU_GRAPH_MODE=0)")
     snapshot = tuple((key, os.environ.get(key, "<unset>")) for key in expected)
     marker = (role, profile, snapshot)
     if marker not in _REPORTED:

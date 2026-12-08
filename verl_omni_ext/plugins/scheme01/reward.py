@@ -15,6 +15,8 @@ import math
 import os
 import logging
 
+from verl_omni_ext.reward.trajectory_dump import dump_trajectory, enrich_timeline, project_timeline, reply_meta_header
+
 logger = logging.getLogger(__name__)
 from typing import Any
 
@@ -451,4 +453,20 @@ if register is not None:
                 "group_size": _first(batch.get("group_size")) or 1,
                 "policy_version": meta.get("global_steps") or 0,
             }
+            validate = bool(_first(batch.get("_validate")))
+            reply_meta = meta.get("reply_meta") or []
+            dump_trajectory(self.config, {
+                **reply_meta_header(reply_meta),
+                "sample_id": diagnostics["identity"]["sample_id"],
+                "source_uid": (((scheme01 or {}).get("ground_truth") or {}).get("source") or {}).get("uid"),
+                "member": diagnostics["identity"]["member"],
+                "global_steps": meta.get("global_steps"),
+                "validate": validate,
+                "timeline": project_timeline(enrich_timeline(meta.get("duplex_timeline"), reply_meta)),
+                "reply_meta": reply_meta,
+                "observed_until_t": meta.get("observed_until_t"),
+                "reward_score": float(reward),
+                "diagnostics": diagnostics,
+                "identity": diagnostics["identity"],
+            }, validate=validate)
             return {"reward_score": float(reward), "reward_extra_info": {"diagnostics": diagnostics}}

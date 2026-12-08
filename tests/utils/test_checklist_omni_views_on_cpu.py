@@ -202,13 +202,22 @@ def test_convert_pilots_via_cli(tmp_path, monkeypatch):
 
     sources = sorted(EXT.glob("checklist_pilot_*_10.jsonl"))
     published = EXT / "checklist_views_30.jsonl"
-    if not sources:
-        # The release keeps the original messages in the converted manifest.
-        # Exercise the same conversion in a checkout containing only this file.
-        rows = [json.loads(line) for line in published.read_bytes().splitlines()]
-        source = tmp_path / "pilots.jsonl"
-        for row in rows:
+    if published.is_file():
+        # Some checkouts include only a subset of the original pilots. Use those
+        # raw rows when available and recover the others from the release.
+        original = {}
+        for source in sources:
+            for line in source.read_bytes().splitlines():
+                row = json.loads(line)
+                assert row["hashid"] not in original
+                original[row["hashid"]] = row
+        rows = []
+        for line in published.read_bytes().splitlines():
+            row = json.loads(line)
             assert row["messages"].pop()["from"] == "omni_units"
+            rows.append(original.pop(row["hashid"], row))
+        assert not original
+        source = tmp_path / "pilots.jsonl"
         write_rows(source, rows)
         sources = [source]
     destination = tmp_path / "views.jsonl"

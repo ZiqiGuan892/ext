@@ -158,6 +158,7 @@ def report_native_source(scope):
                   rank=os.environ.get("RANK"), local_rank=os.environ.get("LOCAL_RANK"),
                   side=os.environ.get("HUANYU_TEXT_AB_SIDE", "unknown"),
                   expected_root=str(expected),
+                  package_origin=str(_origin(package)) if _origin(package) else None,
                   origins={name: origins[name] for name in interesting if name in origins},
                   loaded_module_count=len(origins),
                   checked_module_count=len(origins) - len(metadata_origins),

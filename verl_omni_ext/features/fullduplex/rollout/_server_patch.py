@@ -55,6 +55,9 @@ _APPLIED = False
 _DEPLOY_RUNTIME_OVERRIDE_KEYS: frozenset[str] = frozenset()
 # 由 pipeline 拓扑拥有、不属于 deploy schema 的 engine 字段。
 _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset({"model_stage"})
+# adapter 通过 engine_extras 声明的字段：CLI 默认值不能广播进来盖掉它。
+# 目前只有 GDN recurrent cache 精度（由 rollout_adapter.gdn_cache_dtype 推导）。
+_ADAPTER_OWNED_ENGINE_FIELDS = frozenset({"mamba_ssm_cache_dtype"})
 
 
 def _signature_fingerprint(obj: Any) -> str:
@@ -228,6 +231,11 @@ def _write_deploy_config(self, engine_kwargs, pipeline_name, adapter_cls, pipeli
     suppress_keys = set(_TOPOLOGY_OWNED_ENGINE_FIELDS)
     suppress_keys |= set(override_payload) & _DEPLOY_RUNTIME_OVERRIDE_KEYS
     suppress_keys |= per_stage_override_keys
+    # adapter 在 engine_extras 里声明的字段同样归它所有。只抑制它真的声明了的，
+    # 未声明的 adapter 行为不变。
+    suppress_keys |= _ADAPTER_OWNED_ENGINE_FIELDS & {
+        key for extras in stage_extras.values() for key in extras
+    }
     if declared_in_extras:
         suppress_keys |= set(capacity_fields)
     for field in suppress_keys:

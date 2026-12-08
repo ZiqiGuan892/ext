@@ -11,37 +11,32 @@ session_mode: duplex
 # RL 每个 batch member 跑一个 duplex session；窗口与 session 容量对齐。
 active_stream_window: 1
 duplex_session:
-  max_sessions: 2
+  max_sessions: 8
+  # 会话空闲回收 TTL（秒）：引擎 lease 只由 append / 模型输出刷新，预填充或
+  # 并发排队期间不刷新；超过该时长没有新活动的会话会被回收，之后再 append 即
+  # ``Unknown duplex session``。
+  idle_ttl_s: 300
 
 trust_remote_code: true
 enable_prefix_caching: false
 
 stages:
   - stage_id: 0
-    max_num_seqs: 2
+    max_num_seqs: 8
     # 整段对话的音频与模型输出都留在 context 里，HF 配置的 40k 模型长度会逼出
     # 过大 KV；16k 覆盖 4 分钟级的 unit 流并留余量。
     max_model_len: 16384
     # 单卡放整个 35B-MoE 权重后 KV 空间有限；eager 也省掉 1-stage 图没意义的
     # aclgraph replay。
     gpu_memory_utilization: 0.9
-    enforce_eager: true
     # 只剩 stage 0 后，上游跨 stage 的 chunked-prefill 抑制不存在了，必须显式开。
     enable_chunked_prefill: true
     # RL rollout 每个 append 驱动一个 unit；async AR scheduler 与逐步
     # abort/resume 循环不兼容（会丢掉 is_stale），stage 走同步 scheduler。
     async_scheduling: false
-    # GDN 线性注意力的 SSM state 缓存精度。
-    #
-    # RL 训练必须是 float32：训练侧 rollout_precision 的 FP32 GDN reference
-    # （MINICPMO_GDN_FP32_REFERENCE=1，训推一致性的组成部分）要求 recurrent
-    # cache 为 float32；bfloat16 会在首个 GDN decode 直接 raise（2026-11-29
-    # 新引擎冒烟实测）。官方 serving demo 用 ``--mamba-ssm-cache-dtype
-    # bfloat16`` 省显存，那是不挂精度 hook 的部署面，不要对齐到这里。显式钉死
-    # float32 而不是删掉走 auto：auto 在部分外层架构（MiniCPM-o）下会跟随
-    # 模型 dtype（bfloat16）而不是 mamba_ssm_dtype。
-    #
-    # 该字段是 ``StagePipelineConfig.mamba_ssm_cache_dtype``，会投影到 vLLM
-    # ``CacheConfig.mamba_ssm_cache_dtype``；state 精度影响长上下文里 GDN
-    # 递推的数值轨迹，进而影响解码走向。
-    mamba_ssm_cache_dtype: float32
+    # GDN 的 SSM state 缓存精度不在这里配：由 MINICPMO_GDN_FP32_REFERENCE 唯一
+    # 决定（1→float32 纯 torch 参考递推，0→bfloat16 原生 CANN 算子），见
+    # rollout_adapter.gdn_cache_dtype_name()。写死在这里会和 env 脱钩。
+    compilation_config:
+      cudagraph_mode: PIECEWISE
+      cudagraph_capture_sizes: [1,2,4,8,16,32,64,128,256,512,1024,2048]

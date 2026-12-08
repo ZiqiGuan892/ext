@@ -35,7 +35,6 @@ __all__ = [
     "OmniRolloutConfig",
     "DeployProfileMixin",
     "SERVER_PATCH_INSTALLED",
-    "ROLLOUT_CORR_DUMP_INSTALLED",
 ]
 
 
@@ -48,15 +47,4 @@ def _install_server_patch() -> bool:
     return maybe_install_server_patch()
 
 
-def _install_rollout_corr_dump() -> bool:
-    # 训推一致性诊断：ROLLOUT_CORR_DUMP_DIR 非空才安装，生产零开销。
-    try:
-        from .rollout_corr_dump import install_rollout_corr_dump_patch
-    except ImportError as exc:
-        logger.debug("rollout_corr dump skipped (import unavailable): %s", exc)
-        return False
-    return install_rollout_corr_dump_patch()
-
-
 SERVER_PATCH_INSTALLED = _install_server_patch()
-ROLLOUT_CORR_DUMP_INSTALLED = _install_rollout_corr_dump()

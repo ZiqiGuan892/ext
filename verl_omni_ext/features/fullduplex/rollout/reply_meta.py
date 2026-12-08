@@ -232,6 +232,32 @@ def _row_field(row, name, default=None):
     return getattr(row, name, default)
 
 
+def _project_prior_turns(raw_turns: Any) -> list[dict[str, Any]]:
+    """把数据集 prior_turns 投影成 dump 友好的文本视图。
+
+    原始 turn 有 ``{role, audio(np 数组), text?}``——audio 波形是大对象，直接
+    进 dump JSON 会炸行宽。这里只保留 ``{role, text, has_audio}``，人工核对
+    "剪切前按 GT 拼接的标准文本" 够用。
+    """
+    if not isinstance(raw_turns, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for turn in raw_turns:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        entry: dict[str, Any] = {"role": role}
+        text = turn.get("text")
+        if isinstance(text, str) and text.strip():
+            entry["text"] = text
+        if turn.get("audio") is not None or turn.get("audio_data") is not None or turn.get("audio_samples"):
+            entry["has_audio"] = True
+        out.append(entry)
+    return out
+
+
 @register_reply_meta_builder("duplex_audio")
 def build_duplex_audio_reply_meta(
     timeline,
@@ -425,6 +451,9 @@ def build_duplex_audio_reply_meta(
         "shared_prefix_units": shared_prefix_units,
         "stop_unit": stop_unit,
         "ground_truth": ground_truth,
+        # 剪切前从 GT 拼接注入的历史上下文（文本视图，见 _project_prior_turns）。
+        # 人工核对 context prefill 正确性用；缺失（非 context 样本）恒 []。
+        "prior_turns": _project_prior_turns(meta.get("prior_turns")),
         "trajectory": {
             "view": "single_event",
             "window_contract": _DUPLEX_AUDIO_WINDOW_CONTRACT,

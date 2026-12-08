@@ -163,6 +163,7 @@ def _build_configs(
     duplex_initial_user_text: Optional[str] = None,
     duplex_ref_audio: Optional[str] = None,
     print_unit_io: bool = False,
+    enforce_eager: bool = False,
 ) -> tuple[Any, Any]:
     """Build verl RolloutConfig + OmniModelConfig the way the worker does."""
     vllm_omni_kwargs: dict[str, Any] = {
@@ -187,7 +188,9 @@ def _build_configs(
             "pipeline_model_parallel_size": 1,
             "gpu_memory_utilization": 0.35,
             "max_num_batched_tokens": 8192,
-            "max_num_seqs": 8,
+            # 并发 session 调度上限；duplex 的 session 上限另由 deploy yaml
+            # ``max_sessions`` / ``DUPLEX_MAX_SESSIONS`` 封顶，两边同调才生效。
+            "max_num_seqs": 128,
             "max_model_len": max_model_len,
             "prompt_length": 1024,
             "response_length": 2048,
@@ -195,7 +198,7 @@ def _build_configs(
             # 只拿 config/tokenizer 调流程时用 dummy：vLLM 按 config 随机初始化
             # 参数，不读任何 safetensors（显存/权重量仍按真实 config 走）。
             "load_format": os.environ.get("VERL_OMNI_SMOKE_LOAD_FORMAT", "auto"),
-            "enforce_eager": True,
+            "enforce_eager": enforce_eager,
             "enable_chunked_prefill": False,
             "enable_prefix_caching": False,
             "disable_log_stats": True,
@@ -236,6 +239,7 @@ async def make_server(
     duplex_initial_user_text: Optional[str] = None,
     duplex_ref_audio: Optional[str] = None,
     print_unit_io: bool = False,
+    enforce_eager: bool = False,
 ) -> vLLMOmniHttpServer:
     """Boot the engine in-process through the server's real launch path."""
     # The minicpmo_4_5 duplex deploy overlay is selected by pipeline_mode in
@@ -258,6 +262,7 @@ async def make_server(
         duplex_initial_user_text=duplex_initial_user_text,
         duplex_ref_audio=duplex_ref_audio,
         print_unit_io=print_unit_io,
+        enforce_eager=enforce_eager,
     )
     num_devices = len([d for d in devices.split(",") if d.strip()])
     server = vLLMOmniHttpServer(
@@ -532,6 +537,36 @@ async def run_driver_overlap(
         assert result.final_audio is not None
 
 
+def _pctl(values: list[float], q: float) -> float:
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def _log_perf_stats(label: str, latencies: list[float], noun: str = "units") -> dict[str, float]:
+    """延迟统计（ms）：mean/p50/p95；mean 是输入列表的均值，语义跟口径走
+    （driver continuous 喂 per-unit 耗时 → ms/unit；strategy 喂每轮
+    完整请求 wall → ms/请求）。"""
+    if not latencies:
+        _log("[%-16s] perf: no %s fed", label, noun)
+        return {}
+    stats = {
+        "mean": sum(latencies) / len(latencies),
+        "p50": _pctl(latencies, 0.50),
+        "p95": _pctl(latencies, 0.95),
+    }
+    _log(
+        "[%-16s] perf: %s=%d mean=%.1fms p50=%.1fms p95=%.1fms",
+        label,
+        noun,
+        len(latencies),
+        stats["mean"],
+        stats["p50"],
+        stats["p95"],
+    )
+    return stats
+
+
 async def run_driver_continuous(
     engine: Any,
     wavs: list[str],
@@ -544,6 +579,9 @@ async def run_driver_continuous(
     decision_token_ids: Optional[dict[str, int]] = None,
     vocab_size: int = _ENGINE_VOCAB_SIZE,
     max_empty_polls: int = 40,
+    perf_rounds: int = 2,
+    perf_warmup_rounds: int = 1,
+    perf_concurrency: Optional[list[int]] = None,
 ) -> None:
     """Drive one unsegmented stream: no turn segmentation.
 
@@ -555,97 +593,148 @@ async def run_driver_continuous(
     ``is_speech`` is left to the driver's VAD so the flags come from the audio,
     matching ``DuplexStrategy``.
     """
-    driver = await _make_driver(
-        engine,
-        "smoke-driver-continuous",
-        probe or None,
-        session_config=session_config,
-        decision_token_ids=decision_token_ids,
-        max_empty_polls=max_empty_polls,
-        tokenizer=tokenizer,
-    )
-    started = time.monotonic()
-    silence = np.zeros(driver._input_sample_rate_hz, dtype=np.float32)
-    rows: list[tuple[str, Any]] = []
-
-    async def feed(unit: np.ndarray, kind: str, *, is_speech: Optional[bool]) -> Any:
-        record = await driver.feed_unit(unit.tobytes(), is_speech=is_speech, max_units=max_units)
-        if record is not None:
-            rows.append((kind, record))
-        return record
-
-    for unit in _unitized(wavs[0], driver._input_sample_rate_hz):
-        await feed(unit, "speech", is_speech=None)
-
-    # Run the silence clock until the model yields, capped by max_units.
-    spoke = any(row.decision == "speak" for _, row in rows)
-    for _ in range(max_units):
-        record = await feed(silence, "silence", is_speech=False)
-        if record is None:
-            break
-        if spoke and record.decision == "listen":
-            break
-        spoke = spoke or record.decision == "speak"
-
-    # Close the stream with the single commit of continuous mode.
-    closing = await driver.feed_unit(
-        silence.tobytes(), is_speech=False, final=True, max_units=max_units + 1
-    )
-    if closing is not None:
-        rows.append(("final", closing))
-    await driver.drain_remaining()
-    await driver.close()
-    result = driver.result()
-    wall = time.monotonic() - started
-
-    for kind, row in rows:
-        _log(
-            "[%-16s]   unit=%03d kind=%-7s decision=%-7s new_tokens=%2d total=%d",
-            "continuous",
-            row.unit_idx,
-            kind,
-            row.decision or "none",
-            len(row.token_ids),
-            row.cumulative_token_count,
+    async def _session(level: int, round_index: int, session_index: int) -> list[float]:
+        label = (
+            "continuous"
+            if level == 1 and perf_rounds == 1
+            else "continuous-c%d-r%d-s%d" % (level, round_index + 1, session_index + 1)
         )
-        if tokenizer is not None:
+        driver = await _make_driver(
+            engine,
+            "smoke-driver-continuous-c%d-r%d-s%d" % (level, round_index + 1, session_index + 1),
+            probe or None,
+            session_config=session_config,
+            decision_token_ids=decision_token_ids,
+            max_empty_polls=max_empty_polls,
+            tokenizer=tokenizer,
+        )
+        started = time.monotonic()
+        silence = np.zeros(driver._input_sample_rate_hz, dtype=np.float32)
+        rows: list[tuple[str, Any]] = []
+        latencies: list[float] = []
+
+        async def feed(unit: np.ndarray, kind: str, *, is_speech: Optional[bool]) -> Any:
+            unit_started = time.monotonic()
+            record = await driver.feed_unit(unit.tobytes(), is_speech=is_speech, max_units=max_units)
+            if record is not None:
+                rows.append((kind, record))
+                latencies.append((time.monotonic() - unit_started) * 1000.0)
+            return record
+
+        for unit in _unitized(wavs[0], driver._input_sample_rate_hz):
+            await feed(unit, "speech", is_speech=None)
+
+        # Run the silence clock until the model yields, capped by max_units.
+        spoke = any(row.decision == "speak" for _, row in rows)
+        for _ in range(max_units):
+            record = await feed(silence, "silence", is_speech=False)
+            if record is None:
+                break
+            if spoke and record.decision == "listen":
+                break
+            spoke = spoke or record.decision == "speak"
+
+        # Close the stream with the single commit of continuous mode.
+        closing_started = time.monotonic()
+        closing = await driver.feed_unit(
+            silence.tobytes(), is_speech=False, final=True, max_units=max_units + 1
+        )
+        if closing is not None:
+            rows.append(("final", closing))
+            latencies.append((time.monotonic() - closing_started) * 1000.0)
+        await driver.drain_remaining()
+        await driver.close()
+        result = driver.result()
+        wall = time.monotonic() - started
+
+        for kind, row in rows:
             _log(
-                "[%-16s]     in_text=%r out_text=%r",
-                "continuous",
-                _decoded_units(tokenizer, row.input_token_ids),
-                tokenizer.decode(row.token_ids, skip_special_tokens=False),
+                "[%-16s]   unit=%03d kind=%-7s decision=%-7s new_tokens=%2d total=%d",
+                label,
+                row.unit_idx,
+                kind,
+                row.decision or "none",
+                len(row.token_ids),
+                row.cumulative_token_count,
             )
-    speech_rows = [row for _, row in rows if row.is_speech]
-    onset = next((row.unit_idx for _, row in rows if row.is_speech), None)
-    # Stop latency: first non-speak decision after the model has claimed the
-    # floor following the user-speech onset.
-    stop_distance = None
-    spoke = False
-    for _, row in rows:
-        if onset is None or row.unit_idx <= onset:
-            continue
-        if row.decision == "speak":
-            spoke = True
-            continue
-        if spoke and row.decision is not None:
-            stop_distance = row.unit_idx - onset
-            break
-    _log(
-        "[%-16s] units=%d speech_units=%d speak_during_speech=%d listen_during_speech=%d onset=%s stop_distance=%s truncated=%s",
-        "continuous",
-        len(rows),
-        len(speech_rows),
-        sum(1 for row in speech_rows if row.decision == "speak"),
-        sum(1 for row in speech_rows if row.decision == "listen"),
-        onset,
-        stop_distance,
-        result.max_units_truncated,
-    )
-    _report_session("continuous", result, wall, tokenizer=tokenizer, vocab_size=vocab_size)
-    assert rows, "continuous scenario fed no units"
-    assert len(result.timeline) == len(rows), "timeline rows must match fed units"
-    if expect_audio:
-        assert result.final_audio is not None
+            if tokenizer is not None:
+                _log(
+                    "[%-16s]     in_text=%r out_text=%r",
+                    label,
+                    _decoded_units(tokenizer, row.input_token_ids),
+                    tokenizer.decode(row.token_ids, skip_special_tokens=False),
+                )
+        speech_rows = [row for _, row in rows if row.is_speech]
+        onset = next((row.unit_idx for _, row in rows if row.is_speech), None)
+        # Stop latency: first non-speak decision after the model has claimed the
+        # floor following the user-speech onset.
+        stop_distance = None
+        spoke = False
+        for _, row in rows:
+            if onset is None or row.unit_idx <= onset:
+                continue
+            if row.decision == "speak":
+                spoke = True
+                continue
+            if spoke and row.decision is not None:
+                stop_distance = row.unit_idx - onset
+                break
+        _log(
+            "[%-16s] units=%d speech_units=%d speak_during_speech=%d listen_during_speech=%d onset=%s stop_distance=%s truncated=%s",
+            label,
+            len(rows),
+            len(speech_rows),
+            sum(1 for row in speech_rows if row.decision == "speak"),
+            sum(1 for row in speech_rows if row.decision == "listen"),
+            onset,
+            stop_distance,
+            result.max_units_truncated,
+        )
+        _report_session(label, result, wall, tokenizer=tokenizer, vocab_size=vocab_size)
+        assert rows, "continuous scenario fed no units"
+        assert len(result.timeline) == len(rows), "timeline rows must match fed units"
+        if expect_audio:
+            assert result.final_audio is not None
+        return latencies
+
+    levels = perf_concurrency or [1]
+    if perf_rounds <= perf_warmup_rounds:
+        _log(
+            "[%-16s] perf: --perf-rounds=%d <= --perf-warmup-rounds=%d; no stats rounds",
+            "continuous",
+            perf_rounds,
+            perf_warmup_rounds,
+        )
+    for level in levels:
+        level_round_means: list[float] = []
+        for round_index in range(perf_rounds):
+            # 并发 session 同 gather 起跑（batch 语义）。
+            session_latencies = await asyncio.gather(
+                *(_session(level, round_index, i) for i in range(level))
+            )
+            pooled = [v for lat in session_latencies for v in lat]
+            round_label = (
+                "continuous"
+                if level == 1 and perf_rounds == 1
+                else "continuous-c%d-r%d" % (level, round_index + 1)
+            )
+            if round_index < perf_warmup_rounds:
+                # warmup 轮整轮丢掉（吸收 JIT/graph-capture 编译），不进统计。
+                _log("[%-16s] perf: warmup round discarded (units=%d)", round_label, len(pooled))
+                continue
+            stats = _log_perf_stats(round_label, pooled)
+            if stats:
+                level_round_means.append(stats["mean"])
+        if len(level_round_means) > 1:
+            _log(
+                "[%-16s] perf across %d stats rounds @c%d: mean-of-mean=%.1fms spread=%.1f-%.1fms",
+                "continuous",
+                len(level_round_means),
+                level,
+                sum(level_round_means) / len(level_round_means),
+                min(level_round_means),
+                max(level_round_means),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +751,7 @@ async def run_strategy_scenario(
     expect_audio: bool = True,
     stage0_temperature: Optional[float] = None,
     ref_audio: Optional[str] = None,
+    perf_rounds: int = 1,
 ) -> None:
     sampling_params: dict[str, Any] = {}
     if probe:
@@ -677,15 +767,19 @@ async def run_strategy_scenario(
     mm_processor_kwargs = None
     if ref_audio:
         mm_processor_kwargs = {"duplex_meta": {"ref_audio": ref_audio}}
-    started = time.monotonic()
-    output = await server.generate(
-        prompt_ids=[],
-        sampling_params=sampling_params,
-        request_id="smoke-strategy-single",
-        audio_data=audio_data,
-        mm_processor_kwargs=mm_processor_kwargs,
-    )
-    elapsed = time.monotonic() - started
+    walls_ms: list[float] = []
+    output: Any = None
+    for round_index in range(perf_rounds):
+        started = time.monotonic()
+        output = await server.generate(
+            prompt_ids=[],
+            sampling_params=sampling_params,
+            request_id="smoke-strategy-single-r%d" % (round_index + 1),
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
+        walls_ms.append((time.monotonic() - started) * 1000.0)
+    elapsed = (sum(walls_ms) / len(walls_ms) / 1000.0) if walls_ms else 0.0
     fields = output.extra_fields
     audio = fields.get("final_audio")
     duration_s = audio.size / fields.get("final_audio_sample_rate_hz") if audio is not None else None
@@ -720,6 +814,7 @@ async def run_strategy_scenario(
             aligned,
             fields.get("has_old_log_probs"),
         )
+    _log_perf_stats("strategy-%s" % scenario, walls_ms, noun="requests")
     assert token_ids, f"strategy {scenario}: no stage-0 tokens in the TokenOutput"
     if expect_audio:
         assert audio is not None and audio.size > 0, f"strategy {scenario}: no final audio"
@@ -799,7 +894,16 @@ async def _run(
     max_units: int = 160,
     max_empty_polls: int = 40,
     print_unit_io: bool = False,
+    enforce_eager: bool = False,
+    perf_rounds: int = 2,
+    perf_warmup_rounds: int = 1,
+    perf_concurrency: str = "1",
 ) -> None:
+    if enforce_eager:
+        # --enforce-eager：rollout 的 enforce_eager=True 要投影进 deploy stage
+        # 得过 _server_patch 的钥匙（只认 HUANYU_GRAPH_MODE）；缺省 graph 口径
+        # 下不投影，deploy yaml 的 cudagraph 配置说了算。
+        os.environ["HUANYU_GRAPH_MODE"] = "1"
     server = await make_server(
         mode=mode,
         devices=devices,
@@ -811,6 +915,7 @@ async def _run(
         duplex_initial_user_text=initial_user_text,
         duplex_ref_audio=ref_audio,
         print_unit_io=print_unit_io,
+        enforce_eager=enforce_eager,
     )
     _log(
         "engine booted: strategy=%s pipeline_name=%s pipeline_mode=%s",
@@ -900,6 +1005,11 @@ async def _run(
                             "decision_token_ids": decision_token_ids,
                             "max_units": max_units,
                             "max_empty_polls": max_empty_polls,
+                            "perf_rounds": perf_rounds,
+                            "perf_warmup_rounds": perf_warmup_rounds,
+                            "perf_concurrency": [
+                                int(x) for x in str(perf_concurrency).split(",") if x.strip()
+                            ],
                         }
                         if name == "continuous"
                         else {}
@@ -916,11 +1026,12 @@ async def _run(
         await run_strategy_scenario(
             server,
             wavs,
-            probe,
             scenario,
+            probe,
             expect_audio=expect_audio,
             stage0_temperature=(stage0_sampling or {}).get("temperature"),
             ref_audio=ref_audio,
+            perf_rounds=perf_rounds,
         )
     finally:
         # Engine worker threads keep the interpreter alive and the NPU memory
@@ -1035,6 +1146,32 @@ def main() -> None:
         action="store_true",
         help="引擎侧逐 unit in/out 打印（TP0），grep '[duplex unit-io'",
     )
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        help="eager 口径（自动置 HUANYU_GRAPH_MODE=1 走投影链）；缺省 = deploy yaml 的 "
+        "cudagraph 配置说了算（graph 口径）",
+    )
+    parser.add_argument(
+        "--perf-rounds",
+        type=int,
+        default=2,
+        help="完整推理（一次完整请求 = 一轮）跑几轮；逐轮 mean/p50/p95 + 跨轮均值",
+    )
+    parser.add_argument(
+        "--perf-warmup-rounds",
+        type=int,
+        default=1,
+        help="前 M 轮整轮丢掉（warmup，吸收 JIT/graph-capture 编译）；统计轮 = "
+        "rounds - warmup_rounds，其全部 unit 入统计",
+    )
+    parser.add_argument(
+        "--perf-concurrency",
+        type=str,
+        default="1",
+        help="并发 session 数列表（逗号分隔，如 1,2,4,8）；每级跑 --perf-rounds 轮。"
+        "引擎 max_num_seqs 封顶，超出的 session 排队",
+    )
     args = parser.parse_args()
 
     stage0_sampling: dict[str, Any] = {}
@@ -1065,6 +1202,10 @@ def main() -> None:
             args.max_units,
             args.max_empty_polls,
             args.print_unit_io,
+            args.enforce_eager,
+            args.perf_rounds,
+            args.perf_warmup_rounds,
+            args.perf_concurrency,
         )
     )
 

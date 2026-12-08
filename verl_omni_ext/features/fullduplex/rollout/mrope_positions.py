@@ -5,8 +5,6 @@ contents cannot reconstruct positions of earlier frames. Keep only CPU integer
 positions on the native session state; they disappear with the session.
 """
 from contextvars import ContextVar
-import json
-import os
 
 import numpy as np
 import torch
@@ -97,12 +95,4 @@ def canvas_positions(self, token_ids, vision_tgt_sizes, *, device):
         positions = append_positions(state, token_ids, grids, start_id, end_id, offset,
                                      (duplex.get("epoch"), duplex.get("seq")))
     delta = int(positions.max()) + 1 - len(token_ids) if positions.size else 0
-    dump_dir = os.environ.get("VLLM_OMNI_MROPE_DUMP_DIR", "").strip()
-    if dump_dir and context is not None:
-        os.makedirs(dump_dir, exist_ok=True)
-        row = dict(session_id=duplex.get("session_id"), seq=duplex.get("seq"), offset=offset,
-                   input_tokens=list(token_ids), grids=[[int(v) for v in g] for g in grids],
-                   positions=positions.tolist(), delta=delta)
-        with open(os.path.join(dump_dir, f"canvas_{os.getpid()}.jsonl"), "a") as handle:
-            handle.write(json.dumps(row) + "\n")
     return torch.from_numpy(positions).long().to(device), delta

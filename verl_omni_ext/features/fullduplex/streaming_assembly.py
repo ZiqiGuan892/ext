@@ -243,49 +243,6 @@ def build_system_prompt_ids(
     return prompt_ids, trimmed_ref, ref_tokens
 
 
-def build_unit_input_ids(
-    token_ids: DuplexTokenIds,
-    *,
-    unit_index: int,
-    audio_tokens: int,
-    include_unit_frames: bool = True,
-) -> list[int]:
-    """一个 unit 的观察 token：unit 帧 + 音频 span（mask=0）。
-
-    引擎侧第 0 个 unit 以 ``<unit>`` 开头，后续 unit 以 ``</unit><unit>``
-    开头；这里保持一致。音频 span 使用训练 processor 的
-    ``<|audio_start|> + <unk>×n + <|audio_end|>``。
-    """
-    parts: list[int] = []
-    if include_unit_frames:
-        if unit_index > 0:
-            parts.append(token_ids.unit_end)
-        parts.append(token_ids.unit)
-    if audio_tokens < 0:
-        raise ValueError(f"audio_tokens must be non-negative, got {audio_tokens}")
-    parts.append(token_ids.audio_start)
-    parts.extend([token_ids.audio_placeholder] * int(audio_tokens))
-    parts.append(token_ids.audio_end)
-    return parts
-
-
-def _unit_audio(waveform: Any, unit_index: int, unit_samples: int) -> Any:
-    """取第 unit_index 个 1 s 音频；尾部不足补零（与 engine ``_unitize_waveform`` 一致）。"""
-    import numpy as np
-
-    array = np.ascontiguousarray(np.asarray(waveform, dtype=np.float32).reshape(-1))
-    start = int(unit_index) * int(unit_samples)
-    if start >= array.size:
-        raise IndexError(
-            f"duplex streaming assembly: unit {unit_index} starts at {start}, "
-            f"but waveform has only {array.size} samples"
-        )
-    unit = array[start : start + int(unit_samples)]
-    if unit.size < unit_samples:
-        unit = np.pad(unit, (0, int(unit_samples) - unit.size))
-    return np.ascontiguousarray(unit, dtype=np.float32)
-
-
 @dataclass
 class StreamingAssemblyResult:
     """逐 unit 拼接结果；字段与 ``AgentLoopOutput`` 直接对接。"""
@@ -554,16 +511,15 @@ def _assemble_exact_stream(
     response_length: int,
     unit_samples: int,
     sample_rate: int,
-    allow_truncation: bool,
     max_units: Optional[int],
     stream_token_ids: Sequence[int],
     ids: DuplexTokenIds,
 ) -> StreamingAssemblyResult:
-    """exact-stream 模式：按引擎真实流逐 token 重建训练序列。
+    """按引擎真实流逐 token 重建训练序列。
 
     引擎流（``duplex_stream_token_ids`` = 调度器 ``req_state.prompt_token_ids``
-    的末次快照，``VLLM_OMNI_REAL_STREAM=1`` 时 worker 逐 forward 发布）的结构
-    实测（2026-11-18，g16s3 对拍 32/32 EXACT）：
+    的末次快照，worker 逐 forward 发布）的结构实测（2026-11-18，g16s3 对拍
+    32/32 EXACT）：
 
     - 输入位置（context 文本、ref audio、每 unit 的音频）在流里全部是
       ``<unit>`` 预留槽（不透明，真实内容走 embedding），槽位数 =
@@ -799,7 +755,7 @@ def _assemble_exact_stream(
         obs_lens = [len(row_obs[i]) for i in range(row_i)]
         units_in_stream = sum(1 for t in stream if t == ids.unit)
         slots_for_units = units_in_stream - prefix_len
-        logger.error(
+        logger.warning(
             "duplex streaming assembly (exact): stream diagnosis — "
             "stream_tokens=%d units_in_stream=%d units_in_timeline=%d "
             "response_ids=%d units_kept_timeline=%d | "
@@ -822,7 +778,7 @@ def _assemble_exact_stream(
             prefix_len + int(round(consumed_obs / row_i * total_units)) if row_i else 0,
         )
         if obs_lens:
-            logger.error(
+            logger.debug(
                 "duplex streaming assembly (exact): obs_len head=%s tail=%s (unit 0..%d)",
                 obs_lens[:8],
                 obs_lens[-8:],
@@ -878,15 +834,12 @@ def _assemble_exact_stream(
             break
         seg_len = sum(len(row_obs[i]) for i in batch_rows) + len(gen_toks)
         if len(prompt_ids) + len(response_ids) + seg_len > int(response_length):
-            if not allow_truncation:
-                raise RuntimeError(
-                    "duplex streaming assembly (exact): response budget exceeded at unit "
-                    f"{consumed}: prompt={len(prompt_ids)} + response={len(response_ids) + seg_len} > "
-                    f"response_length={response_length}. Increase MAX_RESPONSE_LENGTH "
-                    "(133 s 样本建议 >= 4096) or set DUPLEX_STREAMING_ALLOW_TRUNCATION=1."
-                )
-            truncated = True
-            break
+            raise RuntimeError(
+                "duplex streaming assembly (exact): response budget exceeded at unit "
+                f"{consumed}: prompt={len(prompt_ids)} + response={len(response_ids) + seg_len} > "
+                f"response_length={response_length}. Increase MAX_RESPONSE_LENGTH "
+                "(133 s 样本建议 >= 4096)."
+            )
         for i in batch_rows:
             row = timeline[i]
             group_input_ids, span_tokens = _normalize_engine_observation(row_obs[i], ids)
@@ -932,14 +885,11 @@ def _assemble_exact_stream(
     if not truncated:
         while gen_ptr < len(gen_queue):
             if len(prompt_ids) + len(response_ids) >= int(response_length):
-                if not allow_truncation:
-                    raise RuntimeError(
-                        "duplex streaming assembly (exact): response budget exceeded in the "
-                        f"unfed tail ({len(gen_queue) - gen_ptr} tokens left); increase "
-                        "MAX_RESPONSE_LENGTH or set DUPLEX_STREAMING_ALLOW_TRUNCATION=1."
-                    )
-                truncated = True
-                break
+                raise RuntimeError(
+                    "duplex streaming assembly (exact): response budget exceeded in the "
+                    f"unfed tail ({len(gen_queue) - gen_ptr} tokens left); increase "
+                    "MAX_RESPONSE_LENGTH."
+                )
             pair_token, pair_lp = gen_queue[gen_ptr]
             gen_ptr += 1
             response_ids.append(pair_token)
@@ -974,320 +924,39 @@ def assemble_streaming_sequence(
     response_length: int = 4096,
     unit_samples: int = 15360,
     sample_rate: int = 16000,
-    include_unit_frames: bool = True,
-    allow_truncation: bool = False,
-    drop_listen_out: bool = False,
-    engine_order: bool = False,
-    exact_stream: bool = False,
     stream_token_ids: Optional[Sequence[int]] = None,
     max_units: Optional[int] = None,
-    audio_group_units: int = 1,
-    observation_source: str = "synthetic",
     token_ids: Optional[DuplexTokenIds] = None,
 ) -> StreamingAssemblyResult:
-    """按 ``prompt + [unit input(0) + unit output(1)]*`` 拼接训练序列。
+    """按引擎真实 token 流逐 token 重建 ``prompt + [unit input(0) + unit output(1)]*``。
 
     - ``timeline`` 每行必须带 ``token_ids``（该 unit 新生成的 token）。
-    - ``observation_source="engine"`` 时使用 ``timeline[row]["input_token_ids"]``
-      作为该 unit 的观测区（mask=0），并去掉第 0 个 unit 里附带的 session
-      前缀；音频 span 内部的引擎占位符统一成训练 processor 的占位符。
-      该模式要求 ``audio_group_units=1``：引擎观测是逐 unit 的，合并音视频
-      span 后无法再逐 unit 对齐。默认 ``"synthetic"`` 保持旧行为。
     - ``audios`` 的顺序与训练 input_ids 中的 audio span 一一对应：
       ``[ref_audio?] + [unit0_audio, unit1_audio, ...]``。
-    - 预算不足时默认抛错（避免静默截断 reward 覆盖的 unit）；显式
-      ``allow_truncation=True`` 时在 unit 边界停止并标记 ``truncated``。
+    - 预算不足时抛错（避免静默截断 reward 覆盖的 unit）。
     """
-    if observation_source not in ("synthetic", "engine"):
-        raise ValueError(
-            f"duplex streaming assembly: observation_source must be 'synthetic' or 'engine', "
-            f"got {observation_source!r}"
-        )
     ids = token_ids or DuplexTokenIds.resolve(tokenizer, processor)
-    if drop_listen_out and ids.listen < 0:
+    # 结构守卫：需要真实流 + 特殊 token 全部可解析。
+    if not stream_token_ids:
         raise ValueError(
-            "duplex streaming assembly: DUPLEX_STREAMING_DROP_LISTEN_OUT=1 but the "
-            "<|listen|> token id cannot be resolved from the tokenizer"
+            "duplex streaming assembly: the engine real stream is required "
+            "(duplex_stream_token_ids); the engine must publish req_state.prompt_token_ids"
         )
-    if engine_order and (ids.speak < 0 or ids.chunk_eos < 0):
+    if ids.unit < 0 or ids.listen < 0 or ids.chunk_eos < 0 or ids.turn_eos < 0:
         raise ValueError(
-            "duplex streaming assembly: DUPLEX_STREAMING_ENGINE_ORDER=1 but <|speak|> "
-            "or <|chunk_eos|> cannot be resolved from the tokenizer"
+            "duplex streaming assembly: requires <unit>/<|listen|>/"
+            "<|chunk_eos|>/<|turn_eos|> resolvable from the tokenizer"
         )
-    if exact_stream and engine_order:
-        raise ValueError(
-            "duplex streaming assembly: DUPLEX_STREAMING_EXACT_STREAM=1 supersedes "
-            "DUPLEX_STREAMING_ENGINE_ORDER; unset ENGINE_ORDER"
-        )
-    if exact_stream:
-        # exact 模式结构守卫：需要真实流 + engine 观测 + 特殊 token 全部可解析。
-        # drop_listen_out 被 token 级跳过收编（更正确），显式声明不冲突。
-        if not stream_token_ids:
-            raise ValueError(
-                "duplex streaming assembly: DUPLEX_STREAMING_EXACT_STREAM=1 requires the "
-                "engine real stream (duplex_stream_token_ids); enable VLLM_OMNI_REAL_STREAM=1 "
-                "on the engine side"
-            )
-        if observation_source != "engine":
-            raise ValueError(
-                "duplex streaming assembly: DUPLEX_STREAMING_EXACT_STREAM=1 requires "
-                f"DUPLEX_STREAMING_OBSERVATION_SOURCE=engine (got {observation_source!r})"
-            )
-        if ids.unit < 0 or ids.listen < 0 or ids.chunk_eos < 0 or ids.turn_eos < 0:
-            raise ValueError(
-                "duplex streaming assembly: DUPLEX_STREAMING_EXACT_STREAM=1 but <unit>/<|listen|>/"
-                "<|chunk_eos|>/<|turn_eos|> cannot be resolved from the tokenizer"
-            )
-        return _assemble_exact_stream(
-            timeline=timeline,
-            waveform=waveform,
-            system_prompt_ids=system_prompt_ids,
-            ref_audio=ref_audio,
-            output_log_probs=output_log_probs,
-            response_length=response_length,
-            unit_samples=unit_samples,
-            sample_rate=sample_rate,
-            allow_truncation=allow_truncation,
-            max_units=max_units,
-            stream_token_ids=stream_token_ids,
-            ids=ids,
-        )
-    prompt_ids = list(system_prompt_ids)
-    ref_trimmed = _trim_ref_audio(ref_audio) if ref_audio is not None else None
-    if ref_trimmed is not None and int(ref_trimmed.size) == 0:
-        ref_trimmed = None
-    ref_tokens = audio_token_count(len(ref_trimmed)) if ref_trimmed is not None else 0
-
-    audios: list[Any] = [ref_trimmed] if ref_trimmed is not None else []
-    response_ids: list[int] = []
-    response_mask: list[int] = []
-    response_logprobs: list[float] = []
-    kept_timeline: list[dict[str, Any]] = []
-    logprob_cursor = 0
-    logprobs_usable = output_log_probs is not None
-
-    if logprobs_usable:
-        expected_logprobs = sum(len(row.get("token_ids") or []) for row in timeline)
-        if len(output_log_probs) != expected_logprobs:
-            logger.warning(
-                "duplex streaming assembly: output logprobs length %d != generated token length %d; "
-                "dropping rollout logprobs (trainer will recompute)",
-                len(output_log_probs),
-                expected_logprobs,
-            )
-            logprobs_usable = False
-
-    truncated = False
-    required = len(prompt_ids)
-    group_size = max(1, int(audio_group_units or 1))
-    if observation_source == "engine" and group_size != 1:
-        raise ValueError(
-            "duplex streaming assembly: observation_source='engine' requires audio_group_units=1; "
-            f"got {group_size}. Per-unit engine observations cannot be merged into group spans."
-        )
-    if drop_listen_out and group_size != 1:
-        raise ValueError(
-            "duplex streaming assembly: drop_listen_out requires audio_group_units=1 "
-            f"(got {group_size}); listen skipping is per-unit semantics and merged group "
-            "spans cannot keep logprob pairing exact."
-        )
-    if engine_order and group_size != 1:
-        raise ValueError(
-            "duplex streaming assembly: engine_order requires audio_group_units=1 "
-            f"(got {group_size}); out regrouping is per-unit semantics."
-        )
-    engine_pending_marker = None
-    total_units = len(timeline)
-    max_units_int = int(max_units) if max_units is not None and int(max_units) > 0 else None
-
-    for group_start in range(0, total_units, group_size):
-        # 显式 unit 上限：用于大规模/长样本的内存与形状排查。它是“有意截断”，
-        # 不受 allow_truncation 影响；reward 侧会按 kept_units 裁剪。
-        if max_units_int is not None and group_start >= max_units_int:
-            truncated = True
-            break
-        group_end = min(group_start + group_size, total_units)
-        if max_units_int is not None:
-            group_end = min(group_end, max_units_int)
-        group_rows = list(timeline[group_start:group_end])
-        if not group_rows:
-            break
-
-        out_ids: list[int] = []
-        for row in group_rows:
-            row_ids = list(row.get("token_ids") or [])
-            if not row_ids and int(row.get("new_tokens") or 0) > 0:
-                raise ValueError(
-                    "duplex streaming assembly: timeline row has new_tokens>0 but no token_ids; "
-                    "update DuplexStrategy.process_output to emit token_ids"
-                )
-            out_ids.extend(row_ids)
-
-        # listen-only 输出可排除出 loss。引擎在下一 unit 重注入它时，下面仍保留
-        # 真实观测中的 listen（mask=0），确保后续生成 token 的上下文完全一致。
-        # 平铺 logprob 游标必须按原始长度推进：output_log_probs 覆盖所有 timeline
-        # 行（含 listen 行），错位推进会污染后续 speak token 的 logprob 配对。
-        raw_out_ids = out_ids
-        if drop_listen_out and out_ids == [ids.listen]:
-            out_ids = []
-
-        # ==== 实验性（临时验证，勿用于生产）：按引擎真实流序重排 out ====
-        # 2026-11-17 mrope 实测：引擎真实流里每个语音回合 = [speak 标记 + 文本]
-        # 相邻（标记在文本前）；timeline 却把文本归到下一 unit 的输出、标记挂在
-        # 文本之后（[text, chunk_eos, speak]），标记与它的文本被 unit 音频隔开——
-        # 这是 listen 修复之后残留的训推不一致根因。ENGINE_ORDER=1 时把前一行挂
-        # 起的 speak 标记与本行文本相邻拼接（logprob 随 token 走），chunk_eos
-        # 不入序列（引擎流里没有它）。未知形态整行原样输出，防静默错位。
-        out_pair = None
-        if engine_order:
-            row_lps = None
-            if logprobs_usable:
-                row_lps = [float(v) for v in output_log_probs[logprob_cursor : logprob_cursor + len(raw_out_ids)]]
-                logprob_cursor += len(raw_out_ids)
-            toks = list(raw_out_ids)
-            if toks and len(toks) >= 3 and toks[-1] == ids.speak and toks[-2] == ids.chunk_eos:
-                text_toks = toks[:-2]
-                head_toks = [engine_pending_marker[0]] if engine_pending_marker else []
-                if row_lps:
-                    head_lps = [engine_pending_marker[1]] if engine_pending_marker else []
-                    out_pair = list(zip(head_toks + text_toks, head_lps + row_lps[:-2]))
-                    engine_pending_marker = (toks[-1], row_lps[-1])
-                else:
-                    out_pair = list(zip(head_toks + text_toks, [0.0] * (len(head_toks) + len(text_toks))))
-                    engine_pending_marker = (toks[-1], 0.0)
-            elif toks and toks == [ids.speak]:
-                engine_pending_marker = (toks[0], row_lps[0] if row_lps else 0.0)
-                out_pair = []
-            elif toks and toks == [ids.listen]:
-                out_pair = []  # 引擎把 listen 当静默不入流
-            else:
-                out_pair = list(zip(toks, row_lps if row_lps else [0.0] * len(toks)))
-            out_ids = [t for t, _ in out_pair]
-
-        # group_size=1 时与逐 unit 语义完全一致；>1 时把连续 unit 合成一个
-        # audio span，降低 encoder chunk / insertion span 数量（稳定性模式）。
-        group_audio = _group_audio(waveform, group_start, len(group_rows), unit_samples)
-        if observation_source == "engine":
-            # 引擎观测是逐 unit 真值：第 0 个 unit 的 input_token_ids 还带 session
-            # 前缀（探针确认 = prompt 长度），后面 unit 只有本 unit 的
-            # ``<unit><|audio_start|>×12<|audio|><|audio_end|>``。
-            row = group_rows[0]
-            raw_observation = [int(token) for token in (row.get("input_token_ids") or [])]
-            if not raw_observation:
-                raise ValueError(
-                    "duplex streaming assembly: observation_source='engine' requires "
-                    f"input_token_ids on every timeline row; unit {group_start} is empty"
-                )
-            if group_start == 0 and raw_observation and raw_observation[0] != ids.unit:
-                prefix_len = len(prompt_ids)
-                if len(raw_observation) <= prefix_len or raw_observation[prefix_len] != ids.unit:
-                    raise ValueError(
-                        "duplex streaming assembly: cannot strip the session prefix from unit 0's "
-                        f"engine observation (prompt={prefix_len} tokens, observation={len(raw_observation)} "
-                        f"tokens, first tokens={raw_observation[:8]}); the engine session context and the "
-                        "training prompt lengths disagree"
-                    )
-                raw_observation = raw_observation[prefix_len:]
-            frame_offset = 0
-            if group_start > 0:
-                previous_ids = list(timeline[group_start - 1].get("token_ids") or [])
-                if (previous_ids and len(raw_observation) >= 3
-                        and raw_observation[0] == previous_ids[-1]
-                        and raw_observation[1:3] == [ids.unit_end, ids.unit]):
-                    # The engine re-feeds a sampled stop token which was not
-                    # decoded into KV. It is already in our previous output,
-                    # except listen-only outputs intentionally excluded from
-                    # the loss/sequence. Keep those as observed context here.
-                    if drop_listen_out and previous_ids == [ids.listen]:
-                        frame_offset = 1
-                    else:
-                        raw_observation = raw_observation[1:]
-            starts_unit = bool(raw_observation and raw_observation[0] == ids.unit)
-            starts_closure = raw_observation[frame_offset:frame_offset + 2] == [ids.unit_end, ids.unit]
-            if not starts_unit and not starts_closure:
-                raise ValueError(
-                    "duplex streaming assembly: engine observation does not start with the unit token "
-                    f"(unit {group_start}, first tokens={raw_observation[:8]})"
-                )
-            group_input_ids, span_tokens = _normalize_engine_observation(raw_observation, ids)
-            n_group_tokens = audio_token_count(len(group_audio), sampling_rate=sample_rate)
-            if span_tokens != n_group_tokens:
-                raise ValueError(
-                    "duplex streaming assembly: engine audio span length "
-                    f"{span_tokens} != training encoder tokens {n_group_tokens} for unit {group_start} "
-                    f"({len(group_audio)} samples); the training audio frontend and the engine "
-                    "audio contract disagree"
-                )
-        else:
-            n_group_tokens = audio_token_count(len(group_audio), sampling_rate=sample_rate)
-            group_input_ids = build_unit_input_ids(
-                ids,
-                unit_index=group_start // group_size,
-                audio_tokens=n_group_tokens,
-                include_unit_frames=include_unit_frames,
-            )
-        required = len(response_ids) + len(group_input_ids) + len(out_ids)
-        if len(prompt_ids) + required > int(response_length):
-            if not allow_truncation:
-                raise RuntimeError(
-                    "duplex streaming assembly: response budget exceeded at unit "
-                    f"{group_start}: prompt={len(prompt_ids)} + response={required} > "
-                    f"response_length={response_length}. Increase MAX_RESPONSE_LENGTH "
-                    "(133 s 样本建议 >= 4096) or set DUPLEX_STREAMING_ALLOW_TRUNCATION=1."
-                )
-            truncated = True
-            break
-
-        response_ids.extend(group_input_ids)
-        response_mask.extend([0] * len(group_input_ids))
-        if logprobs_usable:
-            response_logprobs.extend([0.0] * len(group_input_ids))
-
-        if out_pair is not None:
-            # engine_order：token 与 logprob 已在 transform 阶段逐个配对，游标已推进。
-            for _tok, _lp in out_pair:
-                response_ids.append(_tok)
-                response_mask.append(_generated_mask(_tok, ids))
-                if logprobs_usable:
-                    response_logprobs.append(_lp)
-        else:
-            response_ids.extend(out_ids)
-            response_mask.extend([_generated_mask(t, ids) for t in out_ids])
-            if logprobs_usable:
-                # 只取实际入序列的 out token 对应的 logprob（listen 行被丢弃时一个都不
-                # 取，否则 response_logprobs 会比 response_ids 长一个 listen 行——
-                # 2026-11-17 修复验证 run 的 301 vs 306 shape 崩溃即此）。
-                # 游标仍按 raw 长度推进：平铺 output_log_probs 覆盖所有 timeline 行
-                # （含被丢弃的 listen 行），少推进会污染后续 speak 行的配对。
-                response_logprobs.extend(
-                    float(v) for v in output_log_probs[logprob_cursor : logprob_cursor + len(out_ids)]
-                )
-                logprob_cursor += len(raw_out_ids)
-
-        audios.append(group_audio)
-        kept_timeline.extend(dict(row) for row in group_rows)
-
-        if max_units_int is not None and group_end >= max_units_int and group_end < total_units:
-            truncated = True
-            break
-
-    if engine_order and engine_pending_marker is not None:
-        # 最后一行挂起的 speak 标记没有后续文本可配对：按挂起原位追加（logprob 随行）。
-        response_ids.append(engine_pending_marker[0])
-        response_mask.append(1)
-        if logprobs_usable:
-            response_logprobs.append(engine_pending_marker[1])
-        required = len(response_ids)
-
-    return StreamingAssemblyResult(
-        prompt_ids=prompt_ids,
-        response_ids=response_ids,
-        response_mask=response_mask,
-        response_logprobs=response_logprobs if logprobs_usable else None,
-        audios=audios,
-        kept_timeline=kept_timeline,
-        kept_units=len(kept_timeline),
-        truncated=truncated,
-        required_response_length=required,
-        ref_audio_tokens=ref_tokens,
+    return _assemble_exact_stream(
+        timeline=timeline,
+        waveform=waveform,
+        system_prompt_ids=system_prompt_ids,
+        ref_audio=ref_audio,
+        output_log_probs=output_log_probs,
+        response_length=response_length,
+        unit_samples=unit_samples,
+        sample_rate=sample_rate,
+        max_units=max_units,
+        stream_token_ids=stream_token_ids,
+        ids=ids,
     )

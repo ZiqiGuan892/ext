@@ -10,11 +10,9 @@ verl 在运行时通过 reward_model.reward_manager 配置字段查找。
       reward_manager: audio_quality_reward
 """
 import asyncio
-import copy
 import logging
 import os
 import inspect
-from dataclasses import replace
 from typing import Optional
 import numpy as np
 import time
@@ -23,6 +21,7 @@ import json
 
 from verl import DataProto
 from verl_omni_ext.reward.duplex_audio.reward_plugin import RewardInput
+from verl_omni_ext.reward.trajectory_dump import dump_trajectory, enrich_timeline, project_timeline, reply_meta_header
 
 
 logger = logging.getLogger(__name__)
@@ -340,6 +339,24 @@ if register is not None and RewardManagerBase is not None:
             if evaluation:
                 diagnostics = dict(diagnostics, validation_source=evaluation['source'],
                                    validation_stratum=evaluation['stratum'])
+            identity = {"sample_id": sample.sample_id, "member": sample.member,
+                        "group_size": sample.group_size, "policy_version": sample.policy_version}
+            reply_meta_list = reply_meta if isinstance(reply_meta, list) else []
+            source = gt.get("source")
+            dump_trajectory(getattr(self, "config", None), {
+                **reply_meta_header(reply_meta_list),
+                "sample_id": sample.sample_id,
+                "source_uid": source.get("uid") if isinstance(source, dict) else None,
+                "member": sample.member,
+                "global_steps": global_steps,
+                "validate": validate,
+                "timeline": project_timeline(enrich_timeline(meta_info.get("duplex_timeline"), reply_meta_list)),
+                "reply_meta": reply_meta_list,
+                "observed_until_t": meta_info.get("observed_until_t"),
+                "reward_score": float(score),
+                "diagnostics": diagnostics,
+                "identity": identity,
+            }, validate=validate)
             result = {"reward_score": score,
                       "reward_extra_info": {"diagnostics": diagnostics,
                                             "used_for_training": usage}}
