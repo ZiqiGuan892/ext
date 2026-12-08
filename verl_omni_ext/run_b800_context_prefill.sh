@@ -8,12 +8,9 @@ if [[ -z "${PROJECT_ROOT:-}" ]]; then
 fi
 export PROJECT_ROOT
 export HUANYU_RUN_DIR="${HUANYU_RUN_DIR:-$PROJECT_ROOT/runs/huanyu_$(date +%Y%m%d_%H%M%S)_$$}"
-# An explicit empty value disables just the readable per-trajectory dump.
-export DUPLEX_ASSEMBLY_DUMP_DIR="${DUPLEX_ASSEMBLY_DUMP_DIR-$HUANYU_RUN_DIR/assembly_dump}"
 export PYTHON="${PYTHON:-python3}"
-export B800_SHARE_ROOT="${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
-export SCHEME01_TRAIN_FILE="${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train_prefill.jsonl}"
-export SCHEME01_VAL_FILE="${SCHEME01_VAL_FILE:-$B800_SHARE_ROOT/valid_prefill.jsonl}"
+export SCHEME01_TRAIN_FILE="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/train_prefill.jsonl}"
+export SCHEME01_VAL_FILE="${SCHEME01_VAL_FILE:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/valid_prefill.jsonl}"
 export SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json}"
 export MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}"
 export Q36_CKPT_DIR="$MODEL_PATH"
@@ -48,6 +45,4 @@ exec bash "$entry" "--ray-address=${RAY_ADDRESS:-auto}" \
     actor_rollout_ref.rollout.val_kwargs.do_sample=true \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
     actor_rollout_ref.rollout.val_kwargs.top_k=100 actor_rollout_ref.rollout.val_kwargs.top_p=0.8 \
-    algorithm.rollout_correction.bypass_mode=false \
-    "++ray_kwargs.ray_init.runtime_env.env_vars.DUPLEX_ASSEMBLY_DUMP_DIR=\"${DUPLEX_ASSEMBLY_DUMP_DIR}\"" \
-    "++ray_kwargs.ray_init.runtime_env.env_vars.B800_PREFILL_TRACE_DIR=\"${B800_PREFILL_TRACE_DIR:-}\"" "$@"
+    algorithm.rollout_correction.bypass_mode=false "$@"

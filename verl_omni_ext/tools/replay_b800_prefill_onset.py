@@ -72,9 +72,9 @@ def main():
     parser.add_argument('--manifest', type=Path)
     args = parser.parse_args()
     project = Path(os.environ.get('PROJECT_ROOT') or Path(__file__).resolve().parents[2]).resolve()
-    share = Path(os.environ.get('B800_SHARE_ROOT') or
-                 '/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117')
-    manifest = args.manifest or share / 'valid_prefill.jsonl'
+    manifest = args.manifest or Path(
+        '/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/valid_prefill.jsonl'
+    )
     entry = project / 'verl_omni_ext/run_b800_context_prefill.sh'
     if not entry.is_file():
         entry = project / 'run_b800_context_prefill.sh'
@@ -93,11 +93,8 @@ def main():
                TRAIN_BATCH_SIZE='8', PPO_MINI_BATCH_SIZE='8', ROLLOUT_N='8',
                ROLLOUT_MAX_NUM_SEQS='1024', DUPLEX_MAX_SESSIONS='1024',
                VAL_BEFORE_TRAIN='true', TOTAL_TRAINING_STEPS='1', RESUME_MODE='disable',
-               TEST_FREQ='-1', SAVE_FREQ='-1', B800_PREFILL_ONSET_AUDIT='1')
-    for key in ('ROLLOUT_CORR_DUMP_DIR', 'B800_PREFILL_TRACE_DIR', 'HUANYU_DUPLEX_LOGIT_DUMP_DIR'):
-        env.pop(key, None)
-    subprocess.run(['bash', str(entry), 'trainer.val_only=true', 'trainer.resume_from_path=null',
-                    '++ray_kwargs.ray_init.runtime_env.env_vars.B800_PREFILL_ONSET_AUDIT="1"'],
+               TEST_FREQ='-1', SAVE_FREQ='-1')
+    subprocess.run(['bash', str(entry), 'trainer.val_only=true', 'trainer.resume_from_path=null'],
                    cwd=project, env=env, check=True)
     result = run / 'validation_dump/0.jsonl'
     seen = set()
@@ -107,10 +104,7 @@ def main():
             raise ValueError(f'Unexpected or duplicate validation result: {key}')
         seen.add(key)
         status = d.get('scoring_failure_reason') or d.get('timing_status')
-        probe = d.get('onset_audit')
-        if status in (MISSING, 'scored') and not probe:
-            raise ValueError(f'Missing worker onset audit for {key}; check deployed reward code')
-        print(json.dumps(dict(event=key, previous=selected[key], current=status, audit=probe), ensure_ascii=False))
+        print(json.dumps(dict(event=key, previous=selected[key], current=status), ensure_ascii=False))
     if seen != selected.keys():
         raise ValueError(f'Missing validation results: {selected.keys() - seen}')
     print('Validation dump:', result)

@@ -19,7 +19,6 @@ from .prompt_expansion import install_huanyu_prompt_expansion
 from .rollout_precision import install_huanyu_rollout_precision
 from .weight_reload import bind_huanyu_weight_reload
 from .precision_policy import report_policy
-from .runtime_imports import report_native_source
 from .video_rollout import install_huanyu_video_rollout
 
 
@@ -55,7 +54,6 @@ if os.environ.get("HUANYU_GRAPH_MODE") == "1":
 if os.environ.get("HUANYU_EMBEDDING_AB_DIR", "").strip():
     from .prompt_embedding_probe import install_runtime_probe
     install_runtime_probe()
-report_native_source("inference-worker")
 # 原 fork 源码里的 RL logprob / duplex token-offset diff，按 L2 运行时注入到
 # 模型 runner 与 sampler（worker 进程内）。
 install_vllm_omni_worker_patches()

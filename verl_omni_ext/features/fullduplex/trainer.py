@@ -52,19 +52,6 @@ def _install_compute_score_metrics_patch():
 
 @register_trainer('duplex_audio_sync')
 class HuanyuFrameworkTrainer(OmniPPOTrainerSync):
-    def _compute_old_log_prob(self, batch, metrics):
-        result = super()._compute_old_log_prob(batch, metrics)
-        directory = os.getenv("B800_PREFILL_TRACE_DIR", "").strip()
-        if directory:
-            correction = self.config.algorithm.get("rollout_correction")
-            if correction and correction.get("bypass_mode", False):
-                raise ValueError("B800 actor/rollout traces require independently recomputed logprobs")
-            from .context_trace import write_actor_traces
-            fields = ["responses", "response_mask", "old_log_probs", "rollout_log_probs", "extra_fields"]
-            data = tq.kv_batch_get(keys=result.keys, partition_id=result.partition_id, select_fields=fields)
-            write_actor_traces(directory, self.global_steps, result.keys, data)
-        return result
-
     def __init__(self, config):
         super().__init__(config)
         self.missing_reward_mask =  os.environ.get("MISSING_REWARD_MASK", "").strip().lower() in ("1", "true")

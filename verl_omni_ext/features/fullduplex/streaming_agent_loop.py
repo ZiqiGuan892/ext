@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -36,7 +35,6 @@ from verl.experimental.agent_loop.agent_loop import (
     register,
 )
 
-from .prefill_assembly_dump import prefill_record, write_prefill_assembly
 from .scheme01_audio import embedding_cache_identity, uses_share_audio
 from .streaming_assembly import (
     DuplexTokenIds,
@@ -247,21 +245,11 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 ),
             )
 
-        assembly_dir = os.environ.get("DUPLEX_ASSEMBLY_DUMP_DIR", "").strip()
-        readable = None
-        if context_prefill and assembly_dir:
-            try:
-                readable = prefill_record(duplex_meta, prior_reply_units, timeline, request_id, self.tokenizer)
-            except (KeyError, TypeError, ValueError):
-                logger.exception("Could not build the prefill assembly timeline for request %s", request_id)
-
-        _probe = lambda tag, seq: logger.warning(
-            "[assembly_probe] %s len=%d head=%s tail=%s", tag, len(seq), list(seq[:16]), list(seq[-16:]))
-
-        _probe("prompt", prompt_ids)
         if context_prefill or scheme01:
             envelopes = extra.get("reply_meta") or []
             envelope = (envelopes[0].get("scheme01") or {}) if envelopes else {}
+            if context_prefill and prior_reply_units is not None and envelopes:
+                envelopes[0]["prior_reply_units"] = prior_reply_units
             prefix_units = duplex_meta["scheme01_source"]["shared_prefix_units"]
             if envelope.get("shared_prefix_units") != prefix_units or envelope.get("stop_unit") is None:
                 raise ValueError("B800 replay requires the duplex_audio builder's validated event-window boundaries")
@@ -270,30 +258,6 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             if context_prefill:
                 assembly = assemble_context_receipts(context_packet, timeline, **limits)
                 observation_source = "vllm_omni_native_receipt"
-                trace_dir = os.getenv("B800_PREFILL_TRACE_DIR", "").strip()
-                if trace_dir:
-                    import json
-                    from pathlib import Path
-                    path = Path(trace_dir) / f"{request_id}.json"
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    source = duplex_meta["scheme01_source"]
-                    trace = {
-                        "sample_id": source["sample_id"], "request_id": request_id,
-                        "session_id": context_packet["session_id"], "prompt_ids": assembly.prompt_ids,
-                        "episode_offset_ms": source["episode_offset_ms"],
-                        "reward_opportunities": source["opportunities"],
-                        "reward_target": source["ground_truth"].get("target"),
-                        "response_ids": assembly.response_ids, "response_mask": assembly.response_mask,
-                        "expected_rollout_logprobs": assembly.response_logprobs,
-                        "audio_spans": assembly.scheme01_audio_spans, "scheduled_prefills": assembly.scheduled_prefills,
-                        "context_refeeds": assembly.context_refeeds,
-                        "appends": [
-                            {key: receipt[key] for key in ("seq", "kind", "offset", "prompt_length", "sampled_ids",
-                                                            "sampled_log_probs", "sampled_trainable")}
-                            for receipt in context_packet["appends"]
-                        ],
-                    }
-                    path.write_text(json.dumps(trace) + "\n", encoding="utf-8")
             else:
                 assembly = assemble_scheme01_sequence(
                     timeline, token_ids, **limits, output_log_probs=getattr(output, "log_probs", None),
@@ -316,16 +280,6 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 token_ids=token_ids,
             )
             observation_source = "engine_stream"
-        _probe("response", assembly.response_ids)
-
-        if readable is not None and assembly_dir:
-            readable.update(prompt_length=len(assembly.prompt_ids), response_length=len(assembly.response_ids))
-            try:
-                path = write_prefill_assembly(assembly_dir, readable)
-                _log_once("assembly_dump", f"[assembly_dump] {path}")
-            except OSError:
-                logger.exception("Could not write assembly dump for request %s to %s", request_id, assembly_dir)
-
         audio_items = len(assembly.scheme01_audio_spans) if (scheme01 or context_prefill) else len(assembly.audios)
         _log_once(
             "assembly",
@@ -419,11 +373,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 duplex_waveform_sha256=request_id,
                 scheme01_input_transport=transport,
                 scheme01_audio_spans=assembly.scheme01_audio_spans,
-
                 scheme01_audio_placeholder_id=assembly.scheme01_audio_placeholder_id,
-                scheme01_embedding_digests=[
-                    row["scheme01_unit"]["encoder_input"].get("embedding_sha256") for row in timeline
-                ],
             )
         training_media = {"audios": assembly.audios}
         if context_prefill:

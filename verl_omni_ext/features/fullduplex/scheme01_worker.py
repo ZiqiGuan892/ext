@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 from contextvars import ContextVar
 from dataclasses import dataclass
-from hashlib import sha256
 
 from .scheme01_audio import INPUT_SCHEMA, LOOKAHEAD_MS, SAMPLE_RATE, UNITS_PER_SEGMENT, UNIT_SAMPLES
 from .scheme01_reference_audio import encode_reference_audio
@@ -139,20 +138,12 @@ class Append:
 
         # The share frontend hands BF16 feature rows to the language model.
         embeds = embeds.to(dtype=torch.bfloat16)
-        evidence = self.observed["encoder_input"] = {
+        self.observed["encoder_input"] = {
             "core_samples": len(core), "lookahead_samples": len(right), "valid_samples": valid,
             "encoder_final": final, "segment_end": segment_end, "eof": eof, "embedding_shape": list(embeds.shape),
-            "embedding_dtype": str(embeds.dtype), "encoder_backend": "share.HuanyuAudioFrontend",
+            "embedding_dtype": str(embeds.dtype), "encoder_backend": "HuanyuAudioFrontend",
             "encoder_trace": trace,
         }
-        if self.config.get("scheme01_audit_inputs") is True:
-            raw = _bf16_bits(embeds)
-            evidence.update({
-                "core_sha256": sha256(core.tobytes()).hexdigest(),
-                "lookahead_sha256": sha256(right.tobytes()).hexdigest(),
-                "embedding_sha256": sha256(raw.tobytes()).hexdigest(),
-                "embedding_row_sha256": [sha256(row.tobytes()).hexdigest() for row in raw],
-            })
         return embeds
 
     def finish(self, helper, state, result):
@@ -171,35 +162,5 @@ class Append:
         self.observed["input_ids"] = list(ids)
         state._scheme01_last_unit = self.observed
         state._scheme01_last_append = self.identity
-
-    def observe_scheduled_slice(self, content, offset, returned_ids, returned_embeds):
-        """Check each scheduled slice against the validated IDs and encoded audio rows."""
-        ids = self.observed["input_ids"]
-        start = offset - (len(content) - len(ids))
-        actual = returned_ids.detach().reshape(-1).tolist()
-        end = start + len(actual)
-        if start < 0 or end > len(ids) or actual != ids[start:end]:
-            raise ValueError(f"B800 runner scheduled a different token span in unit {self.index}: [{start}, {end})")
-        # finish() verified that the last 13 entries are the 12 feature rows
-        # and the closing audio token. Only inspect rows present in this slice.
-        audio_start = len(ids) - 13
-        begin, stop = max(start, audio_start), min(end, len(ids) - 1)
-        if begin < stop:
-            evidence = self.observed["encoder_input"]
-            rows = returned_embeds[begin - start : stop - start]
-            if list(rows.shape) != [stop - begin, evidence["embedding_shape"][1]]:
-                raise ValueError(f"Invalid B800 scheduled audio embedding shape in unit {self.index}")
-            raw = _bf16_bits(rows)
-            hashes = evidence["embedding_row_sha256"]
-            for i, row in enumerate(raw, begin - audio_start):
-                if sha256(row.tobytes()).hexdigest() != hashes[i]:
-                    raise ValueError(f"B800 runner audio differs from the encoder in unit {self.index}, row {i}")
-        seen = self.observed.setdefault("scheduled_input_ids", [None] * len(ids))
-        seen[start:end] = actual
-        if None in seen:
-            return False
-        self.observed["scheduled_audio_verified"] = True
-        return True
-
 
 CURRENT_APPEND: ContextVar[Append | None] = ContextVar("scheme01_stage0_append", default=None)

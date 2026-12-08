@@ -41,7 +41,6 @@ PROJECT_ROOT="${PROJECT_ROOT:-${_SCRIPT_DIR%/verl_omni_ext}}"
 PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
 RAY_ADDRESS="${RAY_ADDRESS:-auto}" # 已有集群可显式指定地址。
 MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
-B800_SHARE_ROOT="${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
 B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
 VAL_FILE="${SCHEME01_VAL_FILE:-$B800}"
 Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}"
@@ -126,10 +125,8 @@ for _arg in "$@"; do
 done
 
 # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
-# Resolve the same vllm-omni checkout for the driver and every Ray worker.
-VLLM_OMNI_ROOT=$("$PYTHON_BIN" "$PROJECT_ROOT/verl_omni_ext/models/qwen3_6_huanyu/runtime_imports.py" --print-root)
 RUNTIME_ENV=(
-    "PYTHONPATH=$VLLM_OMNI_ROOT:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
+    "PYTHONPATH=$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
     "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
     "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext" # 激活训练插件和适配器注册。
     "VERL_OMNI_EXT_DUPLEX_WORKER_PATCHES=1" # 双工 worker 补丁走 vllm_omni.general_plugins 入口；AR/NPU worker 不消费 worker_extension_cls。
@@ -150,11 +147,8 @@ RUNTIME_ENV=(
     "HUANYU_BULK_EXPERT_LOAD=${HUANYU_BULK_EXPERT_LOAD:-0}" # 1=未量化 Huanyu MoE 整块加载；保留原生 TP 切分，减少逐专家小拷贝。
 
 
-    "B800_ALIGNMENT_ENCODER_AUDIT=${B800_ALIGNMENT_ENCODER_AUDIT:-0}"
-    "B800_SHARE_ROOT=$B800_SHARE_ROOT"
 
     "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
-    "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
     "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
     "VLLM_USE_V1=0" # 沿用当前 OmniMix 后端的版本兼容开关。
     "USE_OPTIMIZED_MODEL=0" # 关闭镜像中的替代模型实现。
@@ -179,7 +173,6 @@ RUNTIME_ENV+=(
     "HUANYU_LOGPROBS_CHUNK_SIZE=${HUANYU_LOGPROBS_CHUNK_SIZE:-256}" # 按 token 分块计算 log-prob，0 使用上游路径。
     "HUANYU_USE_PRECOMPUTE=${HUANYU_USE_PRECOMPUTE:-0}" # 设为 1 时使用 Huanyu 预计算 embedding。
     "HUANYU_EMBED_CACHE_DIR=${HUANYU_EMBED_CACHE_DIR:-}" # 启用缓存时填写与模型、数据匹配的缓存目录。
-    "ROLLOUT_CORR_DUMP_DIR=${ROLLOUT_CORR_DUMP_DIR:-}" # 非空时 verl 每步 dump 逐 token 训练/引擎 logprob 及 position_ids（训推一致性定位，输出目录）。
 
     "MINICPMO_USE_PRECOMPUTE=0" # 禁用不兼容的 Whisper 旧缓存路径。
     "MINICPMO_TUNE_AUDIO=0" # 关闭旧路径的音频解冻开关。
@@ -534,9 +527,9 @@ fi
 echo "=== 前置自检（duplex） ==="
 "$PYTHON_BIN" - <<'PY'
 from verl_omni_ext.models.qwen3_6_huanyu.rollout_adapter import Qwen36HuanyuRolloutAdapter
-from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import report_native_source
+from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import load_huanyu_native
 
-report_native_source("training_driver")
+load_huanyu_native()
 
 assert Qwen36HuanyuRolloutAdapter.__module__.startswith("verl_omni_ext."), (
     f"qwen3_6_huanyu 适配器来自 {Qwen36HuanyuRolloutAdapter.__module__}，不是 ext 实现"

@@ -292,15 +292,11 @@ if register is not None and RewardManagerBase is not None:
 
             from verl_omni_ext.reward.duplex_audio.reward_availability import ScoringUnavailable, missing_diagnostics
             from verl_omni_ext.reward.duplex_audio.scheme01_reward import RewardUnavailable
-            audit_onset = 'episode_offset_ms' in meta and os.environ.get('B800_PREFILL_ONSET_AUDIT') == '1'
-            onset_unit = None
             try:
                 if sample.sample_id == getattr(self, 'debug_missing_reward_sample', None) and sample.member in (0, 1):
                     raise ScoringUnavailable('[Reward] debug_injected_score_unavailable')
                 output = await asyncio.to_thread(self.compute_score, sample, self.score_http_config)
             except (ScoringUnavailable, RewardUnavailable) as exc:
-                if audit_onset:
-                    onset_unit = getattr(exc, 'onset_unit', None)
                 # RewardUnavailable（validated_context 的不合规判定：抢话/早停/
                 # 观测不完整）按缺评处理而非崩溃轨迹——missing_reward_mask 掩码。
                 # missing_diagnostics 读 reason/request_id（RewardUnavailable 没有）：统一包装。
@@ -316,21 +312,12 @@ if register is not None and RewardManagerBase is not None:
             else:
                 score = float(output.reward)
                 diagnostics = output.diagnostics
-                if audit_onset and diagnostics.get('timing_status') == 'scored':
-                    onset_unit = diagnostics['timing']['onset_unit']
                 usage = 'reward_only'
                 logger.info(
                     "[Reward] duplex_audio_reward global_step=%s score=%s elapsed=%.3fs validate=%s judgment=%s",
                     global_steps, score, time.time() - t_start_all, validate,
                     json.dumps(diagnostics.get("judgment"), ensure_ascii=False)[:400],
                 )
-
-            if audit_onset and (onset_unit is not None or
-                                diagnostics.get('scoring_failure_reason') == '[Reward] No sampled window actions'):
-                from verl_omni_ext.reward.duplex_audio.scheme01_b02 import onset_audit
-                probe = onset_audit(sample, onset_unit)
-                diagnostics = dict(diagnostics, onset_audit=probe)
-                logger.info('[b800-onset] %s', json.dumps(probe, ensure_ascii=False))
 
             # VeRL forwards the final reward receipt to validation. Keep the labels
             # from the manifest even when the scorer could not return a reward.

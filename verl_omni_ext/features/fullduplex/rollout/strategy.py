@@ -669,8 +669,6 @@ class DuplexStrategy(ARStrategy):
             if not checkpoint:
                 raise ValueError("B800 audio encoding requires the rollout model's checkpoint path")
             runtime_config["scheme01_checkpoint"] = os.path.abspath(os.path.expanduser(checkpoint))
-            share_root = os.environ.get("B800_SHARE_ROOT") or "/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117"
-            runtime_config["scheme01_share_root"] = os.path.abspath(os.path.expanduser(share_root))
             if tokenizer is None:
                 raise ValueError("B800 input alignment requires the checkpoint tokenizer")
             context_fields = ("ref_audio", "prior_turns", "prior_text_chunks", "video_frames", "initial_user_text")
@@ -681,7 +679,6 @@ class DuplexStrategy(ARStrategy):
             prefix = f"<|im_start|>system\n{instructions}<|im_end|>" if instructions is not None else ""
             runtime_config["scheme01_prefix_ids"] = list(tokenizer.encode(prefix, add_special_tokens=False))
             runtime_config["duplex_speak_head_inject"] = False
-            runtime_config["scheme01_audit_inputs"] = os.environ.get("B800_ALIGNMENT_ENCODER_AUDIT") == "1"
 
         # 数据完整性校验：跨 dataloader → agent loop → server 三层序列化后，波形
         # 必须与数据集逐字节一致。不一致说明链路丢帧/改采样率/被 padding，模型看到的

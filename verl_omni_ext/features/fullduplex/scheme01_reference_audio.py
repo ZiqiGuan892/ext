@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import os
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -13,8 +11,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from .huanyu_audio_frontend import HuanyuAudioFrontend
 
-_DEFAULT_SHARE_ROOT = "/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117"
+
+_INFERENCE_DIR = Path(
+    "/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/third_party/huanyu-inference"
+)
 _LOAD_LOCK = RLock()
 _VENDOR_MODULES = ("duplex_spec", "huanyu_duplex_audio", "huanyu_loader", "huanyu8")
 
@@ -35,6 +37,7 @@ def _vendor_imports(vendor):
     # The deployment has absolute imports between sibling files. Add only this
     # frontend directory, during construction; share/env.sh would also replace
     # the trainer's vLLM, transformers and verl installations.
+    vendor = vendor.resolve()
     _verify_imports(vendor)
     entry = str(vendor)
     sys.path.insert(0, entry)
@@ -57,24 +60,14 @@ def _pcm16le(samples):
 
 @dataclass
 class _Tower:
-    vendor: Path
     checkpoint: Path
     device: object
     spec: object
-    frontend_cls: type
     weights: tuple
     lock: object = field(default_factory=RLock)
 
 
 def _new_session(helper, state, config):
-    share = Path(os.environ.get("B800_SHARE_ROOT") or _DEFAULT_SHARE_ROOT).resolve()
-    requested_share = config.get("scheme01_share_root")
-    if requested_share and Path(requested_share).resolve() != share:
-        raise ValueError("B800 share source differs from the worker's B800_SHARE_ROOT")
-    vendor = share / "third_party" / "huanyu-inference"
-    if not (vendor / "huanyu_duplex_audio.py").is_file() or not (vendor / "duplex_spec.py").is_file():
-        raise FileNotFoundError(f"B800 share frontend source is missing in {vendor}")
-
     engine_model = getattr(helper, "model_path", None)
     model = config.get("scheme01_checkpoint") or engine_model
     if not model:
@@ -91,18 +84,18 @@ def _new_session(helper, state, config):
     with _LOAD_LOCK:
         tower = getattr(helper, "_scheme01_reference_tower", None)
         if tower is None:
-            with _vendor_imports(vendor):
-                spec_module = importlib.import_module("duplex_spec")
-                audio_module = importlib.import_module("huanyu_duplex_audio")
-                _verify_imports(vendor)
-                spec = spec_module.DuplexSpec.from_checkpoint(str(checkpoint))
-                weights = audio_module.load_audio_weights(spec, device)
-                tower = _Tower(vendor, checkpoint, device, spec, audio_module.HuanyuAudioFrontend, tuple(weights))
+            with _vendor_imports(_INFERENCE_DIR):
+                from duplex_spec import DuplexSpec
+                from huanyu_duplex_audio import load_audio_weights
+
+                spec = DuplexSpec.from_checkpoint(str(checkpoint))
+                weights = load_audio_weights(spec, device)
+                tower = _Tower(checkpoint, device, spec, tuple(weights))
             helper._scheme01_reference_tower = tower
-        elif (tower.vendor, tower.checkpoint, str(tower.device)) != (vendor, checkpoint, str(device)):
-            raise ValueError("The frozen B800 audio tower belongs to a different checkpoint, device or share source")
-        with tower.lock, _vendor_imports(vendor):
-            frontend = tower.frontend_cls(tower.spec, *tower.weights)
+        elif (tower.checkpoint, str(tower.device)) != (checkpoint, str(device)):
+            raise ValueError("The frozen B800 audio tower belongs to a different checkpoint or device")
+        with tower.lock, _vendor_imports(_INFERENCE_DIR):
+            frontend = HuanyuAudioFrontend(tower.spec, *tower.weights)
         state._scheme01_reference_audio = (tower, frontend)
         return state._scheme01_reference_audio
 

@@ -145,13 +145,11 @@ duplex_build_training_args() {
     done
 
     # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
-    # Resolve the same vllm-omni checkout for the driver and every Ray worker.
-    VLLM_OMNI_ROOT=$("$PYTHON_BIN" "$PROJECT_ROOT/verl_omni_ext/models/qwen3_6_huanyu/runtime_imports.py" --print-root)
     RUNTIME_ENV=(
         "LD_PRELOAD=${LD_PRELOAD:-}" # 显式透传 jemalloc 给所有 Ray worker，防止 Ray 剥离 preload 导致堆损坏。
         "CPATH=/usr/include${CPATH:+:$CPATH}"
         "TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-/cache/.torch_extension}"
-        "PYTHONPATH=$VLLM_OMNI_ROOT:${Q36_EXTRA_PYTHONPATH:+$Q36_EXTRA_PYTHONPATH:}$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
+        "PYTHONPATH=$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
         "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
         "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext" # 激活训练插件和适配器注册。
         "VERL_OMNI_EXT_DUPLEX_WORKER_PATCHES=1" # 双工 worker 补丁走 vllm_omni.general_plugins 入口；AR/NPU worker 不消费 worker_extension_cls。
@@ -173,7 +171,6 @@ duplex_build_training_args() {
 
 
         "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
-        "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
         "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
         "VLLM_USE_V1=0" # 沿用当前 OmniMix 后端的版本兼容开关。
         "USE_OPTIMIZED_MODEL=0" # 关闭镜像中的替代模型实现。
@@ -199,7 +196,6 @@ duplex_build_training_args() {
         "HUANYU_LOGPROBS_CHUNK_SIZE=${HUANYU_LOGPROBS_CHUNK_SIZE:-256}" # 按 token 分块计算 log-prob，0 使用上游路径。
         "HUANYU_USE_PRECOMPUTE=${HUANYU_USE_PRECOMPUTE:-0}" # 设为 1 时使用 Huanyu 预计算 embedding。
         "HUANYU_EMBED_CACHE_DIR=${HUANYU_EMBED_CACHE_DIR:-}" # 启用缓存时填写与模型、数据匹配的缓存目录。
-        "ROLLOUT_CORR_DUMP_DIR=${ROLLOUT_CORR_DUMP_DIR:-}" # 非空时 verl 每步 dump 逐 token 训练/引擎 logprob 及 position_ids（训推一致性定位，输出目录）。
 
         "MINICPMO_USE_PRECOMPUTE=0" # 禁用不兼容的 Whisper 旧缓存路径。
         "MINICPMO_TUNE_AUDIO=0" # 关闭旧路径的音频解冻开关。
@@ -609,9 +605,9 @@ duplex_check_adapter() {
     echo "=== 前置自检（duplex） ==="
     "$PYTHON_BIN" - <<'PY'
 from verl_omni_ext.models.qwen3_6_huanyu.rollout_adapter import Qwen36HuanyuRolloutAdapter
-from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import report_native_source
+from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import load_huanyu_native
 
-report_native_source("training_driver")
+load_huanyu_native()
 
 assert Qwen36HuanyuRolloutAdapter.__module__.startswith("verl_omni_ext."), (
     f"qwen3_6_huanyu 适配器来自 {Qwen36HuanyuRolloutAdapter.__module__}，不是 ext 实现"

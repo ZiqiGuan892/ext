@@ -359,11 +359,13 @@ class HuanyuProcessor:
         embeddings = torch.from_numpy(words).view(torch.bfloat16).reshape(tuple(shape))
         if not torch.isfinite(embeddings).all():
             raise ValueError("B800 TQ audio bundle contains NaN/Inf")
-        for index, (chunk, digest) in enumerate(zip(embeddings, kwargs["scheme01_embedding_digests"], strict=True)):
-            if digest is not None:
-                bits = chunk.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
-                if hashlib.sha256(bits).hexdigest() != digest:
-                    raise ValueError(f"B800 unit {index}: cached embedding differs from native worker receipt")
+        digests = kwargs.get("scheme01_embedding_digests")
+        if digests is not None:
+            for index, (chunk, digest) in enumerate(zip(embeddings, digests, strict=True)):
+                if digest is not None:
+                    bits = chunk.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
+                    if hashlib.sha256(bits).hexdigest() != digest:
+                        raise ValueError(f"B800 unit {index}: cached embedding differs from native worker receipt")
         return {
             "huanyu_audio_lengths": torch.empty(0, dtype=torch.long),
             "huanyu_audio_chunk_counts": torch.tensor([len(embeddings)]),

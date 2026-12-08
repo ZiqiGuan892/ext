@@ -33,11 +33,10 @@ def modules():
                importlib.import_module('verl_omni_ext.tools.replay_b800_prefill_onset'))
 
 
-@pytest.mark.parametrize('scenario,enabled', [('missing', True), ('missing', False),
-                                              ('scored', True), ('no_actions', True)])
-def test_validation_receipt(modules, monkeypatch, scenario, enabled):
+@pytest.mark.parametrize("scenario", ["missing", "scored", "no_actions"])
+@pytest.mark.parametrize("validate", [True, False])
+def test_reward_dump_contains_score_and_rollout(modules, tmp_path, monkeypatch, scenario, validate):
     managers, b02, _ = modules
-    monkeypatch.setenv('B800_PREFILL_ONSET_AUDIT', str(int(enabled)))
     identity = dict(sample_id='event', group_size=1, member=0, policy_version=0)
     gt = dict(opportunities=[dict(kind='interruption', event_id='event', start_ms=1200, end_ms=2400)],
               evaluation=dict(schema='scheme01_validation_v1', stratum='deny', source='humandial'))
@@ -57,7 +56,9 @@ def test_validation_receipt(modules, monkeypatch, scenario, enabled):
                     shared_prefix_units=1, stop_unit=2, ground_truth=gt, trajectory=traj)
     meta = dict(identity, scheme01=envelope, episode_offset_ms=0, prefix_input_units=1,
                 shared_prefix_units=1, events=events, actions=actions)
-    data = SimpleNamespace(meta_info={'reply_meta': [meta]}, non_tensor_batch={'_validate': [True]})
+    meta["prior_reply_units"] = [{"out_text": "history"}]
+    data = SimpleNamespace(meta_info={'reply_meta': [meta], 'duplex_timeline': [dict(unit_idx=i) for i in range(3)]},
+                           non_tensor_batch={'_validate': [validate]})
     calls = []
     def submit(sample, config):
         calls.append(sample)
@@ -65,26 +66,23 @@ def test_validation_receipt(modules, monkeypatch, scenario, enabled):
         return b02.RewardOutput(.75, dict(timing_status=timing['status'], timing=timing))
     monkeypatch.setattr(b02, 'submit', submit)
     manager = object.__new__(managers.DuplexAudioRewardManager)
+    manager.config = {"trainer": {"rollout_data_dir": tmp_path / "train", "validation_data_dir": tmp_path / "val"}}
     manager.missing_reward_mask, manager.score_http_config, manager.compute_score = True, {}, b02.score
     result = asyncio.run(manager.run_single(data))
-    d = json.loads(result['reward_extra_info']['diagnostics'])
+    d = result['reward_extra_info']['diagnostics']
+    if validate:
+        d = json.loads(d)
     assert bool(calls) == (scenario == 'scored')
     assert result['reward_score'] == (.75 if scenario == 'scored' else 0)
     if scenario != 'scored':
         assert d['reward_available'] is False
-    if not enabled:
-        assert 'onset_audit' not in d
-        return
-    probe = d['onset_audit']
-    if scenario == 'no_actions':
-        assert probe['window_loss_tokens'] == 0 and probe['onset_unit'] is None
-    else:
-        assert probe['onset_unit'] == 2
-        prev, onset = probe['units']
-        assert prev['emitted_ids'] == [248088]
-        assert onset['emitted_ids'] == decisions[2]['token_ids']
-        assert onset['input_tail'][-1] == 248089
-        assert onset['loss_mask'] == [True] * len(onset['emitted_ids'])
+    directory = tmp_path / ("val" if validate else "train")
+    saved, = directory.glob("*.jsonl")
+    record = json.loads(saved.read_text(encoding="utf-8"))
+    assert list(tmp_path.iterdir()) == [directory]
+    assert record["reward_score"] == result["reward_score"]
+    assert [r["unit_idx"] for r in record["timeline"]] == [0, 1, 2]
+    assert record["reply_meta"][0]["prior_reply_units"] == [{"out_text": "history"}]
 
 
 def test_selected_events_are_joined_by_ground_truth(modules, tmp_path):
@@ -115,20 +113,17 @@ def test_replay_entry_runs_only_validation(modules, tmp_path, monkeypatch, capsy
     manifest.write_text(json.dumps(dict(gt=gt, scheme01_input={'case': {'audio': 'audio.wav'}})))
     previous.write_text(json.dumps(dict(gts=gt, diagnostics={'scoring_failure_reason': replay.MISSING})))
     monkeypatch.setenv('PROJECT_ROOT', str(project))
-    monkeypatch.setenv('ROLLOUT_CORR_DUMP_DIR', 'old')
     monkeypatch.setattr(sys, 'argv', ['replay', str(previous), '--manifest', str(manifest)])
 
     def validate(cmd, cwd, env, check):
         assert cwd == project and check and cmd[:2] == ['bash', str(entry)]
         assert 'trainer.val_only=true' in cmd and env['VAL_BEFORE_TRAIN'] == 'true'
-        assert '++ray_kwargs.ray_init.runtime_env.env_vars.B800_PREFILL_ONSET_AUDIT="1"' in cmd
-        assert env['NNODES'] == '1' and env['NUM_NPUS'] == '16' and 'ROLLOUT_CORR_DUMP_DIR' not in env
         assert list(replay.rows(Path(env['SCHEME01_VAL_FILE'])))[0]['gt'] == gt
         dump = Path(env['HUANYU_RUN_DIR']) / 'validation_dump'
         dump.mkdir()
         # A new sampled trajectory may pass the check that previously failed.
         (dump / '0.jsonl').write_text(json.dumps(dict(gts=gt, diagnostics=dict(
-            timing_status='scored', onset_audit={'onset_unit': 3}))))
+            timing_status='scored'))))
 
     monkeypatch.setattr(replay.subprocess, 'run', validate)
     replay.main()

@@ -54,8 +54,6 @@ verl-omni + 阶段 1 的 vllm-omni；``VERL_USE_EXTERNAL_MODULES=verl_omni,verl_
 默认值）。决策策略类由 ``--model`` 的 config.json 自动判别（4.5 / 5.0 / Huanyu）。
 Huanyu 的 fork 必须已在 PYTHONPATH：
 
-    VLLM_OMNI_ROOT=/vllm-workspace/vllm-omni \\
-    PYTHONPATH=$VLLM_OMNI_ROOT:$PWD:... \\
     python -m verl_omni_ext.features.fullduplex.rollout.smoke_duplex_rollout \\
         --pipeline-name qwen3_6_huanyu --pipeline-mode duplex_thinker \\
         --model <huanyu checkpoint> --tp 4 --devices 0,1,2,3 \\

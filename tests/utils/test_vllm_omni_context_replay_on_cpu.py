@@ -1,6 +1,5 @@
 import importlib.util
 import importlib
-import json
 import sys
 import types
 from pathlib import Path
@@ -119,22 +118,6 @@ def test_refeed_must_identify_one_valid_prefill_head(refeeds):
               duplex_context_refeeds=refeeds)
     with pytest.raises(ValueError, match="re-feed"):
         binding.processor_inputs(torch.tensor(ids), {"request_key": "r"}, kw, 2)
-
-
-def test_actor_trace_joins_only_policy_positions_with_both_probabilities(tmp_path):
-    trace = load("features/fullduplex/context_trace.py")
-    meta = dict(mask_source="vllm_omni_native_sampler", native_session_id="sid", request_id="rid",
-                sample_id="u2o-case", prompt_tokens=8)
-    data = {"extra_fields": [{"duplex_streaming_assembly": meta, "reply_meta": [{"member": 4}]}],
-            "responses": torch.tensor([[29, 33, 9]]), "response_mask": torch.tensor([[0, 1, 1]]),
-            "rollout_log_probs": torch.tensor([[0., -.125, -.25]]), "old_log_probs": torch.tensor([[0., -.5, -.25]])}
-    trace.write_actor_traces(tmp_path, 2, ["uid_4_0"], data)
-    result = json.loads((tmp_path / "rid.actor.json").read_text())
-    assert result["actor_logprobs"] == [-.5, -.25]
-    assert result["rollout_logprobs"] == [-.125, -.25]
-    assert result["response_positions"] == [1, 2]
-    assert result["token_ids"] == [33, 9]
-    assert (result["sample_id"], result["tq_key"], result["member"]) == ("u2o-case", "uid_4_0", 4)
 
 
 def test_installed_actor_forward_injects_the_scheduled_tensor_and_preserves_gradients(monkeypatch):
@@ -280,14 +263,30 @@ def test_prior_budget_uses_the_deployed_policy_for_both_request_schemas(monkeypa
     assert config["duplex_prior_unit_count"] == 2
 
 
-def test_engine_source_requires_the_direct_package_under_the_configured_root(monkeypatch, tmp_path):
+def test_environment_selects_native_engine(monkeypatch, tmp_path):
     runtime = load("models/qwen3_6_huanyu/runtime_imports.py")
-    monkeypatch.setenv("VLLM_OMNI_ROOT", str(tmp_path))
-    module = types.ModuleType("vllm_omni")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    package = tmp_path / "vllm_omni"
-    module.__file__ = str(package / "__init__.py")
-    assert runtime.report_native_source("test")["expected_root"] == str(tmp_path.resolve())
-    module.__file__ = str(package / "vllm_omni" / "__init__.py")
-    with pytest.raises(RuntimeError, match="source mismatch"):
-        runtime.report_native_source("test")
+    name = "vllm_omni.model_executor.models.minicpmo_5_0.huanyu_audio"
+    package = tmp_path.joinpath(*name.split(".")[:-1])
+    package.mkdir(parents=True)
+    for parent in (package, *package.parents):
+        if parent == tmp_path:
+            break
+        (parent / "__init__.py").touch()
+    (package / "huanyu_audio.py").write_text(
+        "HuanyuFbankFeatureExtractor = HuanyuAudioEncoder = huanyu_project_and_fold = object\n"
+    )
+    with monkeypatch.context() as mp:
+        for key in list(sys.modules):
+            if key == "vllm_omni" or key.startswith("vllm_omni."):
+                mp.delitem(sys.modules, key)
+        mp.syspath_prepend(str(tmp_path))
+        try:
+            native = runtime.load_huanyu_native()
+            assert Path(native.__file__) == package / "huanyu_audio.py"
+            del native.HuanyuAudioEncoder
+            with pytest.raises(ImportError, match="HuanyuAudioEncoder"):
+                runtime.load_huanyu_native()
+        finally:
+            for key in list(sys.modules):
+                if key == "vllm_omni" or key.startswith("vllm_omni."):
+                    sys.modules.pop(key)

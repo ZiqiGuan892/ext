@@ -444,11 +444,6 @@ def _patch_50_duplex_tq_transfer(original, __patch_signature__=None):
                     ids = append.observed["input_ids"]
                     if not isinstance(content, (list, tuple)) or list(content[-len(ids):]) != ids:
                         raise ValueError(f"B800 worker prompt tail differs from prefill at unit {append.index}")
-                    if append.config.get("scheme01_audit_inputs") is True:
-                        offset = int(kwargs.get("duplex_token_offset", 0))
-                        if not append.observe_scheduled_slice(content, offset, result[0], result[1]):
-                            # Chunked prefill will re-enter with the same unit and its next slice.
-                            return result
                     if transfer:
                         tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
                         if callable(tp0):

@@ -27,12 +27,11 @@ def modules():
             name = "verl_omni_ext" + ("." + part if part else "")
             package = sys.modules[name] = ModuleType(name)
             package.__path__ = [str(EXT.joinpath(*part.split(".")))]
-        yield (importlib.import_module("verl_omni_ext.plugins.scheme01.b800_context_dataset"),
-               importlib.import_module("verl_omni_ext.features.fullduplex.prefill_assembly_dump"))
+        yield importlib.import_module("verl_omni_ext.plugins.scheme01.b800_context_dataset")
 
 
-def test_dataset_to_readable_dump(modules, tmp_path):
-    ds, dump = modules
+def test_dataset_preserves_prior_reply_text(modules):
+    ds = modules
     spans = [
         dict(role="assistant", start_time=0, end_time=.96, text="好。"),
         dict(role="user", start_time=1.2, end_time=2., text="用户"),
@@ -56,32 +55,8 @@ def test_dataset_to_readable_dump(modules, tmp_path):
     assert "".join(row["out_text"] for row in history) == "好。"
     assert "".join(row.get("annotated_out_text", row["out_text"]) for row in history) == "好。AB"
 
-    body = "模型的正文" * 40
-    live = [dict(unit_idx=0, token_ids=[1], out_text="<|listen|>", decision="listen"),
-            dict(unit_idx=1, token_ids=[2], input_token_ids=[3], logprob=-.2, out_text=None, decision="speak")]
-    tokenizer = SimpleNamespace(decode=lambda ids, skip_special_tokens: body)
-    for member in (0, 1):
-        meta["member"] = member
-        if member == 1:
-            meta["scheme01_validation_step"] = 0
-        record = dump.prefill_record(meta, history, live, str(member), tokenizer)
-        path = dump.write_prefill_assembly(tmp_path, record)
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert [(r["split"], r["member"], r["request_id"]) for r in records] == [
-        ("train", 0, "0"), ("validation", 1, "1")]
-    assert records[1]["step"] == 0
-    rows = records[0]["timeline"]
-    assert [row["phase"] for row in rows] == ["prior"] * 3 + ["live_prefix", "live_window"]
-    assert [row["start_ms"] for row in rows] == [0, 960, 1920, 2880, 3840]
-    assert all(row["end_ms"] - row["start_ms"] == 960 for row in rows)
-    assert rows[3]["live_unit_idx"] == 0 and rows[3]["unit_idx"] == 3
-    assert rows[4]["out_text"] == body
-    assert all("token_id" not in key and "logprob" not in key for row in rows for key in row)
-    assert live[1]["token_ids"] == [2] and live[1]["logprob"] == -.2
-
-
 def test_minimal_prefill_manifest_history(modules):
-    ds, _ = modules
+    ds = modules
     manifest = EXT / "prior_episode_minimal_x16.jsonl"
     if not manifest.is_file():
         manifest = ROOT / "verl_omni_ext_duplex_py_sh_prefill/prior_episode_minimal_x16.jsonl"
@@ -96,18 +71,13 @@ def test_minimal_prefill_manifest_history(modules):
     assert any(u.get("annotated_out_text") for u in units)
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_agent_dump_is_independent_of_correlation(modules, tmp_path, monkeypatch, enabled):
+def test_agent_passes_history_to_reward(modules, monkeypatch):
     stub = ModuleType("verl.experimental.agent_loop.agent_loop")
     stub.AgentLoopBase = object
     stub.AgentLoopOutput = SimpleNamespace
     stub.register = lambda name: lambda cls: cls
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
     loop = importlib.import_module("verl_omni_ext.features.fullduplex.streaming_agent_loop")
-    monkeypatch.setenv("B800_INPUT_TRANSPORT", "tq")
-    monkeypatch.setenv("DUPLEX_ASSEMBLY_DUMP_DIR", str(tmp_path) if enabled else "")
-    for key in ("ROLLOUT_CORR_DUMP_DIR", "B800_PREFILL_TRACE_DIR", "DUPLEX_STREAMING_AUDIO_GROUP_UNITS"):
-        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(loop.DuplexTokenIds, "resolve", lambda *args: None)
     monkeypatch.setattr(loop, "build_system_prompt_ids", lambda *args, **kwargs: ([10], None, None))
     monkeypatch.setattr(loop, "_streaming_images", lambda *args: [])
@@ -140,12 +110,4 @@ def test_agent_dump_is_independent_of_correlation(modules, tmp_path, monkeypatch
     assert out.response_logprobs[-1] == -.4 and out.response_mask[-1] == 1
     assert out.extra_fields["duplex_timeline"] == live_rows
     assert agent.mm_processor_kwargs["duplex_meta"]["prior_reply_units"] == []
-    files = list(tmp_path.iterdir())
-    if enabled:
-        path, = files
-        record = json.loads(path.read_text(encoding="utf-8"))
-        assert record["episode_offset_ms"] == 0 and record["sample_id"] == "zero-cut"
-        assert [r["phase"] for r in record["timeline"]] == ["live_prefix", "live_window"]
-        assert "logprob" not in str(record) and "token_ids" not in str(record)
-    else:
-        assert not files
+    assert out.extra_fields["reply_meta"][0]["prior_reply_units"] == []
