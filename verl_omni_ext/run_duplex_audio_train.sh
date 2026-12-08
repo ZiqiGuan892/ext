@@ -41,38 +41,11 @@ PROJECT_ROOT="${PROJECT_ROOT:-${_SCRIPT_DIR%/verl_omni_ext}}"
 PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
 RAY_ADDRESS="${RAY_ADDRESS:-auto}" # 已有集群可显式指定地址。
 MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
-B800_SHARE_ALIGNED="${B800_SHARE_ALIGNED:-0}"
-B800_VAL_ONLY="${B800_VAL_ONLY:-0}"
 B800_SHARE_ROOT="${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
-case "$B800_SHARE_ALIGNED:$B800_VAL_ONLY" in
-    0:0|1:0|1:1) ;;
-    *) echo 'FATAL: expected binary B800 flags; B800_VAL_ONLY requires B800_SHARE_ALIGNED=1' >&2; exit 2 ;;
-esac
-if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
-    B800_SHARE_ROOT="$(realpath -m -- "$B800_SHARE_ROOT")"
-    B800="$(realpath -m -- "${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train.jsonl}")"
-    VAL_FILE="$(realpath -m -- "${SCHEME01_VAL_FILE:-$B800_SHARE_ROOT/valid.jsonl}")"
-    MODEL_PATH="$(realpath -m -- "$MODEL_PATH")"
-    Q36_CKPT_DIR="$MODEL_PATH"
-    SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-${HUANYU_SCHEME01_SCORE_HTTP_CONFIG:-}}"
-    : "${SCHEME01_SCORE_HTTP_CONFIG:?Set the path to the same client-cloud.json used by share}"
-    SCHEME01_SCORE_HTTP_CONFIG="$(realpath -m -- "$SCHEME01_SCORE_HTTP_CONFIG")"
-    B800_INPUT_TRANSPORT="${B800_INPUT_TRANSPORT:-tq}"
-    HUANYU_GRAPH_MODE=0
-    DUPLEX_REPLY_META_BUILDER=duplex_audio
-    DUPLEX_STREAMING_OBSERVATION_SOURCE=engine
-    _val_temperature=0.7
-    _val_top_p=0.8
-    _val_top_k=100
-else
-    B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
-    VAL_FILE="${SCHEME01_VAL_FILE:-$B800}"
-    Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}"
-    SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
-    _val_temperature=1.0
-    _val_top_p=1.0
-    _val_top_k=-1
-fi
+B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
+VAL_FILE="${SCHEME01_VAL_FILE:-$B800}"
+Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}"
+SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
 
 # ===== 2. 资源、batch 与长度 =====
 NPUS_PER_NODE="${NPUS_PER_NODE:-16}"
@@ -190,7 +163,6 @@ RUNTIME_ENV=(
     "HUANYU_ENGINE_EMBED_CACHE_DIR=$HUANYU_ENGINE_EMBED_CACHE_DIR"
     "B800_ALIGNMENT_ENCODER_AUDIT=${B800_ALIGNMENT_ENCODER_AUDIT:-0}"
     "B800_SHARE_ROOT=$B800_SHARE_ROOT"
-    "B800_SHARE_ALIGNED=$B800_SHARE_ALIGNED"
     "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
     "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
     "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
@@ -465,24 +437,10 @@ ARGS+=(
     "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=${UPDATE_WEIGHTS_BUCKET_MB:-1024}" # 权重同步分桶大小，单位 MiB。
     "actor_rollout_ref.rollout.agent.default_agent_loop=omni_single_turn_agent" # 双工请求必须走能携带 pipeline/多模态音频的 agent loop；默认 single_turn_agent 不带。
     "actor_rollout_ref.rollout.val_kwargs.n=1" # 每个验证 prompt 只生成一条结果。
-    "actor_rollout_ref.rollout.val_kwargs.temperature=$_val_temperature"
-    "actor_rollout_ref.rollout.val_kwargs.top_p=$_val_top_p"
-    "actor_rollout_ref.rollout.val_kwargs.top_k=$_val_top_k"
+    "actor_rollout_ref.rollout.val_kwargs.temperature=1.0"
+    "actor_rollout_ref.rollout.val_kwargs.top_p=1.0"
+    "actor_rollout_ref.rollout.val_kwargs.top_k=-1"
 )
-if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
-    ARGS+=("actor_rollout_ref.rollout.val_kwargs.do_sample=true")
-    RUNTIME_ENV+=("HUANYU_SCHEME01_SCORE_HTTP_CONFIG=$SCHEME01_SCORE_HTTP_CONFIG")
-    set -- "$@" "actor_rollout_ref.model.path=\"$MODEL_PATH\"" \
-        actor_rollout_ref.rollout.enable_chunked_prefill=false \
-        actor_rollout_ref.rollout.enable_prefix_caching=false \
-        ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling=false
-    if [[ "$B800_VAL_ONLY" == 1 ]]; then
-        set -- "$@" trainer.resume_mode=disable trainer.resume_from_path=null trainer.val_before_train=true trainer.val_only=true
-    else
-        set -- "$@" trainer.val_only=false actor_rollout_ref.actor.policy_loss.loss_mode=b800_share_gspo
-    fi
-fi
-
 # 如果 TP 是 Hydra 插值，交给配置解析，shell 只对已知的整数计算默认并发。
 _agent_workers="${ROLLOUT_NUM_WORKERS:-}"
 if [[ -z "$_agent_workers" && "$_effective_tp" =~ ^[1-9][0-9]*$ ]]; then
@@ -584,26 +542,6 @@ if (( _dry_run )); then
     exit 0
 fi
 
-if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
-    # Use share's own held-out schema and train/validation parent-overlap checks.
-    "$PYTHON_BIN" - "$B800_SHARE_ROOT" "$B800" "$VAL_FILE" "$MODEL_PATH" "$SCHEME01_SCORE_HTTP_CONFIG" <<'PY'
-import sys
-from pathlib import Path
-
-share, train, valid, checkpoint, scorer = map(Path, sys.argv[1:])
-if not (checkpoint / "config.json").is_file() or not any(
-    (checkpoint / name).is_file() for name in ("model.safetensors.index.json", "model.safetensors")
-):
-    raise SystemExit(f"B800 share alignment requires an HF safetensors checkpoint: {checkpoint}")
-if not scorer.is_file():
-    raise SystemExit(f"B800 b02 scorer config missing: {scorer}")
-sys.path.insert(0, str(share.resolve()))
-from huanyu_duplex.scheme01_validation import read_manifest
-
-rows = read_manifest(valid, train_paths=[train])
-print(f"[duplex-train] share validation manifest: {len(rows)} rows from {valid}", flush=True)
-PY
-fi
 # ===== 前置自检：双工链路的三块硬契约，启动即验，不等到 worker 起引擎 =====
 echo "=== 前置自检（duplex） ==="
 "$PYTHON_BIN" - <<'PY'
