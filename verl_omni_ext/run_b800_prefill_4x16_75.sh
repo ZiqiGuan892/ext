@@ -10,8 +10,6 @@ entry="$PROJECT_ROOT/verl_omni_ext/run_b800_context_prefill.sh"
 [[ -f "$entry" ]] || { echo "Missing integrated prefill launcher: $entry" >&2; exit 2; }
 
 export PYTHON="${PYTHON:-/usr/local/python3.12.13/bin/python}"
-export LHY_VLLM_OMNI_ROOT="${LHY_VLLM_OMNI_ROOT:-/opt/huawei/dataset/ccb_data/lhy/vllm-omni-xy}"
-export MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/ccb_data/lhy/2000}"
 base=/opt/huawei/dataset/workspace_lyj_guiyang/0328
 export B800_SHARE_ROOT="${B800_SHARE_ROOT:-$base/huanyu_rl_share_20261117}"
 export SCHEME01_TRAIN_FILE="${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train_prefill.jsonl}"

@@ -41,7 +41,7 @@ duplex_read_options() {
 duplex_recipe_defaults() {
     local default_nodes=${1:-1} default_npus=${2:-8}
     # ===== 1. 数据、权重与路径 =====
-    PROJECT_ROOT="${PROJECT_ROOT:-$_SCRIPT_DIR}"
+    PROJECT_ROOT="${PROJECT_ROOT:-${_SCRIPT_DIR%/verl_omni_ext}}"
     PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
     DUPLEX_DATA_DIR="${DUPLEX_DATA_DIR:-/opt/huawei/dataset/ccb_data/data/omni/duplex_aqa}"
     DUPLEX_VAL_DIR="${DUPLEX_VAL_DIR:-$DUPLEX_DATA_DIR}"
@@ -146,12 +146,13 @@ duplex_build_training_args() {
     done
 
     # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
-    # 只添加当前 ext 仓库；vLLM-Omni 沿用已安装版本，不把其源码加入 PYTHONPATH。
+    # Resolve the same vllm-omni checkout for the driver and every Ray worker.
+    VLLM_OMNI_ROOT=$("$PYTHON_BIN" "$PROJECT_ROOT/verl_omni_ext/models/qwen3_6_huanyu/runtime_imports.py" --print-root)
     RUNTIME_ENV=(
-        "LD_PRELOAD=$LD_PRELOAD" # 显式透传 jemalloc 给所有 Ray worker，防止 Ray 剥离 preload 导致堆损坏。
+        "LD_PRELOAD=${LD_PRELOAD:-}" # 显式透传 jemalloc 给所有 Ray worker，防止 Ray 剥离 preload 导致堆损坏。
         "CPATH=/usr/include${CPATH:+:$CPATH}"
         "TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-/cache/.torch_extension}"
-        "PYTHONPATH=${Q36_EXTRA_PYTHONPATH:+$Q36_EXTRA_PYTHONPATH:}$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
+        "PYTHONPATH=$VLLM_OMNI_ROOT:${Q36_EXTRA_PYTHONPATH:+$Q36_EXTRA_PYTHONPATH:}$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
         "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
         "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext" # 激活训练插件和适配器注册。
         "VERL_OMNI_EXT_DUPLEX_WORKER_PATCHES=1" # 双工 worker 补丁走 vllm_omni.general_plugins 入口；AR/NPU worker 不消费 worker_extension_cls。
@@ -176,8 +177,7 @@ duplex_build_training_args() {
         "HUANYU_ENGINE_EMBED_CACHE_DIR=${HUANYU_ENGINE_EMBED_CACHE_DIR:-}" # 非空时启用引擎产出的逐 unit 音频 embedding 缓存（rollout 写、训练读）；目录必须对两侧共享可写。
         "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
         "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
-        "HUANYU_VLLM_OMNI_ROOT=${HUANYU_VLLM_OMNI_ROOT:-/vllm-workspace/vllm-omni}" # 校验已安装原生 Huanyu 实现的来源。
-        "HUANYU_VLLM_SOURCE=${HUANYU_VLLM_OMNI_ROOT:-/vllm-workspace/vllm-omni}" # 推理 worker 使用相同的原生源码校验路径。
+        "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
         "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
         "VLLM_USE_V1=0" # 沿用当前 OmniMix 后端的版本兼容开关。
         "USE_OPTIMIZED_MODEL=0" # 关闭镜像中的替代模型实现。
@@ -612,6 +612,9 @@ duplex_check_adapter() {
     echo "=== 前置自检（duplex） ==="
     "$PYTHON_BIN" - <<'PY'
 from verl_omni_ext.models.qwen3_6_huanyu.rollout_adapter import Qwen36HuanyuRolloutAdapter
+from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import report_native_source
+
+report_native_source("training_driver")
 
 assert Qwen36HuanyuRolloutAdapter.__module__.startswith("verl_omni_ext."), (
     f"qwen3_6_huanyu 适配器来自 {Qwen36HuanyuRolloutAdapter.__module__}，不是 ext 实现"
@@ -687,7 +690,7 @@ fi
 PROJECT_ROOT="$(cd -- "${PROJECT_ROOT:-$_SCRIPT_DIR}" && pwd)"
 duplex_recipe_defaults 2 16
 cd -- "$PROJECT_ROOT"
-duplex_prepare_ascend
+if (( !_dry_run )); then duplex_prepare_ascend; fi
 duplex_build_training_args "$@"
 
 # Keep the driver on the same cluster whose resources were checked.

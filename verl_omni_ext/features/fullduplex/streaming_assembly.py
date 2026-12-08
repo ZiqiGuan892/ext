@@ -321,13 +321,13 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
         ids = append["input_ids"]
         end = offset + len(ids)
         if (last_seq is not None and seq <= last_seq) or not ids or end != append["prompt_length"]:
-            raise ValueError(f"invalid lhy prefill receipt at seq={seq}")
+            raise ValueError(f"invalid vllm-omni prefill receipt at seq={seq}")
         if not computed_end <= offset <= len(sequence):
-            raise ValueError(f"lhy seq={seq}: KV offset {offset} outside [{computed_end}, {len(sequence)}]")
+            raise ValueError(f"vllm-omni seq={seq}: KV offset {offset} outside [{computed_end}, {len(sequence)}]")
         overlap = len(sequence) - offset
         if overlap > 1:
             if boundary is not None:
-                raise ValueError(f"lhy seq={seq}: scheduler rewound {overlap} tokens after the policy window opened")
+                raise ValueError(f"vllm-omni seq={seq}: scheduler rewound {overlap} tokens after the policy window opened")
             # The scheduler replaced provisional outputs from history or the
             # forced live prefix. They lie beyond the last prefill and carry
             # no policy targets. Replay the actual scheduled input at offset.
@@ -359,7 +359,7 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
             audio.append((offset + left, offset + right))
         if append["kind"] == "live":
             if live >= len(timeline) or timeline[live]["unit_idx"] != live:
-                raise ValueError(f"lhy seq={seq}: live receipt and timeline differ at unit {live}")
+                raise ValueError(f"vllm-omni seq={seq}: live receipt and timeline differ at unit {live}")
             if live == shared_prefix_units:
                 boundary = offset + overlap
             in_window = shared_prefix_units <= live <= stop_unit
@@ -371,7 +371,7 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
         for token, lp, trainable in zip(append["sampled_ids"], append["sampled_log_probs"],
                                         append["sampled_trainable"], strict=True):
             if type(trainable) != bool or not math.isfinite(lp) or lp > 0.00001:
-                raise ValueError(f"invalid lhy policy receipt at seq={seq}, token={token}")
+                raise ValueError(f"invalid vllm-omni policy receipt at seq={seq}, token={token}")
             sequence.append(token)
             mask.append(int(in_window and trainable))
             logps.append(lp if in_window and trainable else 0.)
@@ -386,7 +386,7 @@ def assemble_context_receipts(packet, timeline, *, shared_prefix_units, stop_uni
     return StreamingAssemblyResult(sequence[:boundary], sequence[boundary:], mask[boundary:],
                                    logps[boundary:], [], kept_timeline=timeline, kept_units=live,
                                    required_response_length=len(sequence)-boundary, scheme01_audio_spans=audio,
-                                   scheme01_mask_source="lhy_native_sampler", scheduled_prefills=prefills,
+                                   scheme01_mask_source="vllm_omni_native_sampler", scheduled_prefills=prefills,
                                    context_refeeds=refeeds)
 
 

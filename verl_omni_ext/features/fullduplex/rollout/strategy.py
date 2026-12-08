@@ -637,7 +637,7 @@ class DuplexStrategy(ARStrategy):
         context_prefill = duplex_meta.get("scheme01_context_prefill") is True
         if context_prefill:
             if b800 or scheme01_audio.input_transport() != "tq":
-                raise ValueError("B800 context prefill requires the lhy native frontend and TQ")
+                raise ValueError("B800 context prefill requires the vllm-omni native frontend and TQ")
             if input_sample_rate_hz != scheme01_audio.SAMPLE_RATE or duplex.unit_ms != scheme01_audio.UNIT_MS:
                 raise ValueError("B800 context prefill expects the native 16 kHz / 960 ms grid")
             if not duplex_meta.get("scheme01_cache_id"):
@@ -654,7 +654,7 @@ class DuplexStrategy(ARStrategy):
                 scheme01_input_transport="tq",
                 scheme01_actor_temperature=float(self.server.config.temperature),
                 # b02 requires the speak action in the native sampled output.
-                # In lhy, a head injected into prefill is only an input.
+                # In vllm-omni, a head injected into prefill is only an input.
                 duplex_speak_head_inject=False,
             )
         if b800:
@@ -759,7 +759,7 @@ class DuplexStrategy(ARStrategy):
         #     ``{role, audio?, text?}``）。audio 接受任意波形 item（np 数组 /
         #     dict{data|array|audio, sample_rate} / list），本层归一化 16k
         #     单声道 f32 + base64；assistant turn 可同时带音频与文本——
-        #     chunked 计划把文本按 1 s unit 分派，每个 append = 音频 embeds
+        #     chunked 计划把文本按 960 ms unit 分派，每个 append = 音频 embeds
         #     + 该 unit 的文本区（纯语音 unit 无文本区、纯文本 turn 单
         #     append），即官方的「纯语音 / 文本+语音 / 纯文本」三种 append
         #     形态；user turn 带音频时忽略 text（官方 wire 语义）。

@@ -9,7 +9,7 @@ vllm-omni 核心注册（registry.py ``_OMNI_MODELS``），pipeline 定义走 ga
 GP-004 外置：本模块 import 时把 ``QWEN36_WHISPER_THINKER_ONLY_PIPELINE`` 注册进
 ``OMNI_PIPELINES``。
 
-方案 A（推荐）：训练侧 rollout ``pipeline_name`` 复用 vllm-omni-xy 已注册的
+方案 A（推荐）：训练侧 rollout ``pipeline_name`` 复用 vllm-omni 已注册的
 ``minicpmo_5_0_thinker_only`` —— 推理 pipeline 已 ready，无需新增。此情况下：
   - examples 脚本中 ``+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name=minicpmo_5_0_thinker_only``
   - 本模块的 ``register_pipeline`` 是 idempotent，与 minicpmo_5_0.vllm_omni 的注册

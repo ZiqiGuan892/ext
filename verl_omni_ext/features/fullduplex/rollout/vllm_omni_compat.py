@@ -1,7 +1,7 @@
 """把原 ``../vllm-omni`` 工作树里的 RL bring-up 改动迁进 ext（服务进程侧）。
 
 这些改动原本是直接改 fork 源码的未提交 diff；fork 现在只读（Huanyu 用
-``vllm-omni-xy``），所以按 ext 的 L2 规范在运行时注入，不新增 L3 gate：
+``vllm-omni``），所以按 ext 的 L2 规范在运行时注入，不新增 L3 gate：
 
 - ``Orchestrator._route_output``：1-stage duplex 图里 stage 0 就是终态，原生
   ``decide_output`` 的闸门会把每个结束的 listen 段跳过（先算决策、再决定是否

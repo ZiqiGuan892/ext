@@ -1,4 +1,4 @@
-"""Session-scoped lhy Stage 0 replay inputs, returned by a single TP worker."""
+"""Session-scoped vllm-omni Stage 0 replay inputs, returned by a single TP worker."""
 
 import math
 from threading import Lock
@@ -29,14 +29,14 @@ def record_slice(duplex, request_id, offset, prompt_length, ids_tensor, embeds, 
 
     sid, seq = duplex["session_id"], duplex["seq"]
     if not isinstance(request_id, str) or not request_id or not isinstance(sid, str) or not sid or type(seq) != int:
-        raise ValueError("lhy context receipt is missing a session, request ID or append sequence")
+        raise ValueError("vllm-omni context receipt is missing a session, request ID or append sequence")
     if type(offset) != int or type(prompt_length) != int or not 0 <= offset < prompt_length:
-        raise ValueError(f"lhy context receipt {sid}/{seq}: invalid scheduler coordinates {offset}/{prompt_length}")
+        raise ValueError(f"vllm-omni context receipt {sid}/{seq}: invalid scheduler coordinates {offset}/{prompt_length}")
     ids = ids_tensor.detach().reshape(-1).tolist()
     if (not ids or len(embeds.shape) != 2 or len(ids) != embeds.shape[0] or offset + len(ids) > prompt_length
             or not isinstance(full_ids, (tuple, list)) or len(full_ids) != prompt_length
             or list(full_ids[offset:offset + len(ids)]) != ids):
-        raise ValueError(f"lhy context {sid}/{seq}: prompt IDs differ from scheduled embedding slice at {offset}")
+        raise ValueError(f"vllm-omni context {sid}/{seq}: prompt IDs differ from scheduled embedding slice at {offset}")
     runs = _runs(ids, placeholder)
     data = b"".join(_bf16_bits(embeds[a:b]).tobytes() for a, b in runs)
     temperature = float(duplex["runtime_config"]["scheme01_actor_temperature"])
@@ -52,11 +52,11 @@ def record_slice(duplex, request_id, offset, prompt_length, ids_tensor, embeds, 
         key = (request_id, seq)
         owner = _requests.get(key)
         if owner is not None and owner != (sid, temperature):
-            raise ValueError(f"conflicting lhy sampling owner for {key}")
+            raise ValueError(f"conflicting vllm-omni sampling owner for {key}")
         appends = _sessions.setdefault(sid, {})
         append = appends.setdefault(seq, {"header": header, "parts": {}, "samples": [], "bytes": 0})
         if append["header"] != header:
-            raise ValueError(f"lhy context {sid}/{seq}: append identity changed")
+            raise ValueError(f"vllm-omni context {sid}/{seq}: append identity changed")
         # The runner can call its sampler on an intermediate chunk and discard
         # that row. Only a complete prompt (or its subsequent decode) has an
         # output token that belongs to this trajectory.
@@ -64,11 +64,11 @@ def record_slice(duplex, request_id, offset, prompt_length, ids_tensor, embeds, 
         previous = append["parts"].get(offset)
         if previous is not None:
             if previous != part:
-                raise ValueError(f"conflicting repeated lhy prefill slice {sid}/{seq}@{offset}")
+                raise ValueError(f"conflicting repeated vllm-omni prefill slice {sid}/{seq}@{offset}")
             return
         size = len(data) + 8 * len(ids)
         if _pending_bytes + size > _limit:
-            raise RuntimeError("lhy context transfer buffer exceeded 1 GiB per TP0 worker")
+            raise RuntimeError("vllm-omni context transfer buffer exceeded 1 GiB per TP0 worker")
         _requests[key] = (sid, temperature)
         append["parts"][offset] = part
         append["bytes"] += size
@@ -79,7 +79,7 @@ def sampling_owner(request_id, seq, session_id=None):
     with _lock:
         owner = _requests.get((request_id, seq))
         if owner is not None and session_id is not None and owner[0] != session_id:
-            raise ValueError(f"lhy {request_id}/{seq}: sampling row belongs to a different session")
+            raise ValueError(f"vllm-omni {request_id}/{seq}: sampling row belongs to a different session")
         return owner
 
 
@@ -101,7 +101,7 @@ def record_sample(sid, seq, token, logp, forced):
         if not append["prompt_complete"]:
             return
         if not math.isfinite(logp):
-            raise ValueError(f"lhy context {sid}/{seq} returned nonfinite raw model logprob for token {token}")
+            raise ValueError(f"vllm-omni context {sid}/{seq} returned nonfinite raw model logprob for token {token}")
         append["samples"].append((token, logp, not forced and not append["header"][4] and append["header"][1] == "live"))
 
 
@@ -130,7 +130,7 @@ def b800_context_live_tokens(self, session_id, unit_index):
         seq = max(appends)
         append = appends[seq]
         if append["header"][1] != "live" or append["header"][5] != unit_index:
-            raise ValueError(f"lhy {session_id}: latest worker append does not match live unit {unit_index}")
+            raise ValueError(f"vllm-omni {session_id}: latest worker append does not match live unit {unit_index}")
         return {"sampled_ids": [s[0] for s in append["samples"]], "prompt_length": append["header"][2]}
 
 
@@ -142,7 +142,7 @@ def b800_take_context_inputs(self, session_id, prior_count, live_count):
             return None
         ordered = sorted(appends.items())
         if len(ordered) != prior_count + live_count:
-            raise ValueError(f"lhy {session_id}: saw {len(ordered)} appends, expected {prior_count}+{live_count}")
+            raise ValueError(f"vllm-omni {session_id}: saw {len(ordered)} appends, expected {prior_count}+{live_count}")
         receipts, chunks = [], []
         total = 0
         width = None
@@ -151,7 +151,7 @@ def b800_take_context_inputs(self, session_id, prior_count, live_count):
             expected_kind = "prior" if i < prior_count else "live"
             expected_unit = i if i < prior_count else i - prior_count
             if kind != expected_kind or unit != expected_unit or (width is not None and width != dim):
-                raise ValueError(f"lhy context {session_id}/{seq}: wrong kind/index/width {kind}/{unit}/{dim}")
+                raise ValueError(f"vllm-omni context {session_id}/{seq}: wrong kind/index/width {kind}/{unit}/{dim}")
             width = dim
             parts = sorted(append["parts"].items())
             first = parts[0][0]
@@ -159,7 +159,7 @@ def b800_take_context_inputs(self, session_id, prior_count, live_count):
             for offset, (part_ids, part_runs, data) in parts:
                 base = len(ids)
                 if offset != first + base:
-                    raise ValueError(f"non-contiguous lhy scheduled slices for {session_id}/{seq} at {offset}")
+                    raise ValueError(f"non-contiguous vllm-omni scheduled slices for {session_id}/{seq} at {offset}")
                 ids.extend(part_ids)
                 for begin, end in part_runs:
                     if spans and spans[-1][1] == begin + base:
@@ -169,10 +169,10 @@ def b800_take_context_inputs(self, session_id, prior_count, live_count):
                     total += end - begin
                 chunks.append(data)
             if first + len(ids) != plen:
-                raise ValueError(f"incomplete lhy prefill: {session_id}/{seq} stopped at {first + len(ids)}/{plen}")
+                raise ValueError(f"incomplete vllm-omni prefill: {session_id}/{seq} stopped at {first + len(ids)}/{plen}")
             samples = append["samples"]
             if kind == "live" and not samples:
-                raise ValueError(f"missing lhy native sampler receipt for {session_id}/{seq}")
+                raise ValueError(f"missing vllm-omni native sampler receipt for {session_id}/{seq}")
             receipts.append(dict(seq=seq, kind=kind, request_id=request_id, offset=first, prompt_length=plen,
                                  force_listen=force_listen, input_ids=ids, audio_spans=spans,
                                  prefill_lengths=[len(part_ids) for _, (part_ids, _, _) in parts],

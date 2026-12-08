@@ -11,13 +11,13 @@ def write_actor_traces(directory, step, keys, data):
     for key, item, *values in zip(keys, data["extra_fields"], *columns, strict=True):
         extra = getattr(item, "data", item)
         assembly = extra.get("duplex_streaming_assembly", {})
-        if assembly.get("mask_source") != "lhy_native_sampler":
+        if assembly.get("mask_source") != "vllm_omni_native_sampler":
             continue
         request = assembly["request_id"]
         ids, mask, actor, rollout = (value.detach().cpu().reshape(-1).tolist() for value in values)
         positions = [i for i, keep in enumerate(mask) if keep]
         if len({len(ids), len(mask), len(actor), len(rollout)}) != 1:
-            raise ValueError(f"lhy actor/rollout comparison lengths differ for {request}")
+            raise ValueError(f"vllm-omni actor/rollout comparison lengths differ for {request}")
         meta = (extra.get("reply_meta") or [{}])[0]
         result = {
             "request_id": request, "tq_key": str(key), "global_step": int(step),

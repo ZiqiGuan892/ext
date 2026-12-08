@@ -155,7 +155,7 @@ def test_protocol_gate_before_nucleus(modules, head_probs, expected):
     assert emitted == 1 and model._verl_context_drawn[0] is expected
 
 
-def test_lhy_idle_silence_allows_a_real_sample_in_the_reward_window(modules):
+def test_vllm_omni_idle_silence_allows_a_real_sample_in_the_reward_window(modules):
     buf, worker = modules
     listen, speak = 1, 2
     ids = {"unit_token_id": 3, "listen_token_id": listen, "speak_token_id": speak}
@@ -193,7 +193,7 @@ def test_lhy_idle_silence_allows_a_real_sample_in_the_reward_window(modules):
     def native_draw(model, values, metadata, *, row_idx, token_ids):
         head_logits = values.clone()
         head_logits[:, [0, 3]] = -torch.inf
-        torch.multinomial(head_logits.softmax(-1), 1)  # lhy boundary pass
+        torch.multinomial(head_logits.softmax(-1), 1)  # vllm-omni boundary pass
         return int(torch.multinomial(torch.tensor([0., 1., 0., 0.]), 1).item())  # top-p keeps listen
 
     sample_row = worker._patch_context_policy_draw(native_draw)

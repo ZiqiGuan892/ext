@@ -13,7 +13,6 @@ if [[ -n "${Q36_ENV_FILE:-}" ]]; then
 fi
 
 _dry_run=0
-_ray_attach=0
 _train_args=()
 for _arg in "$@"; do
     case "$_arg" in
@@ -24,7 +23,6 @@ for _arg in "$@"; do
                 echo 'FATAL: --ray-address must specify a Ray head address or auto' >&2
                 exit 2
             fi
-            _ray_attach=1
             ;;
         --ray-address)
             echo 'FATAL: use --ray-address=<head-ip>:<port> or set RAY_ADDRESS' >&2
@@ -39,7 +37,7 @@ done
 set -- "${_train_args[@]}"
 
 # ===== 1. 数据、权重与 Ray =====
-PROJECT_ROOT="${PROJECT_ROOT:-$_SCRIPT_DIR}"
+PROJECT_ROOT="${PROJECT_ROOT:-${_SCRIPT_DIR%/verl_omni_ext}}"
 PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
 RAY_ADDRESS="${RAY_ADDRESS:-auto}" # 已有集群可显式指定地址。
 MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
@@ -51,10 +49,6 @@ case "$B800_SHARE_ALIGNED:$B800_VAL_ONLY" in
     *) echo 'FATAL: expected binary B800 flags; B800_VAL_ONLY requires B800_SHARE_ALIGNED=1' >&2; exit 2 ;;
 esac
 if [[ "$B800_SHARE_ALIGNED" == 1 ]]; then
-    # The server keeps this script at the project root; the package copy may live one level below.
-    if [[ "$PROJECT_ROOT" == "$_SCRIPT_DIR" && "${_SCRIPT_DIR##*/}" == verl_omni_ext ]]; then
-        PROJECT_ROOT="${_SCRIPT_DIR%/*}"
-    fi
     B800_SHARE_ROOT="$(realpath -m -- "$B800_SHARE_ROOT")"
     B800="$(realpath -m -- "${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train.jsonl}")"
     VAL_FILE="$(realpath -m -- "${SCHEME01_VAL_FILE:-$B800_SHARE_ROOT/valid.jsonl}")"
@@ -109,7 +103,7 @@ NQNA_CONTEXT_RATIO="${NQNA_CONTEXT_RATIO:-0.005}" # context 段占总时长的�
 # ===== 双工 rollout 节奏与 reply_meta =====
 DUPLEX_MAX_EMPTY_POLLS="${DUPLEX_MAX_EMPTY_POLLS:-60}" # 每次决策前最多空轮询次数；调大容忍更长的尾部静默（收尾竞态窗口）。
 DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-1200}" # 单个样本最多喂多少个 unit，超过即标记 truncated。
-DUPLEX_REPLY_META_BUILDER="${DUPLEX_REPLY_META_BUILDER:-default}" # reply_meta 轮切分构建器注册名（rollout/reply_meta.py），未知名启动即报。
+DUPLEX_REPLY_META_BUILDER="${DUPLEX_REPLY_META_BUILDER:-duplex_audio}" # reply_meta 轮切分构建器注册名（rollout/reply_meta.py），未知名启动即报。
 
 
 ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-false}" # 默认将 Actor 参数保留在 NPU。
@@ -140,16 +134,8 @@ if (( !_dry_run )); then
     for _key in ${!TORCHELASTIC_@}; do unset "$_key"; done
 fi
 
-# ModelArts 使用共享的集群启动流程。--ray-address 显式选择复用已有集群。
+# Submit once from the head of the existing Ray cluster.
 export RAY_DEDUP_LOGS="${RAY_DEDUP_LOGS:-1}"
-if (( !_dry_run && !_ray_attach )) && [[ "${_Q36_DUPLEX_PLATFORM_STARTED:-0}" != 1 ]] &&
-   [[ -n "${VC_WORKER_HOSTS:-}" || ( -n "${MASTER_ADDR:-}" && -n "${RAY_NODE_IP:-}" ) ]]; then
-    export NNODES NUM_NPUS NPUS_PER_NODE PYTHON_BIN EXPERIMENT_NAME
-    # 镜像依赖已齐全时可设 Q36_INSTALL_PLUGIN=0；s3fs 与 datasets 的 fsspec 版本对齐。
-    export Q36_JOB_PIP_PACKAGES="${Q36_JOB_PIP_PACKAGES-pydub modelbest_sdk Deprecated kaldialign moviepy nltk rouge_score thriftpy2 filechunkio ks3sdk s3fs==2026.6.0}"
-    _Q36_DUPLEX_PLATFORM_STARTED=1 Q36_TRAIN_SCRIPT="$_SCRIPT_DIR/run_duplex_audio_train.sh" \
-        exec bash "$_SCRIPT_DIR/run_q36_huanyu_job.sh" "$@"
-fi
 if (( !_dry_run )) && [[ -n "${VC_TASK_INDEX:-}" && "$VC_TASK_INDEX" != 0 ]]; then
     if [[ ! "$VC_TASK_INDEX" =~ ^[1-9][0-9]*$ ]]; then
         echo 'FATAL: invalid VC_TASK_INDEX' >&2
@@ -169,7 +155,8 @@ for _arg in "$@"; do
 done
 
 # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
-# 只添加当前 ext 仓库；vLLM-Omni 沿用已安装版本，不把其源码加入 PYTHONPATH。
+# Resolve the same vllm-omni checkout for the driver and every Ray worker.
+VLLM_OMNI_ROOT=$("$PYTHON_BIN" "$PROJECT_ROOT/verl_omni_ext/models/qwen3_6_huanyu/runtime_imports.py" --print-root)
 B800_INPUT_TRANSPORT="${B800_INPUT_TRANSPORT:-file}"
 case "$B800_INPUT_TRANSPORT" in
     file) HUANYU_ENGINE_EMBED_CACHE_DIR="${HUANYU_ENGINE_EMBED_CACHE_DIR:-$HUANYU_RUN_DIR/engine_audio_cache}" ;;
@@ -177,7 +164,7 @@ case "$B800_INPUT_TRANSPORT" in
     *) echo "FATAL: B800_INPUT_TRANSPORT must be file or tq, got '$B800_INPUT_TRANSPORT'" >&2; exit 2 ;;
 esac
 RUNTIME_ENV=(
-    "PYTHONPATH=$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
+    "PYTHONPATH=$VLLM_OMNI_ROOT:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
     "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
     "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext" # 激活训练插件和适配器注册。
     "VERL_OMNI_EXT_DUPLEX_WORKER_PATCHES=1" # 双工 worker 补丁走 vllm_omni.general_plugins 入口；AR/NPU worker 不消费 worker_extension_cls。
@@ -206,8 +193,7 @@ RUNTIME_ENV=(
     "B800_SHARE_ALIGNED=$B800_SHARE_ALIGNED"
     "HUANYU_ENGINE_EMBED_CACHE_CONTRACT=${HUANYU_ENGINE_EMBED_CACHE_CONTRACT:-$MODEL_PATH|huanyu_duplex_stream_v1}" # 缓存契约；换模型/流式前端时修改以避免命中旧缓存。
     "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
-    "HUANYU_VLLM_OMNI_ROOT=${HUANYU_VLLM_OMNI_ROOT:-/vllm-workspace/vllm-omni}" # 校验已安装原生 Huanyu 实现的来源。
-    "HUANYU_VLLM_SOURCE=${HUANYU_VLLM_OMNI_ROOT:-/vllm-workspace/vllm-omni}" # 推理 worker 使用相同的原生源码校验路径。
+    "VLLM_OMNI_ROOT=$VLLM_OMNI_ROOT"
     "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
     "VLLM_USE_V1=0" # 沿用当前 OmniMix 后端的版本兼容开关。
     "USE_OPTIMIZED_MODEL=0" # 关闭镜像中的替代模型实现。
@@ -555,10 +541,7 @@ ARGS+=(
     "trainer.logger=${TRAINER_LOGGER:-[console]}" # 日志输出后端列表。
 )
 
-# 平台启动器已向回调传入同一保留数量。
-if [[ "${_Q36_DUPLEX_PLATFORM_STARTED:-0}" != 1 ]]; then
-    ARGS+=("trainer.max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP:-2}")
-fi
+ARGS+=("trainer.max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP:-2}")
 
 # ===== 执行部分：将同一配置同时应用于 driver 与 Ray worker =====
 for _entry in "${RUNTIME_ENV[@]}"; do export "$_entry"; done
@@ -625,6 +608,9 @@ fi
 echo "=== 前置自检（duplex） ==="
 "$PYTHON_BIN" - <<'PY'
 from verl_omni_ext.models.qwen3_6_huanyu.rollout_adapter import Qwen36HuanyuRolloutAdapter
+from verl_omni_ext.models.qwen3_6_huanyu.runtime_imports import report_native_source
+
+report_native_source("training_driver")
 
 assert Qwen36HuanyuRolloutAdapter.__module__.startswith("verl_omni_ext."), (
     f"qwen3_6_huanyu 适配器来自 {Qwen36HuanyuRolloutAdapter.__module__}，不是 ext 实现"
@@ -649,7 +635,7 @@ mkdir -p -- "$HUANYU_RUN_DIR"
 exec > >(tee -a "$HUANYU_RUN_DIR/console.log") 2>&1
 printf '[duplex-train] model=%s data=%s val=%s\n' "$MODEL_PATH" "$B800" "$VAL_FILE"
 printf '[duplex-train] Q36_CKPT_DIR=%s (exported; forwarded to Ray runtime_env)\n' "$Q36_CKPT_DIR"
-printf '[duplex-train] actor=%sx%s reward=%s ray=%s run=%s\n' "$NUM_NPUS" "$NNODES" "$HUANYU_REWARD_MODE" "$RAY_ADDRESS" "$HUANYU_RUN_DIR"
+printf '[duplex-train] actor=%sx%s reward=duplex_audio_reward ray=%s run=%s\n' "$NUM_NPUS" "$NNODES" "$RAY_ADDRESS" "$HUANYU_RUN_DIR"
 # 把直接影响「音频 span 数 / host 权重同步峰值」的实际取值写进日志；少一个 export 就能在这里看出来。
 printf '[duplex-train] streaming assembly=%s group_units=%s max_units=%s truncation=%s unit_frames=%s raw_logprobs=%s observation=%s drop_listen=%s\n' \
     "${DUPLEX_STREAMING_ASSEMBLY:-0}" "${DUPLEX_STREAMING_AUDIO_GROUP_UNITS:-1}" \

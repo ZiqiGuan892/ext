@@ -371,7 +371,7 @@ class DuplexSessionDriver:
         self._runtime_config = dict(runtime_config) if runtime_config else None
         self._context_prefill = (self._runtime_config or {}).get("scheme01_context_prefill") is True
         if self._context_prefill and self._runtime_config.get("scheme01_input_transport") != "tq":
-            raise ValueError("lhy context prefill requires B800_INPUT_TRANSPORT=tq")
+            raise ValueError("vllm-omni context prefill requires B800_INPUT_TRANSPORT=tq")
         self._context_prompt_length = 0
         self._session_config = dict(session_config) if session_config else None
         self._capabilities = dict(capabilities) if capabilities else dict(_DUPLEX_CAPABILITIES)
@@ -607,7 +607,7 @@ class DuplexSessionDriver:
                 # An acknowledgement for history must never end the first live unit.
                 decision = await self.drain_until_decision()
                 if decision != "listen" or self._decision_events:
-                    raise ValueError(f"lhy {self.session_id}: missing/ambiguous prior boundary {prior_index}")
+                    raise ValueError(f"vllm-omni {self.session_id}: missing/ambiguous prior boundary {prior_index}")
         if self._context_prefill:
             self._response_ids.clear()
             self._log_probs.clear()
@@ -806,10 +806,10 @@ class DuplexSessionDriver:
             replies = await _b800_worker_rpc(self._engine, "b800_context_live_tokens",
                                              session_id=self.session_id, unit_index=len(self._timeline))
             if len(replies) != 1 or not replies[0].get("sampled_ids"):
-                raise ValueError(f"lhy {self.session_id}: no TP0 samples for live unit {len(self._timeline)}")
+                raise ValueError(f"vllm-omni {self.session_id}: no TP0 samples for live unit {len(self._timeline)}")
             sampled = replies[0]["sampled_ids"]
             if self._decision_events or sampled[-1] not in self._drain_stop_ids:
-                raise ValueError(f"lhy {self.session_id}: ambiguous/incomplete live unit {len(self._timeline)}")
+                raise ValueError(f"vllm-omni {self.session_id}: ambiguous/incomplete live unit {len(self._timeline)}")
             self._response_ids[cursor:] = sampled
             decision = "listen" if sampled[-1] == self._reinject_token_ids.get("listen_token_id") else "speak"
             self._context_prompt_length = replies[0]["prompt_length"] + len(sampled) - 1
@@ -1090,7 +1090,7 @@ class DuplexSessionDriver:
         metadata = getattr(decision, "metadata", None) if decision is not None else None
         if isinstance(metadata, Mapping):
             mm_output = {**mm_output, **metadata}
-        # 新引擎（vllm-omni-xy）通道探针：thinker-only 下 duplex_prompt_token_ids
+        # 新引擎（vllm-omni）通道探针：thinker-only 下 duplex_prompt_token_ids
         # 的 mm_output 线路被引擎关死（单阶段请求 pooler 丢弃 + text 型短路，引擎
         # data_plane._request_prompt_token_ids docstring 实证），引擎改由 output
         # processor 把 request state（含逐 decode 追加的采样 token）填进标准
@@ -1137,7 +1137,7 @@ class DuplexSessionDriver:
             # offset 切片正是 barge-in bug，把 ~150 token 的回复膨胀到 12.7k。
             consumed = len(self._segment_token_ids)
             if self._context_prefill and token_ids[:consumed] != self._segment_token_ids:
-                # lhy can reuse the request ID but return a new cumulative list
+                # vllm-omni can reuse the request ID but return a new cumulative list
                 # for the next append, even one of precisely the old length.
                 consumed = 0
             elif len(token_ids) < consumed:
@@ -1455,18 +1455,18 @@ class DuplexSessionDriver:
             await asyncio.to_thread(self._load_scheme01_observations, wait_s=_B800_RECEIPT_WAIT_S)
 
     async def collect_context_inputs(self):
-        """Transfer lhy's actual scheduled prefill and logprob records before closing its session."""
+        """Transfer vllm-omni's actual scheduled prefill and logprob records before closing its session."""
         prior = self._prior_unit_count()
         replies = await _b800_worker_rpc(self._engine, "b800_take_context_inputs", session_id=self.session_id,
                                          prior_count=prior, live_count=len(self._timeline))
         if len(replies) != 1 or replies[0].get("session_id") != self.session_id:
-            raise ValueError(f"lhy {self.session_id}: expected one matching TP0 context bundle")
+            raise ValueError(f"vllm-omni {self.session_id}: expected one matching TP0 context bundle")
         packet = replies[0]
         self._response_ids = []
         self._log_probs = []
         for row, receipt in zip(self._timeline, packet["appends"][prior:], strict=True):
             if row.token_ids != receipt["sampled_ids"]:
-                raise ValueError(f"lhy {self.session_id}: online and final decisions differ at unit {row.unit_idx}")
+                raise ValueError(f"vllm-omni {self.session_id}: online and final decisions differ at unit {row.unit_idx}")
             row.input_token_ids = list(receipt["input_ids"])
             row.snapshot_pending = False
             self._response_ids.extend(row.token_ids)

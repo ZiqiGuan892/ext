@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run once on the head of the existing 4 x 16 NPU cluster.
 set -eo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 if [[ -n "${Q36_ENV_FILE:-}" ]]; then
     set -a
@@ -8,17 +9,16 @@ if [[ -n "${Q36_ENV_FILE:-}" ]]; then
     set +a
     unset Q36_ENV_FILE
 fi
-export PROJECT_ROOT="${PROJECT_ROOT:-/opt/huawei/dataset/ccb_data/code/xy_rl_omni-feature-duplex-rl-dataloader}"
+export PROJECT_ROOT="${PROJECT_ROOT:-${here%/verl_omni_ext}}"
 cd "$PROJECT_ROOT"
-export PYTHON=/usr/local/python3.12.13/bin/python
-export PYTHONPATH="/vllm-workspace/vllm-omni/vllm_omni:/vllm-workspace/vllm-omni:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHON="${PYTHON:-/usr/local/python3.12.13/bin/python}"
 
 base=/opt/huawei/dataset/workspace_lyj_guiyang/0328
 export B800_SHARE_ROOT="$base/huanyu_rl_share_20261117"
 export SCHEME01_TRAIN_FILE="$B800_SHARE_ROOT/train.jsonl"
 export SCHEME01_VAL_FILE="$B800_SHARE_ROOT/valid.jsonl"
 export SCHEME01_SCORE_HTTP_CONFIG="$base/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json"
-export MODEL_PATH=/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000
+export MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}"
 export Q36_CKPT_DIR="$MODEL_PATH"
 
 unset ROLLOUT_CORR_DUMP_DIR
@@ -40,13 +40,11 @@ export VAL_BEFORE_TRAIN=true TEST_FREQ=5 SAVE_FREQ=10 RESUME_MODE=disable
 export MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP:-3}"
 export CHECKPOINT_SAVE_CONTENTS='[model,optimizer,extra]' TRAINER_LOGGER='[console]' HOST_MEM_MONITOR=0
 
-mkdir -p "$PROJECT_ROOT/runs"
-HUANYU_RUN_DIR=$(mktemp -d "$PROJECT_ROOT/runs/b800_share_aligned_4x16_XXXXXX")
-export HUANYU_RUN_DIR
+export HUANYU_RUN_DIR="${HUANYU_RUN_DIR:-$PROJECT_ROOT/runs/b800_share_aligned_4x16_$(date +%Y%m%d_%H%M%S)_$$}"
 export EXPERIMENT_NAME="${HUANYU_RUN_DIR##*/}" DEFAULT_LOCAL_DIR="$HUANYU_RUN_DIR/checkpoints"
 printf 'Log: %s/console.log\nCheckpoints: %s\n' "$HUANYU_RUN_DIR" "$DEFAULT_LOCAL_DIR"
 
-exec bash "$PROJECT_ROOT/run_duplex_audio_train.sh" --ray-address="${RAY_ADDRESS:-auto}" \
+exec bash "$here/run_duplex_audio_train.sh" --ray-address="${RAY_ADDRESS:-auto}" \
     data.shuffle=false trainer.resume_from_path=null actor_rollout_ref.actor.ppo_epochs=1 \
     algorithm.rollout_correction.bypass_mode=false \
     algorithm.rollout_correction.rollout_rs=seq_max_k2 \

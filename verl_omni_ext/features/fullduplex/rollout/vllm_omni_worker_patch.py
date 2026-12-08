@@ -191,7 +191,7 @@ def _wrap_prepare_duplex_sampling(original, *, prefix: str):
             masked = int(torch.isneginf(row).sum().item()) == row.numel() - 1 and float(row[listen_id].item()) == 0.0
             if masked:
                 if row_idx in silent_window_segments and silent_window_segments[row_idx] in applied_segments:
-                    # lhy just forced listen on idle silence. In the B800
+                    # vllm-omni just forced listen on idle silence. In the B800
                     # decision window the model must be able to answer after
                     # the user stops. Its native unit-head gate runs next.
                     row.copy_(clone[0])
@@ -677,10 +677,10 @@ def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
             if result is None:  # Runner decode uses normal token lookup.
                 return result
             if not isinstance(result, tuple) or len(result) != 3:
-                raise ValueError("unexpected lhy duplex_preprocess result")
+                raise ValueError("unexpected vllm-omni duplex_preprocess result")
             info = result[2]["duplex"]
             if not info.get("prefill_success"):
-                raise ValueError(f"lhy context append failed: {info.get('reason')}")
+                raise ValueError(f"vllm-omni context append failed: {info.get('reason')}")
             tp0 = getattr(self, "_minicpmo50_duplex_tp0", None)
             if not callable(tp0):
                 from vllm.distributed import get_tensor_model_parallel_rank
@@ -744,7 +744,7 @@ def _patch_50_duplex_input_snapshot(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_engine_embed_cache_context",
     target_module=_STAGE0_RUNTIME_MODULE,
     target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_prepare_session_context",
     probe_signature=True,
 )
@@ -772,7 +772,7 @@ def _patch_50_engine_cache_context(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_engine_embed_cache_units",
     target_module=_STAGE0_RUNTIME_MODULE,
     target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_stage_prefill_embeddings_only",
     probe_signature=True,
 )
@@ -803,7 +803,7 @@ def _patch_50_engine_cache_units(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_b800_grid_audio",
     target_module=_STAGE0_RUNTIME_MODULE,
     target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_stage_grid_audio_embeddings",
     probe_signature=True,
 )
@@ -823,7 +823,7 @@ def _patch_50_b800_grid(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_engine_embed_cache_ref",
     target_module=_STAGE0_RUNTIME_MODULE,
     target_attr="MiniCPMO50Stage0DuplexRuntime",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="_stage_ref_audio_embeddings",
     probe_signature=True,
 )
@@ -1021,7 +1021,7 @@ class _NativePolicyDraw(TorchFunctionMode):
                     self.has_alternative = count > 1
                     if (self.draws == 1 and self.listen != self.speak
                             and 0 <= self.listen < self.vocab_size and 0 <= self.speak < self.vocab_size):
-                        # lhy's first pass sees the protocol gate before top-p.
+                        # vllm-omni's first pass sees the protocol gate before top-p.
                         self.open_gate = (count == 2) & legal[self.listen] & legal[self.speak]
         return output
 
@@ -1040,13 +1040,13 @@ class _NativePolicyDraw(TorchFunctionMode):
     name="vllm_omni_minicpmo50_context_policy_draw",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
-    fingerprint="lhy-context-prefill",
+    fingerprint="vllm-omni-context-prefill",
     expected_signature="_sample_minicpmo50_native_duplex_row",
     probe_signature=True,
 )
 def _patch_context_policy_draw(original, __patch_signature__=None):
     def sample_row(self, logits, sampling_metadata, *, row_idx, token_ids):
-        # lhy's static unit_output_gate has no row argument. Bind the actual
+        # vllm-omni's static unit_output_gate has no row argument. Bind the actual
         # sampling row on every TP rank, including ranks that do not own TQ receipts.
         payloads = getattr(self, "_minicpmo50_duplex_row_payloads", None) or {}
         token = _B800_LIVE_WINDOW.set(_b800_live_window(payloads.get(row_idx)))
@@ -1068,7 +1068,7 @@ def _patch_context_policy_draw(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_context_unit_gate",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexPolicy",
-    fingerprint="lhy-context-prefill",
+    fingerprint="vllm-omni-context-prefill",
     expected_signature="unit_output_gate",
     probe_signature=True,
 )
@@ -1093,7 +1093,7 @@ def _patch_context_unit_gate(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_context_speak_seed",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
-    fingerprint="lhy-context-prefill",
+    fingerprint="vllm-omni-context-prefill",
     expected_signature="_finalize_minicpmo50_native_duplex_sample",
     probe_signature=True,
 )
@@ -1107,7 +1107,7 @@ def _patch_context_speak_seed(original, __patch_signature__=None):
                 and payload.get("force_listen") is not True):
             state = self._minicpmo50_duplex_state_for_row(row_idx)
             if getattr(state, "pending_speak_seed_close", False):
-                # lhy closes this unit to inject a speak head into the next
+                # vllm-omni closes this unit to inject a speak head into the next
                 # append. B800 prefill disables that injection: the sampled
                 # speak must condition the first body token in this unit.
                 state.pending_speak_seed_close = False
@@ -1120,7 +1120,7 @@ def _patch_context_speak_seed(original, __patch_signature__=None):
     name="vllm_omni_minicpmo50_prepare_report_logits",
     target_module=_MODEL_MODULES["minicpmo50"],
     target_attr="MiniCPMO50DuplexStage0Mixin",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="prepare_duplex_sampling",
     probe_signature=True,
 )
@@ -1186,7 +1186,7 @@ def _dump_mrope_positions(input_tokens, result) -> None:
     name="vllm_omni_minicpmo50_mrope_position_dump",
     target_module=_OMNI_WRAPPER_MODULE,
     target_attr="MiniCPMO50OmniForConditionalGeneration",
-    fingerprint="vllm-omni-xy",
+    fingerprint="vllm-omni",
     expected_signature="get_mrope_input_positions",
     probe_signature=True,
 )

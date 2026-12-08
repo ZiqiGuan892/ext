@@ -18,11 +18,3 @@ class RewardInput:
 class RewardOutput:
     reward: float
     diagnostics: dict = field(default_factory=dict)
-
-
-def mock_group_reward(sample: RewardInput) -> RewardOutput:
-    """Engineering fixture, NOT an assessment of generated behavior/quality."""
-    if sample.group_size < 2 or sample.group_size % 2 or not 0 <= sample.member < sample.group_size:
-        raise ValueError('[Reward] This mock fixture requires an even group and valid member')
-    return RewardOutput(float(sample.member < sample.group_size // 2),
-                        {'mock': True, 'used_for_training': 'mock_group_index'})

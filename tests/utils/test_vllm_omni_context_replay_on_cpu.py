@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2] / "verl_omni_ext"
 
 def load(relative):
     path = ROOT / relative
-    spec = importlib.util.spec_from_file_location("test_lhy_" + path.stem, path)
+    spec = importlib.util.spec_from_file_location("test_vllm_omni_" + path.stem, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -100,7 +100,7 @@ def test_variable_sized_native_rows_survive_tq_microbatch_padding():
         assert torch.equal(torch.cat(chunks), audio)
         assert bounds == [(a + i + 1, b + i + 1) for a, b in row.scheme01_audio_spans]
     assert schedules[0] == ((0, 1), (1, 5), (5, 8), (8, 11), (12, 15), (16, 17))
-    with pytest.raises(ValueError, match="scheduled lhy trajectory"):
+    with pytest.raises(ValueError, match="scheduled vllm-omni trajectory"):
         binding.actor_samples(torch.tensor([[0, 0] + ids, [0, 0] + ids[:-1] + [91]]), packed, 2)
     padded = torch.tensor([[0] + ids + [0], [0, 0] + ids])
     attention = padded.ne(0)
@@ -123,7 +123,7 @@ def test_refeed_must_identify_one_valid_prefill_head(refeeds):
 
 def test_actor_trace_joins_only_policy_positions_with_both_probabilities(tmp_path):
     trace = load("features/fullduplex/context_trace.py")
-    meta = dict(mask_source="lhy_native_sampler", native_session_id="sid", request_id="rid",
+    meta = dict(mask_source="vllm_omni_native_sampler", native_session_id="sid", request_id="rid",
                 sample_id="u2o-case", prompt_tokens=8)
     data = {"extra_fields": [{"duplex_streaming_assembly": meta, "reply_meta": [{"member": 4}]}],
             "responses": torch.tensor([[29, 33, 9]]), "response_mask": torch.tensor([[0, 1, 1]]),
@@ -249,3 +249,45 @@ def test_native_refeeds_keep_policy_labels_through_tq_and_actor(monkeypatch):
     for got, want in zip(torch.autograd.grad(actual.sum(), params),
                          torch.autograd.grad(expected.sum(), params), strict=True):
         torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize("is_b800", [True, False])
+def test_prior_budget_uses_the_deployed_policy_for_both_request_schemas(monkeypatch, is_b800):
+    prior = load("features/fullduplex/rollout/prior_units.py")
+    policy_module = types.ModuleType("vllm_omni.experimental.fullduplex.minicpmo50.policy")
+
+    class Policy:
+        @staticmethod
+        def session_context_texts(instructions, has_reference, initial_text):
+            assert (instructions, has_reference, initial_text) == ("system", False, None)
+            return "ab", "c"
+
+        @staticmethod
+        def prior_turns_chunked_plan(turns, text_len, *, text_span_fn):
+            assert turns == [{"role": "assistant", "text": "hello"}]
+            return [
+                {"kind": "text", "token_counts": {"boundary": 1, "text": text_len("hello")}},
+                {"kind": "unit", "token_counts": {"boundary": 2, "audio": 12, "state": 1}},
+            ]
+
+    policy_module.MiniCPMO50DuplexPolicy = Policy
+    monkeypatch.setitem(sys.modules, policy_module.__name__, policy_module)
+    config = {"scheme01_context_prefill": True} if is_b800 else {}
+    tokenizer = types.SimpleNamespace(encode=lambda s, *, add_special_tokens: list(s))
+    prior.attach_chunked_prior_units(config, tokenizer, "system", None, [{"role": "assistant", "text": "hello"}])
+    assert config["duplex_prior_unit_budgets"] == [9, 15]
+    assert config["duplex_first_append_context_tokens"] == 9
+    assert config["duplex_prior_unit_count"] == 2
+
+
+def test_engine_source_requires_the_direct_package_under_the_configured_root(monkeypatch, tmp_path):
+    runtime = load("models/qwen3_6_huanyu/runtime_imports.py")
+    monkeypatch.setenv("VLLM_OMNI_ROOT", str(tmp_path))
+    module = types.ModuleType("vllm_omni")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    package = tmp_path / "vllm_omni"
+    module.__file__ = str(package / "__init__.py")
+    assert runtime.report_native_source("test")["expected_root"] == str(tmp_path.resolve())
+    module.__file__ = str(package / "vllm_omni" / "__init__.py")
+    with pytest.raises(RuntimeError, match="source mismatch"):
+        runtime.report_native_source("test")

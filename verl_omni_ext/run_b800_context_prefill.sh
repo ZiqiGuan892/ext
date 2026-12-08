@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B800 history prefill on the lhy engine, real b02 scoring and TQ replay.
+# B800 history prefill on vllm-omni, real b02 scoring and TQ replay.
 set -eo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ -z "${PROJECT_ROOT:-}" ]]; then
@@ -10,17 +10,14 @@ export PROJECT_ROOT
 export HUANYU_RUN_DIR="${HUANYU_RUN_DIR:-$PROJECT_ROOT/runs/huanyu_$(date +%Y%m%d_%H%M%S)_$$}"
 # An explicit empty value disables just the readable per-trajectory dump.
 export DUPLEX_ASSEMBLY_DUMP_DIR="${DUPLEX_ASSEMBLY_DUMP_DIR-$HUANYU_RUN_DIR/assembly_dump}"
-lhy=${LHY_VLLM_OMNI_ROOT:-/opt/huawei/dataset/ccb_data/lhy/vllm-omni-xy}
-export HUANYU_VLLM_OMNI_ROOT="$lhy" HUANYU_VLLM_SOURCE="$lhy"
-export PYTHONPATH="$lhy:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHON="${PYTHON:-python3}"
 export B800_SHARE_ROOT="${B800_SHARE_ROOT:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117}"
 export SCHEME01_TRAIN_FILE="${SCHEME01_TRAIN_FILE:-$B800_SHARE_ROOT/train_prefill.jsonl}"
 export SCHEME01_VAL_FILE="${SCHEME01_VAL_FILE:-$B800_SHARE_ROOT/valid_prefill.jsonl}"
 export SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json}"
-export MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/ccb_data/lhy/2000}"
+export MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}"
 export Q36_CKPT_DIR="$MODEL_PATH"
-export B800_SHARE_ALIGNED=0 B800_VAL_ONLY=0 B800_INPUT_TRANSPORT=tq DUPLEX_MOCK_REWARD=0
+export B800_SHARE_ALIGNED=0 B800_VAL_ONLY=0 B800_INPUT_TRANSPORT=tq
 export DUPLEX_REPLY_META_BUILDER=duplex_audio_prefill DUPLEX_STREAMING_OBSERVATION_SOURCE=engine
 export DUPLEX_STREAMING_ASSEMBLY=1 DUPLEX_STREAMING_AUDIO_GROUP_UNITS=1 DUPLEX_STREAMING_MAX_UNITS=0
 export DUPLEX_STREAMING_DROP_LISTEN_OUT=0 DUPLEX_STREAMING_EXACT_STREAM=0 HUANYU_RAW_ROLLOUT_LOGPROBS=1
@@ -38,18 +35,12 @@ for arg in "$@"; do
     if [[ "$arg" == --dry-run ]]; then dry_run=1; fi
 done
 if (( !dry_run )); then
-    "$PYTHON" - "$lhy" <<'PY'
-from importlib.util import find_spec
+    "$PYTHON" - <<'PY'
 from pathlib import Path
-import os, sys
-root = Path(sys.argv[1]).resolve()
-spec = find_spec("vllm_omni")
-if not spec or not spec.origin or not Path(spec.origin).resolve().is_relative_to(root):
-    raise SystemExit(f"Expected vllm_omni under {root}, resolved {spec and spec.origin}")
+import os
 for key in ("SCHEME01_TRAIN_FILE", "SCHEME01_VAL_FILE", "SCHEME01_SCORE_HTTP_CONFIG"):
     if not Path(os.environ[key]).is_file():
         raise SystemExit(f"{key} missing: {os.environ[key]}")
-print("B800 context prefill engine:", spec.origin, flush=True)
 PY
 fi
 entry="$here/run_duplex_audio_train.sh"

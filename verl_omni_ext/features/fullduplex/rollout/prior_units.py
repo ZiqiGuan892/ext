@@ -15,7 +15,7 @@
 
 vllm-omni 的 chunk context prefill 通道：会话打开后、live 音频流之前，引擎按
 ``duplex_prior_unit_count`` 条 ``prior_unit=True`` 的合成 append 逐条注入历史
-上下文（音频按 1 s unit 切、文本按 unit 均分/时间戳分派），每条 append 的
+上下文（音频按 960 ms 切分、文本按引擎计划分配），每条 append 的
 scheduler 预算直取 ``runtime_config["duplex_prior_unit_budgets"][j]``，worker
 stage-0 按同一 ``MiniCPMO50DuplexPolicy.prior_turns_chunked_plan`` 单源重建
 ``state.prior_units_plan``（两端 tokenizer 相同 → 计划逐 token 对齐）。
@@ -37,7 +37,6 @@ chunk 序列，内层元素 = 该 chunk 的文本片段）。本模块负责：
 本模块**不在 import 期导入 vllm_omni**（遵守 CPU import 契约）：policy 类在
 :func:`attach_chunked_prior_units` 内懒加载，纯归一化函数可离线测试。
 
-设计与 vllm-omni serving 路径的对账详见 ``docs/duplex_chunk_prior_units.md``。
 """
 
 from __future__ import annotations
@@ -46,40 +45,6 @@ import logging
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
-
-# 引擎 worker stage-0 与 serving adapter 共用的 chunked plan 单源。仅 5.0
-# policy 实现了 chunked 通道（4.5 / omni4b 的 prior 上下文走一次性 context
-# 注入，不在此列）。引擎进程能 import vllm_omni，懒加载失败直接 raise
-# （预算算错 = KV pad 污染，比启动即炸更贵）。
-_PRIOR_POLICY_PATH = "vllm_omni.experimental.fullduplex.minicpmo50.policy:MiniCPMO50DuplexPolicy"
-
-_POLICY_CACHE: Optional[Any] = None
-
-
-def _mini_cpmo50_policy() -> Any:
-    """懒加载 ``MiniCPMO50DuplexPolicy``（带缓存），拿不到直接 raise。"""
-    global _POLICY_CACHE
-    if _POLICY_CACHE is not None:
-        return _POLICY_CACHE
-    import importlib
-
-    module_name, sep, attr = _PRIOR_POLICY_PATH.partition(":")
-    if not sep or not module_name or not attr:
-        raise RuntimeError(f"Invalid chunked prior-unit policy path {_PRIOR_POLICY_PATH!r}")
-    try:
-        module = importlib.import_module(module_name)
-        policy_cls = getattr(module, attr)
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeError(
-            f"Cannot resolve chunked prior-unit policy {_PRIOR_POLICY_PATH!r}; the installed "
-            f"vllm-omni does not expose the chunk context prefill plan (v18.6+ required): {exc}"
-        ) from exc
-    for required in ("prior_turns_chunked_plan", "session_context_texts"):
-        if not callable(getattr(policy_cls, required, None)):
-            raise RuntimeError(f"Chunked prior-unit policy {_PRIOR_POLICY_PATH!r} is missing {required!r}.")
-    _POLICY_CACHE = policy_cls
-    logger.info("chunked prior-unit policy: %s", _PRIOR_POLICY_PATH)
-    return policy_cls
 
 
 def coerce_prior_turns_payload(raw: Any) -> Optional[list[dict[str, Any]]]:
@@ -152,7 +117,7 @@ def normalize_prior_turns(
 
     - ``{role: user, audio}`` —— 纯语音 unit（listen 态无文本区）；
     - ``{role: assistant, audio, text, text_start_s?, text_end_s?}`` ——
-      文本+语音：assistant turn 的 1 s unit append 携带音频 embeds +
+      文本+语音：assistant turn 的 960 ms unit append 携带音频 embeds +
       该 unit 分到的文本区（时间戳窗内分派，缺省铺满整段音频）；
     - ``{role: assistant, text}`` —— 纯文本 turn（单 append，无 unit 结构）。
 
@@ -237,50 +202,18 @@ def attach_chunked_prior_units(
     prior_turns_payload: list[dict[str, Any]],
     unit_state_wrap: bool = False,
 ) -> dict[str, Any]:
-    """把 chunk context prefill 通道所需槽位钉进 ``runtime_config``。
-
-    与 vllm-omni ``MiniCPMO50ServingRuntimeAdapter`` 的预算推导同源（同一
-    ``prior_turns_chunked_plan`` + 同一逐键求和）：
-
-    - ``duplex_prior_unit_count`` / ``duplex_prior_unit_budgets`` —— driver
-      按个数 pump、引擎 runtime 按预算建 prompt（缺失即 raise）；
-    - ``duplex_prior_units_chunked = True`` —— worker stage-0 启动期据此把
-      历史分成 ``prior_units_plan``、live 流不再把历史拼进首 append 的
-      context；
-    - ``duplex_first_append_context_tokens`` —— 首个（j==0）prior append
-      的预算 = 计划 token + 会话前缀/参考音频/后缀 token（该 append 在
-      worker 侧先注入 ``state.context_embeds`` 再注入 unit 体）。
-
-    参考音频按原生 10 token/s 计入 base，huanyu 前端 12 token/s 的差额由
-    ``VerlQwen36HuanyuDuplexRuntimeExtension._correct_append_budget`` 在引擎
-    侧补（与 live 首 append 同一机制，避免重复预留）。
-
-    *tokenizer* 必须是引擎 worker 同款的 checkpoint tokenizer：预算里的
-    opener/文本/closer token 数与 worker ``_append_text_piece`` 的逐段断言
-    逐 token 对齐，不一致会在引擎侧 fail loud。
-
-    *unit_state_wrap*（v18.7 自闭合模板，默认 off）：开启后 unit 无角色
-    opener/closer、j>0 无分隔符，assistant 的文本区按 ``text_start_s`` /
-    ``text_end_s`` 的 token 时间戳精确落到对应 chunk（不开则 ``ceil(T/N)``
-    均分）。这是模型模板级开关，只有对应 checkpoint（2748 家族）才能开。
-    """
+    """Plan each history append with the same policy and tokenizer as Stage 0."""
     if tokenizer is None:
         raise RuntimeError(
             "chunk context prefill requires the model tokenizer to lock prior-unit budgets; "
             "model_config.tokenizer is None"
         )
-    policy_cls = _mini_cpmo50_policy()
+    from vllm_omni.experimental.fullduplex.minicpmo50.policy import MiniCPMO50DuplexPolicy
+
     ref_samples = _ref_audio_sample_count(runtime_config)
-    # chunked 模式下 suffix 不带 live opener 尾巴（历史 turn 的 opener 由
-    # per-unit descriptor 携带，live 流 opener 由 worker 闸门注入），与 worker
-    # stage-0 ``session_context_texts(..., prior_units_chunked=True)`` 同口径。
-    lhy_context = runtime_config.get("scheme01_context_prefill") is True
-    if lhy_context:
-        prefix, suffix = policy_cls.session_context_texts(instructions, False, initial_user_text)
-    else:
-        prefix, suffix = policy_cls.session_context_texts(
-            instructions, ref_samples > 0, initial_user_text, prior_units_chunked=True
-        )
+    prefix, suffix = MiniCPMO50DuplexPolicy.session_context_texts(
+        instructions, ref_samples > 0, initial_user_text
+    )
     try:
         prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
         suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
@@ -289,7 +222,7 @@ def attach_chunked_prior_units(
             "Cannot tokenize the chunked session-context prefix/suffix; without the exact "
             f"reserve the engine prefills pad embeddings and misaligns every position: {exc}"
         ) from exc
-    ref_tokens = 0 if lhy_context else policy_cls.audio_token_count(ref_samples)
+    ref_tokens = MiniCPMO50DuplexPolicy.audio_token_count(ref_samples) if ref_samples else 0
 
     def _chunked_len(text: object) -> int:
         return len(tokenizer.encode(str(text), add_special_tokens=False))
@@ -313,44 +246,26 @@ def attach_chunked_prior_units(
             return None
 
     try:
-        plan_options = {} if lhy_context else {"unit_state_wrap": bool(unit_state_wrap)}
-        plan = policy_cls.prior_turns_chunked_plan(
-            prior_turns_payload, _chunked_len, text_span_fn=_prior_text_char_starts, **plan_options
+        plan = MiniCPMO50DuplexPolicy.prior_turns_chunked_plan(
+            prior_turns_payload, _chunked_len, text_span_fn=_prior_text_char_starts
         )
     except Exception as exc:
         raise RuntimeError(f"prior_turns_chunked_plan failed for this sample: {exc}") from exc
     if not plan:
-        if lhy_context:
-            raise ValueError("lhy returned an empty append plan for nonempty B800 history")
-        logger.warning("chunked prior units produced an empty plan; skipping chunk context prefill")
-        return runtime_config
-    budgets: list[int] = []
-    for j, descriptor in enumerate(plan):
-        counts = descriptor.get("token_counts") or {}
-        if lhy_context:
-            # lhy v29 includes separators in boundary and has no opener/body/closer.
-            keys = {"boundary", "audio", "state", "text", "tail"}
-            if (not isinstance(counts, dict)
-                    or any(type(v) is not int or v < 0 for v in counts.values())
-                    or any(counts[k] for k in counts.keys() - keys)):
-                raise ValueError(f"unsupported lhy prior token budget: {counts!r}")
-            budget = sum(counts.values())
-            if budget <= 0:
-                raise ValueError(f"empty lhy prior append {j}: {counts!r}")
-            budgets.append(budget)
-            continue
-        total = 0
-        if j > 0 and descriptor.get("kind") == "unit" and not unit_state_wrap:
-            # 分隔符：pending_terminator + </unit>（与 adapter 预算同口径）。
-            total += 2
-        total += int(counts.get("opener", 0))
-        total += int(counts.get("body", 0))
-        total += int(counts.get("text", 0))
-        total += int(counts.get("tail", 0))
-        total += int(counts.get("closer", 0))
-        budgets.append(total)
-    # 首个 prior append 在 worker 侧先注入整份会话 context 再注入 unit 体，
-    # 预算必须含前缀 + 参考音频 + 后缀（adapter 同款相加）。
+        raise ValueError("vllm-omni returned an empty append plan for nonempty history")
+    # Stage 0 already includes each separator in the boundary count.
+    keys = {"boundary", "audio", "state", "text", "tail"}
+    budgets = []
+    for index, descriptor in enumerate(plan):
+        counts = descriptor.get("token_counts")
+        if (not isinstance(counts, dict)
+                or any(type(v) is not int or v < 0 for v in counts.values())
+                or any(counts[k] for k in counts.keys() - keys)):
+            raise ValueError(f"unsupported vllm-omni prior token budget: {counts!r}")
+        budget = sum(counts.values())
+        if budget <= 0:
+            raise ValueError(f"empty vllm-omni prior append {index}: {counts!r}")
+        budgets.append(budget)
     budgets[0] += len(prefix_ids) + ref_tokens + len(suffix_ids)
     stored_payload = [dict(turn) for turn in prior_turns_payload]
     runtime_config["prior_turns_payload"] = stored_payload
@@ -359,8 +274,7 @@ def attach_chunked_prior_units(
         runtime_config["duplex_unit_state_wrap"] = True
     runtime_config["duplex_prior_unit_budgets"] = budgets
     runtime_config["duplex_prior_unit_count"] = len(budgets)
-    if lhy_context:
-        runtime_config["duplex_prior_audio_count"] = sum(descriptor["kind"] == "unit" for descriptor in plan)
+    runtime_config["duplex_prior_audio_count"] = sum(descriptor["kind"] == "unit" for descriptor in plan)
     runtime_config["duplex_first_append_context_tokens"] = budgets[0]
     logger.info(
         "chunked prior units enabled: turns=%d appends=%d first_budget=%d (ref_samples=%d)",

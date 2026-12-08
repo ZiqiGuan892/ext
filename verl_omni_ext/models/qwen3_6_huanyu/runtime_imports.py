@@ -56,6 +56,11 @@ def _origin(module):
     return Path(value).resolve() if value else None
 
 
+def configured_root():
+    root = os.path.expanduser(os.environ.get("VLLM_OMNI_ROOT") or DEFAULT_ROOT)
+    return root if os.path.isabs(root) else os.path.abspath(root)
+
+
 def _details(expected_root):
     root = Path(expected_root or DEFAULT_ROOT).resolve()
     target = root / "vllm_omni/model_executor/models/minicpmo_5_0/huanyu_audio.py"
@@ -72,22 +77,22 @@ def _details(expected_root):
 
 
 def _check_origin(module, expected_root):
-    if not expected_root:
-        return
     package_root = Path(expected_root).resolve() / "vllm_omni"
     origin = _origin(module)
-    if origin is None or not origin.is_relative_to(package_root.resolve()):
+    if getattr(module, "__name__", None) == "vllm_omni":
+        valid = origin == (package_root / "__init__.py").resolve()
+    else:
+        valid = origin is not None and origin.is_relative_to(package_root.resolve())
+    if not valid:
         raise RuntimeError(
-            "Huanyu vLLM-Omni source mismatch. Check this Python environment's "
-            "installed/editable package and remove stale source-path overrides; "
-            "then start fresh workers. Environment preparation does not inject "
-            f"a vLLM-Omni checkout into PYTHONPATH.\n{_details(expected_root)}"
+            f"vllm-omni source mismatch for {module.__name__}: {origin}. "
+            f"Expected the checkout configured by VLLM_OMNI_ROOT.\n{_details(expected_root)}"
         )
 
 
-def load_huanyu_native(expected_root=None):
+def load_huanyu_native():
     """Import the real implementation, with actionable per-worker diagnostics."""
-    expected_root = expected_root or os.environ.get("HUANYU_VLLM_OMNI_ROOT")
+    expected_root = configured_root()
     try:
         with _without_cli_directory():
             package = importlib.import_module("vllm_omni")
@@ -98,7 +103,7 @@ def load_huanyu_native(expected_root=None):
             exc.name == NATIVE_MODULE or NATIVE_MODULE.startswith(exc.name + ".")
         )
         reason = (
-            "The selected vLLM-Omni checkout does not expose the Huanyu module. "
+            "The selected vllm-omni checkout does not expose the Huanyu module. "
             "Verify the complete Huanyu-enabled checkout/mount on this node "
             "and the Ray job's PYTHONPATH."
             if missing_native else
@@ -127,8 +132,8 @@ def report_native_source(scope):
     or that installed version metadata matches the selected source revision.
     """
     package = importlib.import_module("vllm_omni")
-    selected = os.environ.get("HUANYU_VLLM_SOURCE") or os.environ.get("HUANYU_VLLM_OMNI_ROOT")
-    expected = Path(selected).resolve() if selected else None
+    expected = Path(configured_root()).resolve()
+    _check_origin(package, expected)
     origins = {}
     for name, module in list(sys.modules.items()):
         if name == "vllm_omni" or name.startswith("vllm_omni."):
@@ -137,12 +142,10 @@ def report_native_source(scope):
                 origins[name] = str(origin)
     outside_root = {
         name: path for name, path in origins.items()
-        if expected is not None and not Path(path).is_relative_to((expected / "vllm_omni").resolve())
+        if not Path(path).is_relative_to((expected / "vllm_omni").resolve())
     }
     metadata_origins = {name: path for name, path in origins.items() if name in BUILD_METADATA_MODULES}
     mismatches = {name: path for name, path in outside_root.items() if name not in BUILD_METADATA_MODULES}
-    if _origin(package) is None:
-        mismatches["vllm_omni"] = "missing __file__"
     interesting = (
         "vllm_omni", NATIVE_MODULE,
         "vllm_omni.model_executor.models.minicpmo_5_0.minicpmo_5_0_omni",
@@ -150,11 +153,11 @@ def report_native_source(scope):
         "vllm_omni.platforms.npu.worker.npu_ar_worker",
         "vllm_omni.platforms.npu.worker.npu_ar_model_runner",
     )
-    status = "FAILED" if mismatches else ("VERIFIED" if expected else "REPORTED")
+    status = "FAILED" if mismatches else "VERIFIED"
     record = dict(scope=scope, status=status, host=socket.gethostname(), pid=os.getpid(),
                   rank=os.environ.get("RANK"), local_rank=os.environ.get("LOCAL_RANK"),
                   side=os.environ.get("HUANYU_TEXT_AB_SIDE", "unknown"),
-                  expected_root=str(expected) if expected else None,
+                  expected_root=str(expected),
                   origins={name: origins[name] for name in interesting if name in origins},
                   loaded_module_count=len(origins),
                   checked_module_count=len(origins) - len(metadata_origins),
@@ -166,16 +169,19 @@ def report_native_source(scope):
     print(f"[huanyu-source] scope={scope} status={status} "
           + json.dumps(record, ensure_ascii=False, sort_keys=True), flush=True)
     if mismatches:
-        raise RuntimeError("Huanyu vLLM-Omni source mismatch; see [huanyu-source] actual module paths")
+        raise RuntimeError("Huanyu vllm-omni source mismatch; see [huanyu-source] actual module paths")
     return record
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Check imports without model weights")
-    parser.add_argument("--expected-root", default=os.environ.get("HUANYU_VLLM_OMNI_ROOT", DEFAULT_ROOT))
+    parser.add_argument("--print-root", action="store_true", help="Print the configured checkout for the launch environment")
     args = parser.parse_args()
-    native = load_huanyu_native(args.expected_root)
+    if args.print_root:
+        print(configured_root())
+        return
+    native = load_huanyu_native()
     print(f"[huanyu-runtime] OK host={socket.gethostname()} pid={os.getpid()}", flush=True)
     print(f"[huanyu-runtime] vllm_omni={_origin(sys.modules.get('vllm_omni'))}", flush=True)
     print(f"[huanyu-runtime] native_source={_origin(native)}", flush=True)

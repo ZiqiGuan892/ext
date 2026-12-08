@@ -79,7 +79,7 @@ def reward_ground_truth(gt, offset_ms, live_prefix):
 
 
 def prior_turns(spans, full, stop_sample):
-    """As in lhy's context dataset, pair each assistant text with the preceding user audio."""
+    """Pair each assistant text with the preceding user audio."""
     turns = []
     pending = None
     for span in spans:

@@ -1,6 +1,6 @@
 """``vllm_omni.general_plugins`` 入口：把双工补丁投递到每个 vLLM-Omni 进程。
 
-为什么需要这条投递路径：``worker_extension_cls`` 在 ``vllm-omni-xy`` 里只被
+为什么需要这条投递路径：``worker_extension_cls`` 在 ``vllm-omni`` 里只被
 diffusion worker 消费（``vllm_omni/config/omni_config.py`` 把该字段列在
 ``_DIFFUSION_RUNTIME_CONFIG_FIELDS``），AR/NPU worker 从不 import 它，所以
 挂在 ``HuanyuColocateWorkerExtension`` 上的补丁在真实 worker 进程里根本不会

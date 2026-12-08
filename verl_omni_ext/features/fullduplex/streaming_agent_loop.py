@@ -251,9 +251,9 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         if context_prefill:
             if (not isinstance(context_packet, dict) or context_packet.get("request_key") != request_id
                     or not context_packet.get("session_id") or audio_bundle is not None):
-                raise ValueError(f"context prefill {request_id}: missing or mismatched lhy receipt")
+                raise ValueError(f"context prefill {request_id}: missing or mismatched vllm-omni receipt")
         elif context_packet is not None:
-            raise ValueError("unexpected lhy context receipt on a non-context trajectory")
+            raise ValueError("unexpected vllm-omni context receipt on a non-context trajectory")
         elif transport == "tq":
             if not isinstance(audio_bundle, dict) or audio_bundle.get("request_key") != request_id:
                 raise ValueError(f"B800 TQ request {request_id}: missing or mismatched audio bundle")
@@ -328,7 +328,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                           prompt_length=self.rollout_config.prompt_length, response_length=response_length)
             if context_prefill:
                 assembly = assemble_context_receipts(context_packet, timeline, **limits)
-                observation_source = "lhy_native_receipt"
+                observation_source = "vllm_omni_native_receipt"
                 trace_dir = os.getenv("B800_PREFILL_TRACE_DIR", "").strip()
                 if trace_dir:
                     import json
