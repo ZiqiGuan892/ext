@@ -24,16 +24,6 @@ def decision_kind(decision):
     raise ValueError(f"B800 unit has no native listen/speak decision: {decision!r}")
 
 
-def embedding_cache_identity(meta, waveform_sha):
-    # A legacy fixed-stride and a lookahead observation can have identical source
-    # audio and unit index, but produce different encoder outputs.
-    if waveform_sha and uses_share_audio(meta):
-        if meta.get("scheme01_cache_id"):
-            return meta["scheme01_cache_id"]
-        return f"b800-share-pcm-v1:{waveform_sha}"
-    return waveform_sha
-
-
 def event_clock_ms(unit_index):
     number = unit_index + 1
     return number * UNIT_MS + (0 if number % UNITS_PER_SEGMENT == 0 else LOOKAHEAD_MS)

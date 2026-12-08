@@ -65,6 +65,18 @@ def get_reply_meta_builder(name: str) -> ReplyMetaBuilder:
     return builder
 
 
+def reward_request_meta(meta, config, sample_id=None):
+    """Select the identity used by the scorer, including training-format validation smoke rows."""
+    source = meta.get("scheme01_source") or {}
+    validation_step = meta.get("scheme01_validation_step")
+    version = int(meta.get("global_steps") or 0) - 1 if validation_step is None else int(validation_step)
+    group_size = int(getattr(config, "n", 0) or 0)
+    if validation_step is not None and (source.get("evaluation") or {}).get("schema") == "scheme01_validation_v1":
+        group_size = int(config.val_kwargs.n)
+    return dict(sample_id=source.get("sample_id") or sample_id, member=meta.get("member"),
+                group_size=group_size, policy_version=version)
+
+
 _NO_REPLY_TEXT = "NO REPLY"
 
 

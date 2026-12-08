@@ -1378,6 +1378,13 @@ class DuplexSessionDriver:
         row.input_token_ids = list(ids)
         row.snapshot_pending = False
 
+    async def collect_replay_inputs(self):
+        """Fetch the negotiated worker receipt before closing this session."""
+        if self._context_prefill:
+            self.context_inputs = await self.collect_context_inputs()
+        elif self._b800_session:
+            await self.collect_scheme01_inputs()
+
     async def collect_scheme01_inputs(self):
         """Keep the native session open until its completed timeline has all worker receipts."""
         # B800 统一走 TQ 内存传输（b800_take_inputs RPC）；无 file 落盘模式。

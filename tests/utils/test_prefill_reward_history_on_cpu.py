@@ -85,8 +85,9 @@ def test_agent_passes_history_to_reward(modules, monkeypatch):
     agent.rollout_config = SimpleNamespace(prompt_length=32, response_length=32)
     agent.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(model=None))
     agent.mm_processor_kwargs = {"duplex_meta": {
-        "scheme01_context_prefill": True, "prior_turns": [], "prior_reply_units": [],
-        "scheme01_source": {"episode_offset_ms": 0, "shared_prefix_units": 1, "sample_id": "zero-cut"},
+        "instructions": "system", "scheme01_context_prefill": True, "prior_turns": [], "prior_reply_units": [],
+        "scheme01_source": {"episode_offset_ms": 0, "shared_prefix_units": 1, "sample_id": "zero-cut",
+                            "last_user_end_ms": 1500, "kind": "wait"},
     }}
     agent.process_multi_modal_info = AsyncMock(return_value={"audios": [np.ones(32, dtype=np.float32)]})
     agent._get_mm_processor_kwargs = lambda _image: agent.mm_processor_kwargs
@@ -95,6 +96,9 @@ def test_agent_passes_history_to_reward(modules, monkeypatch):
                  for i in range(2)]
 
     async def generate(request_id, mm_processor_kwargs, **kwargs):
+        stream = mm_processor_kwargs["duplex_stream"]
+        assert stream["replay"] == "scheduled_appends" and stream["request_key"] == request_id
+        assert stream["prefix_units"] == 1 and stream["last_user_end_ms"] == 1500
         assert "prior_reply_units" not in mm_processor_kwargs["duplex_meta"]
         appends = [dict(kind="live", seq=i + 1, offset=2*i, prompt_length=2*i + 1, input_ids=[10],
                         audio_spans=[], prefill_lengths=[1], sampled_ids=[20+i], sampled_trainable=[bool(i)],

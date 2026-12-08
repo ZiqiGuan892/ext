@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any
 from uuid import uuid4
 
@@ -35,7 +36,7 @@ from verl.experimental.agent_loop.agent_loop import (
     register,
 )
 
-from .scheme01_audio import embedding_cache_identity, uses_share_audio
+from .rollout_input import DuplexRolloutInput
 from .streaming_assembly import (
     DuplexTokenIds,
     assemble_context_receipts,
@@ -112,14 +113,6 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
     def _duplex_config(self) -> Any:
         return getattr(self.rollout_config, "duplex", None)
 
-    def _instructions(self, duplex_meta: dict[str, Any]) -> tuple[str | None, str | None]:
-        if uses_share_audio(duplex_meta):
-            return duplex_meta["instructions"], None
-        cfg = self._duplex_config()
-        instructions = duplex_meta.get("instructions") or getattr(cfg, "instructions", None)
-        initial_user_text = duplex_meta.get("initial_user_text") or getattr(cfg, "initial_user_text", None)
-        return instructions, initial_user_text
-
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
         messages = list(kwargs["raw_prompt"])
         multi_modal_data = await self.process_multi_modal_info(messages)
@@ -134,10 +127,12 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             logger.warning(
                 "duplex_streaming_agent: duplex_meta missing; instructions/ref_audio fall back to config defaults"
             )
-        instructions, initial_user_text = self._instructions(duplex_meta)
+        request_id = uuid4().hex
+        cfg = self._duplex_config()
+        stream = DuplexRolloutInput.from_sidecar(duplex_meta, cfg, request_id=request_id)
+        instructions, initial_user_text = stream.instructions, stream.initial_user_text
         ref_audio = duplex_meta.get("ref_audio")
 
-        cfg = self._duplex_config()
         unit_ms = int(getattr(cfg, "unit_ms", 1000) or 1000)
         sample_rate = int(getattr(cfg, "input_sample_rate_hz", 16000) or 16000)
         unit_samples = int(round(sample_rate * unit_ms / 1000.0))
@@ -145,19 +140,11 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         # max_units 唯一真源是 config.duplex.max_units（yaml `duplex.max_units`，
         # CLI ++actor_rollout_ref.rollout.duplex.max_units=N 覆盖）。
         max_units = int(getattr(cfg, "max_units", 0) or 0)
-        scheme01 = uses_share_audio(duplex_meta)
-        context_prefill = duplex_meta.get("scheme01_context_prefill") is True
-        # b800/context 统一走 TQ 内存传输（b800_take_inputs RPC），无 file 落盘模式。
-        transport = "tq" if (scheme01 or context_prefill) else None
-        request_id = uuid4().hex
-        if scheme01 and (ref_audio is not None or duplex_meta.get("video_frames")):
-            raise ValueError("B800 replay requires a single user audio input")
-        if context_prefill:
-            # context prefill 走 vllm-omni TQ 传输：单条 live 音轨、960ms 原生时钟。
-            if ref_audio is not None or duplex_meta.get("video_frames"):
-                raise ValueError("B800 context prefill requires a single live audio track")
-        if scheme01 or context_prefill:
-            duplex_meta["scheme01_cache_id"] = request_id
+        scheme01 = stream.replay == "audio_rows"
+        context_prefill = stream.replay == "scheduled_appends"
+        transport = "tq" if stream.replay else None
+        if stream.request_key is not None:
+            duplex_meta["scheme01_cache_id"] = stream.request_key
 
         token_ids = DuplexTokenIds.resolve(self.tokenizer, self.processor)
         prompt_ids, ref_trimmed, _ = build_system_prompt_ids(
@@ -178,7 +165,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         waveform_sha256 = fingerprint.get("sha256") if isinstance(fingerprint, Mapping) else None
         if not isinstance(waveform_sha256, str) or not waveform_sha256:
             waveform_sha256 = None
-        waveform_sha256 = embedding_cache_identity(duplex_meta, waveform_sha256)
+        waveform_sha256 = stream.waveform_key(waveform_sha256)
         ref_audio_sha256 = None
         if ref_trimmed is not None and int(ref_trimmed.size) > 0:
             ref_audio_sha256 = hashlib.sha256(
@@ -195,6 +182,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         if ref_audio_sha256:
             engine_duplex_meta["ref_audio_sha256"] = ref_audio_sha256
         engine_mm["duplex_meta"] = engine_duplex_meta
+        engine_mm["duplex_stream"] = asdict(stream)
         logger.warning(
             "[reply_meta_probe] agent_loop sending duplex_meta keys=%s scheme01_source=%s",
             sorted(engine_duplex_meta.keys()), "scheme01_source" in engine_duplex_meta,
@@ -250,7 +238,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             envelope = (envelopes[0].get("scheme01") or {}) if envelopes else {}
             if context_prefill and prior_reply_units is not None and envelopes:
                 envelopes[0]["prior_reply_units"] = prior_reply_units
-            prefix_units = duplex_meta["scheme01_source"]["shared_prefix_units"]
+            prefix_units = stream.prefix_units
             if envelope.get("shared_prefix_units") != prefix_units or envelope.get("stop_unit") is None:
                 raise ValueError("B800 replay requires the duplex_audio builder's validated event-window boundaries")
             limits = dict(shared_prefix_units=prefix_units, stop_unit=envelope["stop_unit"],
