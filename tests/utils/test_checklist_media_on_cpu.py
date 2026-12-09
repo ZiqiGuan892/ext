@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 
-def test_decode_masked_checklist_media(tmp_path, monkeypatch):
+@pytest.mark.parametrize("per_view", [False, True])
+def test_decode_masked_checklist_media(tmp_path, monkeypatch, per_view):
     av = pytest.importorskip("av")
     pytest.importorskip("torch")
     ext = Path(__file__).resolve().parents[2] / "verl_omni_ext_duplex_py_sh_prefill"
@@ -43,7 +44,7 @@ def test_decode_masked_checklist_media(tmp_path, monkeypatch):
     assert probed["units"][0]["inputs"]["video"][0]["start_ms"] == 400
     raw.write_text(json.dumps(row), encoding="utf-8")
     availability = {"demo": {"audio": [[500, 1100], [1350, 1600]], "video": [[500, 1240], [1500, 1950]]}}
-    convert_files([raw], converted, media_root=tmp_path, availability=availability, unit_ms=600)
+    convert_files([raw], converted, media_root=tmp_path, availability=availability, unit_ms=600, per_view=per_view)
     ds = ChecklistOmniDataset(converted, view="video_audio", decode_media=True, media_root=tmp_path)
     units = next(iter(make_checklist_dataloader(ds)))[0]["units"]
     assert [(u["start_ms"], u["end_ms"]) for u in units] == [(0, 600), (600, 1200), (1200, 1800), (1800, 2300)]

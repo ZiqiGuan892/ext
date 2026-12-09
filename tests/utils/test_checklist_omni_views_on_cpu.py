@@ -300,3 +300,32 @@ def test_decode_audio_view_never_opens_missing_video(convert, tmp_path):
     assert [s["sample_rate"] for s in slices] == [1000, 1000]
     assert [s["first_sample"] for s in slices] == [950, 960]
     np.testing.assert_allclose(np.concatenate([s["pcm"] for s in slices]), samples[950:975] / 32768)
+
+
+def test_materialized_release_matches_all_online_views(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(EXT))
+    from data.checklist_dataset import ChecklistOmniDataset, make_checklist_dataloader
+    from tools.convert_checklist_views import convert_files
+
+    source = EXT / "checklist_views_30.jsonl"
+    release = EXT / "checklist_views_210.jsonl"
+    rebuilt = tmp_path / "offline.jsonl"
+    convert_files([source], rebuilt, per_view=True)
+    assert rebuilt.read_bytes().splitlines() == release.read_bytes().splitlines()
+
+    old = ChecklistOmniDataset(source)
+    offline = ChecklistOmniDataset(release)
+    assert len(old) == len(offline) == 210
+    rows = [json.loads(line) for line in release.read_bytes().splitlines()]
+    samples = [s for batch in make_checklist_dataloader(offline, batch_size=16) for s in batch]
+    assert len(rows) == len(samples) == len({row["sample_id"] for row in rows}) == 210
+    for index, (row, sample) in enumerate(zip(rows, samples, strict=True)):
+        assert sample == old[index]
+        assert (row["sample_id"], row["view"]) == (sample["sample_id"], sample["view"])
+        assert row["messages"][-1]["units"] == sample["units"]
+        assert all(set(u) - CLOCK_KEYS <= set(sample["view"].split("_")) for u in sample["units"])
+    for view in ALL_VIEWS:
+        selected = ChecklistOmniDataset(release, view=view)
+        assert len(selected) == 30
+        assert [s["sample_id"] for s in selected] == [s["sample_id"] for s in samples if s["view"] == view]

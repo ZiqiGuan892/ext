@@ -5,42 +5,14 @@ from pathlib import Path
 
 from torch.utils.data import DataLoader, Dataset
 
-from .checklist_schema import SCHEMA, VIEWS, checklist_prefill
-
-
-def _select_units(message, view):
-    units = message["units"]
-    step = message["unit_ms"]
-    end = message["end_ms"]
-    if type(step) is not int or step <= 0 or type(end) is not int or end <= 0:
-        raise ValueError("invalid checklist recording clock")
-    if len(units) != (end + step - 1) // step:
-        raise ValueError("incomplete checklist unit timeline")
-
-    selected = []
-    for index, unit in enumerate(units):
-        start = index * step
-        stop = min(start + step, end)
-        if (unit["index"], unit["start_ms"], unit["end_ms"]) != (index, start, stop):
-            raise ValueError(f"invalid time bounds at unit {index}")
-        inputs = unit["inputs"]
-        if inputs.keys() - VIEWS["video_audio_text"]:
-            raise ValueError(f"unrecognized modality at unit {index}")
-        allowed = [name for name in VIEWS[view] if name in inputs]
-        if unit["views"].get(view) != allowed:
-            raise ValueError(f"stored {view} mask disagrees with available inputs at unit {index}")
-        item = {"index": index, "start_ms": start, "end_ms": stop}
-        for name in allowed:
-            if not isinstance(inputs[name], list) or not inputs[name]:
-                raise ValueError(f"empty or invalid {name} payload at unit {index}")
-            item[name] = inputs[name]
-        selected.append(item)
-    return selected
+from .checklist_schema import SCHEMA, VIEW_SCHEMA, VIEWS, checklist_prefill, select_view_units
 
 
 def _prefill_view(row, message, units):
     prefill = message.get("context_prefill")
     if prefill is None:
+        if message["schema"] == VIEW_SCHEMA:
+            raise ValueError(f"missing offline context prefill for {row['hashid']}")
         # Earlier v1 manifests kept the source annotations and the original unit clock.
         prefill = checklist_prefill(row, message["unit_ms"])
     step = message["unit_ms"]
@@ -73,9 +45,9 @@ def _prefill_view(row, message, units):
 
 
 class ChecklistOmniDataset(Dataset):
-    """Index a converted JSONL by source row, then by selected view.
+    """Load one stored modality view per row or expand an older recording manifest.
 
-    With view="all" each recording contributes seven items. Units retain original
+    With view="all" all stored views are returned in file order. Units retain original
     timestamps even when the selected streams have no observations. `units` is the
     full observation timeline. For context prefill, replay `context_prefill.prior_units`
     with their recorded `out_text`, then generate on `context_prefill.live_units`.
@@ -86,45 +58,50 @@ class ChecklistOmniDataset(Dataset):
     def __init__(self, path, *, view="all", decode_media=False, media_root=None):
         if view != "all" and view not in VIEWS:
             raise ValueError(f"unknown view {view!r}; choose 'all' or one of {tuple(VIEWS)}")
-        self.views = tuple(VIEWS) if view == "all" else (view,)
         self.path = Path(path).resolve()
         self.media_root = self.path.parent if media_root is None else Path(media_root).resolve()
         self.decode_media = decode_media
-        self.offsets = []
-        # Record byte offsets only. Workers open their own file handle per item.
+        self.entries = []
         with self.path.open("rb") as stream:
             offset = 0
-            for line in stream:
+            for number, line in enumerate(stream, 1):
                 if line.strip():
-                    self.offsets.append(offset)
+                    row = json.loads(line)
+                    messages = row.get("messages")
+                    timeline = messages[-1] if isinstance(messages, list) and messages else {}
+                    schema = timeline.get("schema")
+                    if timeline.get("from") != "omni_units" or schema not in (SCHEMA, VIEW_SCHEMA):
+                        raise ValueError(f"{self.path}, row {number}: expected a converted checklist")
+                    if schema == VIEW_SCHEMA:
+                        stored_view = row.get("view")
+                        if stored_view not in VIEWS:
+                            raise ValueError(f"{self.path}, row {number}: invalid stored view {stored_view!r}")
+                        views = (stored_view,)
+                    else:
+                        views = VIEWS
+                    self.entries.extend((offset, name) for name in views if view in ("all", name))
                 offset += len(line)
 
     def __len__(self):
-        return len(self.offsets) * len(self.views)
+        return len(self.entries)
 
     def __getitem__(self, index):
-        if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        row_index, view_index = divmod(index, len(self.views))
-        view = self.views[view_index]
+        offset, view = self.entries[index]
         with self.path.open("rb") as stream:
-            stream.seek(self.offsets[row_index])
+            stream.seek(offset)
             row = json.loads(stream.readline())
-        messages = row.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise ValueError(f"{self.path}, row {row_index + 1}: missing converted messages")
-        message = messages[-1]
-        if message.get("from") != "omni_units" or message.get("schema") != SCHEMA:
-            raise ValueError(f"{self.path}, row {row_index + 1}: expected a converted {SCHEMA} message")
-        units = _select_units(message, view)
+        message = row["messages"][-1]
+        if message["schema"] == VIEW_SCHEMA:
+            units = message["units"]
+        else:
+            units = select_view_units(message, view)
         if self.decode_media:
             from .checklist_media import decode_units
 
             units = decode_units(units, self.media_root)
         return {
             "hashid": row["hashid"],
+            "sample_id": f"{row['hashid']}:{view}",
             "batch": row["batch"],
             "view": view,
             "units": units,
@@ -139,7 +116,7 @@ def _collate_checklists(samples):
 
 
 def make_checklist_dataloader(dataset, *, batch_size=1, shuffle=False, num_workers=0, **kwargs):
-    """Yield lists of view-specific samples without padding or mixing their clocks."""
+    """Batch the indexed examples as-is; the dataset owns modality-view selection."""
     return DataLoader(
         dataset,
         batch_size=batch_size,

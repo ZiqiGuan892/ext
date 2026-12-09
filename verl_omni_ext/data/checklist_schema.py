@@ -9,6 +9,7 @@ else:  # Standalone checklist conversion with the ext directory on sys.path.
     from transform import _alloc_unit_texts, weighted_char_spans
 
 SCHEMA = "checklist_omni_views_v1"
+VIEW_SCHEMA = "checklist_omni_view_v1"
 VIEWS = {
     "text": ("text",),
     "audio": ("audio",),
@@ -261,3 +262,57 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
         text_alignment="weighted_char_onset", context_prefill=checklist_prefill(row, unit_ms), units=units
     )
     return {**row, "messages": [*row["messages"], {"from": "omni_units", **derived}]}
+
+
+def select_view_units(message, view):
+    units = message["units"]
+    step = message["unit_ms"]
+    end = message["end_ms"]
+    if type(step) is not int or step <= 0 or type(end) is not int or end <= 0:
+        raise ValueError("invalid checklist recording clock")
+    if len(units) != (end + step - 1) // step:
+        raise ValueError("incomplete checklist unit timeline")
+
+    selected = []
+    for index, unit in enumerate(units):
+        start = index * step
+        stop = min(start + step, end)
+        if (unit["index"], unit["start_ms"], unit["end_ms"]) != (index, start, stop):
+            raise ValueError(f"invalid time bounds at unit {index}")
+        inputs = unit["inputs"]
+        if inputs.keys() - VIEWS["video_audio_text"]:
+            raise ValueError(f"unrecognized modality at unit {index}")
+        allowed = [name for name in VIEWS[view] if name in inputs]
+        if unit["views"].get(view) != allowed:
+            raise ValueError(f"stored {view} mask disagrees with available inputs at unit {index}")
+        item = {"index": index, "start_ms": start, "end_ms": stop}
+        for name in allowed:
+            if not isinstance(inputs[name], list) or not inputs[name]:
+                raise ValueError(f"empty or invalid {name} payload at unit {index}")
+            item[name] = inputs[name]
+        selected.append(item)
+    return selected
+
+
+def iter_view_rows(row):
+    """Write the model-facing observation timeline for one modality combination per row."""
+    timeline = row["messages"][-1]
+    prompts = [msg for msg in row["messages"][:-1] if msg["from"] == "sys"]
+    for view in VIEWS:
+        message = {
+            **timeline,
+            "schema": VIEW_SCHEMA,
+            "media_coverage_source": {
+                key: value for key, value in timeline["media_coverage_source"].items() if key in VIEWS[view]
+            },
+            "units": select_view_units(timeline, view),
+        }
+        yield {
+            "hashid": row["hashid"],
+            "sample_id": f"{row['hashid']}:{view}",
+            "view": view,
+            "batch": row["batch"],
+            "cut": row["cut"],
+            "checklist": row["checklist"],
+            "messages": [*prompts, message],
+        }
