@@ -47,6 +47,7 @@ def _prefill_view(row, message, units):
 class ChecklistOmniDataset(Dataset):
     """Build units and the prior/live split from one raw modality view on access.
 
+    See CHECKLIST_INPUT.md for speaker, media coverage and empty-unit semantics.
     Older manifests with precomputed timelines use their stored clock.
 
     With view="all" all stored views are returned in file order. Units retain original
