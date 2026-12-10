@@ -183,9 +183,9 @@ else
     EXPERIMENT_NAME="${EXPERIMENT_NAME:-b02-G8-gbs32-lr2e-6-ep3-wu3-scheme01}" # 参考 b02 recipe 命名。
     SAVE_FREQ="${SAVE_FREQ:-25}" # checkpoint 保存间隔，参考 b02 recipe。
     TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-1}" # 正整数限制训练 step，null 或 -1 按 epoch 结束；参考 b02 recipe 75 步。
+    data_dir=/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117
+    train_file="${SCHEME01_TRAIN_FILE:-$data_dir/train_prefill.jsonl}"
     if [[ "$mode" == prefill ]]; then
-        data_dir=/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117
-        train_file="${SCHEME01_TRAIN_FILE:-$data_dir/train_prefill.jsonl}"
         val_file="${SCHEME01_VAL_FILE:-$data_dir/valid_prefill.jsonl}"
         SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json}"
         Q36_CKPT_DIR=$MODEL_PATH
@@ -202,8 +202,7 @@ else
         val_top_p=0.8
         val_top_k=100
     else
-        train_file="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
-        val_file="${SCHEME01_VAL_FILE:-$train_file}"
+        val_file="${SCHEME01_VAL_FILE:-$data_dir/valid.jsonl}"
         SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
         NNODES="${NNODES:-2}"
     fi

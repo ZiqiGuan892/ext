@@ -46,11 +46,13 @@ def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
     assert cfg["actor_rollout_ref.rollout.agent.num_workers"] == "4"
     assert cfg["++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_USE_PRECOMPUTE"] == f'"{precompute}"'
     if mode in ("b800", "prefill"):
+        data_dir = "/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117"
+        assert cfg["data.train_files"] == f"['{data_dir}/train_prefill.jsonl']"
+        val_file = "valid_prefill.jsonl" if mode == "prefill" else "valid.jsonl"
+        assert cfg["data.val_files"] == f"['{data_dir}/{val_file}']"
         assert cfg["actor_rollout_ref.rollout.calculate_log_probs"] == "true"
         assert cfg["actor_rollout_ref.rollout.val_kwargs.do_sample"] == "true"
     if mode == "prefill":
-        assert cfg["data.train_files"].endswith("/train_prefill.jsonl']")
-        assert cfg["data.val_files"].endswith("/valid_prefill.jsonl']")
         assert cfg["data.shuffle"] == "false"
     elif mode == "stream_forward":
         assert cfg["data.train_files"].endswith("/duplex_aqa")
@@ -58,7 +60,6 @@ def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
         assert cfg["data.train_batch_size"] == cfg["actor_rollout_ref.actor.ppo_mini_batch_size"] == "16"
         assert cfg["++actor_rollout_ref.rollout.duplex.max_units"] == "128"
     else:
-        assert cfg["data.train_files"].endswith("/smoke_train.jsonl']")
         assert cfg == config()
 
 
