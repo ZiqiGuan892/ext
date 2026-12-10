@@ -57,7 +57,7 @@ def prepare(strategy, mode, waveform, wire=False):
     if mode != "continuous":
         sidecar["scheme01_source"] = {"last_user_end_ms": 1000, "shared_prefix_units": 1, "kind": "wait"}
         sidecar["scheme01_cache_id"] = "rollout-id"
-        if mode == "audio_rows":
+        if mode == "b800":
             sidecar["scheme01_input_schema"] = mod.scheme01_audio.INPUT_SCHEMA
         else:
             sidecar["scheme01_context_prefill"] = True
@@ -65,6 +65,8 @@ def prepare(strategy, mode, waveform, wire=False):
     if wire:
         stream = mod.DuplexRolloutInput.from_sidecar(sidecar, strat.server.config.duplex)
         mm["duplex_stream"] = asdict(stream)
+        if wire == "legacy":
+            mm["duplex_stream"]["replay"] = "audio_rows"
     request = NS(prompt=NS(mm_processor_kwargs=mm, mask=None, negative_token_ids=None,
                            extra_token_ids=None, negative_extra_token_ids=None),
                  multi_modal_data=lambda: {"audio": [waveform]})
@@ -72,7 +74,15 @@ def prepare(strategy, mode, waveform, wire=False):
     return prompt["duplex"], params
 
 
-@pytest.mark.parametrize("mode", ["continuous", "audio_rows", "scheduled_appends"])
+def test_old_b800_wire_uses_same_live_protocol(strategy):
+    pcm = np.zeros(32000, dtype=np.float32)
+    legacy, _ = prepare(strategy, "b800", pcm, wire="legacy")
+    current, _ = prepare(strategy, "b800", pcm, wire=True)
+    assert legacy["stream"] == current["stream"]
+    assert legacy["runtime_config"] == current["runtime_config"]
+
+
+@pytest.mark.parametrize("mode", ["continuous", "b800", "prefill"])
 @pytest.mark.parametrize("wire", [True, False])
 def test_unit_stream(strategy, mode, wire):
     strat, mod = strategy
@@ -81,12 +91,12 @@ def test_unit_stream(strategy, mode, wire):
     spec, params = prepare(strategy, mode, pcm, wire)
     runtime = spec["runtime_config"]
     assert params.request_key == (None if mode == "continuous" else "rollout-id")
-    assert spec["session_config"].get("extra_body") == ({"force_listen_count": 3} if mode == "audio_rows" else None)
-    if mode == "scheduled_appends":
+    assert "extra_body" not in spec["session_config"]
+    if mode != "continuous":
+        assert spec["stream"].replay == "scheduled_appends"
         assert runtime["scheme01_context_prefill"] and runtime["scheme01_actor_temperature"] == .7
-    elif mode == "audio_rows":
-        assert runtime["duplex_first_append_context_tokens"] == 2
-        assert runtime["scheme01_prefix_ids"] == [10, 20]
+        assert runtime["scheme01_input_transport"] == "tq" and runtime["duplex_speak_head_inject"] is False
+        assert "scheme01_input_schema" not in runtime and "scheme01_prefix_ids" not in runtime
     else:
         spec["video_frames_by_unit"] = {1: ["frame"]}
         assert runtime["initial_user_text"] == "intro" and "scheme01_input_transport" not in runtime
@@ -104,7 +114,7 @@ def test_unit_stream(strategy, mode, wire):
         driver.drain_remaining.assert_awaited_once()
     else:
         assert len(calls) == 2 and not any(c.kwargs["final"] for c in calls)
-        assert calls[0].kwargs["force_listen"] == (mode == "scheduled_appends")
+        assert calls[0].kwargs["force_listen"] is True
         assert not calls[1].kwargs["force_listen"]
         lookahead = calls[0].kwargs["scheme01_unit"].lookahead
         np.testing.assert_array_equal(lookahead, pcm[stride:stride+1280])
@@ -115,7 +125,7 @@ def test_tail_budget_and_exhaustion(strategy):
     strat, mod = strategy
     stride = mod.scheme01_audio.UNIT_SAMPLES
     pcm = np.arange(70 * stride, dtype=np.float32)
-    spec, _ = prepare(strategy, "scheduled_appends", pcm)
+    spec, _ = prepare(strategy, "prefill", pcm)
     driver = NS(response_ids=[], feed_unit=AsyncMock(return_value=NS(decision="listen", token_ids=[])),
                 drain_remaining=AsyncMock())
     asyncio.run(strat._feed_live_units(driver, spec, None, None))
@@ -132,7 +142,7 @@ def test_tail_budget_and_exhaustion(strategy):
         asyncio.run(strat._feed_live_units(driver, spec, None, None))
 
 
-@pytest.mark.parametrize("mode", ["continuous", "audio_rows", "scheduled_appends"])
+@pytest.mark.parametrize("mode", ["continuous", "b800", "prefill"])
 def test_no_append_or_drain_past_budget(strategy, mode):
     strat, _ = strategy
     spec, _ = prepare(strategy, mode, np.zeros(48000, dtype=np.float32))
@@ -143,7 +153,7 @@ def test_no_append_or_drain_past_budget(strategy, mode):
     driver.drain_remaining.assert_not_awaited()
 
 
-@pytest.mark.parametrize("mode", ["continuous", "audio_rows", "scheduled_appends"])
+@pytest.mark.parametrize("mode", ["continuous", "b800", "prefill"])
 def test_session_lifecycle(strategy, monkeypatch, mode):
     strat, mod = strategy
     unit_samples = mod.scheme01_audio.UNIT_SAMPLES
@@ -156,9 +166,10 @@ def test_session_lifecycle(strategy, monkeypatch, mode):
     events = []
     native = mod.DuplexSessionDriver
     driver = object.__new__(native)
-    driver._b800_session, driver._context_prefill = mode == "audio_rows", mode == "scheduled_appends"
+    driver._b800_session = False
+    driver._context_prefill = spec["runtime_config"].get("scheme01_context_prefill") is True
     driver._response_ids, driver._context_truncated = [], False
-    if mode == "scheduled_appends":
+    if mode == "prefill":
         spec["runtime_config"]["duplex_prior_unit_count"] = 2
 
     async def feed(*args, **kw):
@@ -174,8 +185,8 @@ def test_session_lifecycle(strategy, monkeypatch, mode):
     assert asyncio.run(strat._drive_session({"duplex": spec}, "req")) is driver
     assert events == {
         "continuous": ["open", "unit", "unit", "unit", "drain_remaining", "close"],
-        "audio_rows": ["probe", "open", "unit", "unit", "collect_scheme01_inputs", "close"],
-        "scheduled_appends": ["probe", "open", "pump_prior_units", "unit", "unit", "collect_context_inputs", "close"],
+        "b800": ["probe", "open", "unit", "unit", "collect_context_inputs", "close"],
+        "prefill": ["probe", "open", "pump_prior_units", "unit", "unit", "collect_context_inputs", "close"],
     }[mode]
 
 

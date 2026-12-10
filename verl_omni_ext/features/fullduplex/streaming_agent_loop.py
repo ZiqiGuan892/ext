@@ -40,7 +40,6 @@ from .rollout_input import DuplexRolloutInput
 from .streaming_assembly import (
     DuplexTokenIds,
     assemble_context_receipts,
-    assemble_scheme01_sequence,
     assemble_streaming_sequence,
     build_system_prompt_ids,
 )
@@ -140,9 +139,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         # max_units 唯一真源是 config.duplex.max_units（yaml `duplex.max_units`，
         # CLI ++actor_rollout_ref.rollout.duplex.max_units=N 覆盖）。
         max_units = int(getattr(cfg, "max_units", 0) or 0)
-        scheme01 = stream.replay == "audio_rows"
-        context_prefill = stream.replay == "scheduled_appends"
-        transport = "tq" if stream.replay else None
+        scheduled = stream.replay == "scheduled_appends"
         if stream.request_key is not None:
             duplex_meta["scheme01_cache_id"] = stream.request_key
 
@@ -165,7 +162,6 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         waveform_sha256 = fingerprint.get("sha256") if isinstance(fingerprint, Mapping) else None
         if not isinstance(waveform_sha256, str) or not waveform_sha256:
             waveform_sha256 = None
-        waveform_sha256 = stream.waveform_key(waveform_sha256)
         ref_audio_sha256 = None
         if ref_trimmed is not None and int(ref_trimmed.size) > 0:
             ref_audio_sha256 = hashlib.sha256(
@@ -202,19 +198,14 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
         extra = dict(getattr(output, "extra_fields", None) or {})
         audio_bundle = extra.pop("scheme01_audio_bundle", None)
         context_packet = extra.pop("duplex_context_inputs", None)
-        if context_prefill:
+        if audio_bundle is not None:
+            raise ValueError("Unexpected audio-only bundle: B800 requires scheduled worker receipts")
+        if scheduled:
             if (not isinstance(context_packet, dict) or context_packet.get("request_key") != request_id
-                    or not context_packet.get("session_id") or audio_bundle is not None):
-                raise ValueError(f"context prefill {request_id}: missing or mismatched vllm-omni receipt")
+                    or not context_packet.get("session_id")):
+                raise ValueError(f"B800 {request_id}: missing or mismatched vllm-omni receipt")
         elif context_packet is not None:
-            raise ValueError("unexpected vllm-omni context receipt on a non-context trajectory")
-        elif transport == "tq":
-            if not isinstance(audio_bundle, dict) or audio_bundle.get("request_key") != request_id:
-                raise ValueError(f"B800 TQ request {request_id}: missing or mismatched audio bundle")
-            if not isinstance(audio_bundle.get("session_id"), str) or not audio_bundle["session_id"]:
-                raise ValueError(f"B800 TQ request {request_id}: audio bundle has no native session ID")
-        elif audio_bundle is not None:
-            raise ValueError("B800 audio bundle received outside TQ transport")
+            raise ValueError("unexpected vllm-omni receipt on a continuous trajectory")
         timeline = list(extra.get("duplex_timeline") or [])
         stream_token_ids = list(extra.get("duplex_stream_token_ids") or [])
         if not timeline:
@@ -233,24 +224,18 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 ),
             )
 
-        if context_prefill or scheme01:
+        if scheduled:
             envelopes = extra.get("reply_meta") or []
             envelope = (envelopes[0].get("scheme01") or {}) if envelopes else {}
-            if context_prefill and prior_reply_units is not None and envelopes:
+            if prior_reply_units is not None and envelopes:
                 envelopes[0]["prior_reply_units"] = prior_reply_units
             prefix_units = stream.prefix_units
             if envelope.get("shared_prefix_units") != prefix_units or envelope.get("stop_unit") is None:
                 raise ValueError("B800 replay requires the duplex_audio builder's validated event-window boundaries")
             limits = dict(shared_prefix_units=prefix_units, stop_unit=envelope["stop_unit"],
                           prompt_length=self.rollout_config.prompt_length, response_length=response_length)
-            if context_prefill:
-                assembly = assemble_context_receipts(context_packet, timeline, **limits)
-                observation_source = "vllm_omni_native_receipt"
-            else:
-                assembly = assemble_scheme01_sequence(
-                    timeline, token_ids, **limits, output_log_probs=getattr(output, "log_probs", None),
-                )
-                observation_source = "scheme01_native_receipt"
+            assembly = assemble_context_receipts(context_packet, timeline, **limits)
+            observation_source = "vllm_omni_native_receipt"
         else:
             assembly = assemble_streaming_sequence(
                 tokenizer=self.tokenizer,
@@ -268,7 +253,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 token_ids=token_ids,
             )
             observation_source = "engine_stream"
-        audio_items = len(assembly.scheme01_audio_spans) if (scheme01 or context_prefill) else len(assembly.audios)
+        audio_items = len(assembly.scheme01_audio_spans) if scheduled else len(assembly.audios)
         _log_once(
             "assembly",
             "[duplex-streaming] "
@@ -340,7 +325,8 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
             "duplex_waveform_sha256": waveform_sha256,
             "duplex_ref_audio_sha256": ref_audio_sha256,
         }
-        if context_prefill:
+        training_media = {"audios": assembly.audios}
+        if scheduled:
             extra["duplex_streaming_assembly"].update(
                 input_transport="tq", mask_source=assembly.scheme01_mask_source,
                 request_id=request_id, native_session_id=context_packet["session_id"],
@@ -354,20 +340,7 @@ class DuplexStreamingAgentLoop(AgentLoopBase):
                 duplex_context_spans=assembly.scheme01_audio_spans,
                 duplex_context_prefills=assembly.scheduled_prefills,
             )
-        elif scheme01:
-            extra["duplex_streaming_assembly"]["mask_source"] = assembly.scheme01_mask_source
-            extra["duplex_streaming_assembly"]["input_transport"] = transport
-            processor_kwargs.update(
-                duplex_waveform_sha256=request_id,
-                scheme01_input_transport=transport,
-                scheme01_audio_spans=assembly.scheme01_audio_spans,
-                scheme01_audio_placeholder_id=assembly.scheme01_audio_placeholder_id,
-            )
-        training_media = {"audios": assembly.audios}
-        if context_prefill:
             training_media["duplex_context_audio"] = {key: context_packet[key] for key in ("request_key", "shape", "bf16")}
-        if audio_bundle is not None:
-            training_media["scheme01_audio_bundle"] = audio_bundle
         images = _streaming_images(duplex_meta.get("video_frames"), unit_seconds, assembly.kept_units)
         if images:
             training_media["images"] = images

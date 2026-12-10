@@ -230,7 +230,6 @@ def build_reply_meta(
 _DUPLEX_AUDIO_SCHEMA = "huanyu_scheme01_live_v2"
 _DUPLEX_AUDIO_WINDOW_CONTRACT = "target_event_turn_eos_u2o_state_v4"
 _DUPLEX_AUDIO_TURN_EOS = 248096
-_DUPLEX_AUDIO_SPEAK = 248089
 
 
 def _duplex_audio_event_clock(unit: int, unit_ms: float) -> float:
@@ -288,32 +287,25 @@ def build_duplex_audio_reply_meta(
     - ``duplex_meta["scheme01_source"]``：数据集 sidecar 携带的机会窗口
       ``{opportunities: [...], evaluation: {...}, target_event_id: ...}``；
       Scheme01B800Dataset 负责注入。
-    - ``request_meta``：可选 ``{sample_id, member, group_size, policy_version}``；
-      rollout 调用点尽力传入，缺失时用中性默认（member=0 / group_size=8 /
-      policy_version=0），保证 identity 自洽（validated_context 只要求 envelope
-      与 reply_meta[0] 顶层一致）。
+    - ``request_meta``：本次 rollout 的身份、采样状态和逐 live unit 的 worker 回执。
     """
     unit_ms = float(unit_seconds) * 1000.0
     tokens = decision_token_ids if isinstance(decision_token_ids, dict) else {}
-    speak_token_id = int(tokens.get("speak_token_id", _DUPLEX_AUDIO_SPEAK) or _DUPLEX_AUDIO_SPEAK)
     turn_eos_id = int(tokens.get("turn_eos_token_id", _DUPLEX_AUDIO_TURN_EOS) or _DUPLEX_AUDIO_TURN_EOS)
 
     meta = duplex_meta if isinstance(duplex_meta, dict) else {}
     req = request_meta if isinstance(request_meta, dict) else {}
-    appends = None
-    if meta.get("scheme01_context_prefill") is True:
-        if unit_seconds != 0.96:
-            raise ValueError("prefill b02 requires the native 960 ms clock")
-        if req.get("sampling_enabled") is not True:
-            raise ValueError("prefill b02 requires sampled rollout actions in both training and validation")
-        if any(req.get(key) is None for key in ("sample_id", "member", "group_size", "policy_version")):
-            raise ValueError("missing actual b02 rollout identity")
-        appends = req.get("context_appends")
-        if not appends:
-            raise ValueError("missing live prefill worker observations")
-    b800 = meta.get("scheme01_input_schema") == "huanyu_scheme01_input_v1" or appends is not None
-    if b800:
-        from ..scheme01_audio import decision_kind as scheme01_kind
+    from ..scheme01_audio import decision_kind
+
+    if unit_seconds != 0.96:
+        raise ValueError("B800 b02 requires the native 960 ms clock")
+    if req.get("sampling_enabled") is not True:
+        raise ValueError("B800 b02 requires sampled rollout actions in both training and validation")
+    if any(req.get(key) is None for key in ("sample_id", "member", "group_size", "policy_version")):
+        raise ValueError("missing actual b02 rollout identity")
+    appends = req.get("context_appends")
+    if not appends:
+        raise ValueError("missing B800 live worker receipts")
     source = meta.get("scheme01_source") or {}
     opportunities = source.get("opportunities") or []
     if not opportunities:
@@ -364,7 +356,7 @@ def build_duplex_audio_reply_meta(
         # 唯一真源）；无 out_text 时用 tokenizer 解码。剥离双工控制 token 文本。
         text = ""
         raw_text = _row_field(row, "out_text")
-        if appends is not None and tokenizer is not None:
+        if tokenizer is not None:
             # Only actual model text can serve as judge evidence. In particular,
             # some checkpoint tokenizers leave duplex controls visible in decode.
             controls = {value for key, value in tokens.items() if key.endswith("_token_id") and type(value) is int}
@@ -373,10 +365,8 @@ def build_duplex_audio_reply_meta(
         elif isinstance(raw_text, str) and raw_text.strip():
             import re as _re
             text = _re.sub(r"<\|[^|>]*\|>|</?unit>", "", raw_text).strip()
-        elif tokenizer is not None and token_ids:
-            text = tokenizer.decode(token_ids, skip_special_tokens=True).strip()
-        elif appends is not None and row["decision"] != "listen" and raw_text is None:
-            raise ValueError(f"prefill b02 cannot score unit {unit} without decoded speech")
+        elif row["decision"] != "listen" and raw_text is None:
+            raise ValueError(f"B800 b02 cannot score unit {unit} without decoded speech")
         decisions.append(
             {
                 "unit_index": unit,
@@ -384,14 +374,7 @@ def build_duplex_audio_reply_meta(
                 "text": text,
                 "token_ids": list(token_ids),
                 "turn_eos": turn_eos,
-                # kind 二值化（契约：listen/speak_done）：按 token 产出记——有 token
-                # 产出（含 listen 单元的 listen token）记 speak_done，无产出记
-                # listen（模型让出话轮）。实测：产出语义在同 service/run_id 下
-                # b=1；决策语义（decision==speak）实测 b=0。
-                "kind": (
-                    scheme01_kind(row["decision"]) if b800 else
-                    ("speak_done" if row["decision"] == "speak" or token_ids else "listen")
-                ),
+                "kind": decision_kind(row["decision"]),
                 # 构造时二态（prefix/window）；stop 边界由 controller 回放后统一
                 # 重分段 context_flush（对齐 Z 实测 b=1 的形态）。
                 "phase": "prefix" if unit < shared_prefix_units else "window",
@@ -440,10 +423,10 @@ def build_duplex_audio_reply_meta(
     )
 
     identity = {
-        "sample_id": str(req.get("sample_id") or f"b800_{(meta.get('audio_fingerprint') or {}).get('index', '?')}"),
-        "member": int(req.get("member", 0) or 0),
-        "group_size": int(req.get("group_size", 8) or 8),
-        "policy_version": int(req.get("policy_version", 0) or 0),
+        "sample_id": str(req["sample_id"]),
+        "member": int(req["member"]),
+        "group_size": int(req["group_size"]),
+        "policy_version": int(req["policy_version"]),
     }
     # ground_truth：优先数据集侧的完整 gt（含 source.labels，服务端判定读取；
     # 阉割版实测 b=0、完整版实测 b=1）；无完整 gt 时回退合成形态。
@@ -487,91 +470,12 @@ def build_duplex_audio_reply_meta(
         },
     }
 
-    if appends is not None:
-        return [_prefill_receipt(envelope, appends, source, unit_ms)]
-
-    # ---- events：与 decisions 逐条镜像 + audit 13 键（与官方 mock 逐键一致）----
-    events = [
-        {
-            "kind": d["kind"],
-            "text": d["text"],
-            "token_ids": list(d["token_ids"]),
-            "epoch": 0,
-            "turn_eos": d["turn_eos"],
-            "flush_tts": False,
-            "audit": {
-                "unit_index": d["unit_index"],
-                "start_ms": 0.0,
-                "valid_samples": 0,
-                "padding_samples": 0,
-                "audio_rows": 0,
-                "video_frame_times": [],
-                "prompt_tokens": 0,
-                "context_prompt_tokens": 0,
-                "context_reserved": 0,
-                "encoder_seconds": 0.0,
-                "forced": False,
-                "kv_cache_hit": False,
-                "kv_cache_bytes": 0,
-                # Z 实测 b=1 的 15 键形态：观测 token 与用户语音标志（服务端
-                # 可能读 is_speech 判定用户/模型时序）。
-                "input_token_ids": [int(t) for t in (_row_field(row, "input_token_ids") or [])],
-                "is_speech": bool(_row_field(row, "is_speech", False)),
-            },
-        }
-        for d in decisions
-    ]
-
-    # ---- actions：首响见证（窗口内首个 speak unit 处 SPEAK token）----
-    onset_unit = next(
-        (d["unit_index"] for d in decisions if d["phase"] == "window" and d["kind"] == "speak_done"),
-        None,
-    )
-    actions = []
-    for d in decisions:
-        if d["unit_index"] < shared_prefix_units or d["unit_index"] > stop_unit:
-            continue
-        is_onset = onset_unit is not None and d["unit_index"] == onset_unit
-        _flush = d["phase"] == "context_flush"
-        # 首响见证：每条 action 都带 SPEAK token（Z 实测 b=1 的形态；onset/非
-        # onset 混合普通 token 实测 b=0——服务端按 actions 的 token_id 校验见证。
-        token_id = speak_token_id
-        actions.append(
-            {
-                "policy": "huanyu_native_two_pass_v1",
-                "session_id": str(req.get("session_id") or identity["sample_id"]),
-                "unit_index": d["unit_index"],
-                "step": 0,
-                "sampled": True,
-                "greedy": False,
-                "trainable": not _flush,
-                "loss_mask": not _flush,
-                "token_id": token_id,
-                "raw_token_id": token_id,
-                "position": d["unit_index"],
-                "recent_before": [],
-                "ended_before": False,
-                "penalize_control_tokens": False,
-                "logprob": 0.0,
-                "teacher_forced": False,
-                "native_probability": 1.0,
-            }
-        )
-
-    return [
-        {
-            **identity,
-            "unit_ms": unit_ms,
-            "shared_prefix_units": shared_prefix_units,
-            "prefix_input_units": shared_prefix_units,
-            "scheme01": envelope,
-            "events": events,
-            "actions": actions,
-        }
-    ]
+    # Full episodes written before the offset field was introduced start at zero.
+    offset_ms = source["episode_offset_ms"] if meta.get("scheme01_context_prefill") else source.get("episode_offset_ms", 0)
+    return [_b800_receipt(envelope, appends, unit_ms, offset_ms)]
 
 
-def _prefill_receipt(envelope, appends, source, unit_ms):
+def _b800_receipt(envelope, appends, unit_ms, offset_ms):
     """Build b02 evidence from each live worker append and its emitted actions."""
     decisions = envelope["trajectory"]["decisions"]
     events, actions = [], []
@@ -579,12 +483,12 @@ def _prefill_receipt(envelope, appends, source, unit_ms):
         index = d["unit_index"]
         ids = append["sampled_ids"]
         if append["kind"] != "live" or list(ids) != d["token_ids"]:
-            raise ValueError(f"prefill b02 live token ownership mismatch on unit {index}")
+            raise ValueError(f"B800 live token ownership mismatch on unit {index}")
         force_listen = append["force_listen"]
         if force_listen is not (d["phase"] == "prefix"):
-            raise ValueError(f"prefill b02 worker force_listen differs from the live window on unit {index}")
+            raise ValueError(f"B800 worker force_listen differs from the live window on unit {index}")
         if force_listen and (d["kind"] != "listen" or d["text"]):
-            raise ValueError(f"prefill b02 observed a non-listen decision in shared prefix unit {index}")
+            raise ValueError(f"B800 observed a non-listen decision in shared prefix unit {index}")
         observation = list(append["input_ids"])
         audit = dict(unit_index=index, start_ms=index * unit_ms, prompt_tokens=len(observation),
                      audio_rows=sum(right - left for left, right in append["audio_spans"]),
@@ -602,7 +506,7 @@ def _prefill_receipt(envelope, appends, source, unit_ms):
                                 sampled=sampled, greedy=False, trainable=trainable,
                                 loss_mask=trainable, logprob=float(lp), prefix_replayed=force_listen))
     return dict(**envelope["identity"], unit_ms=unit_ms, shared_prefix_units=envelope["shared_prefix_units"],
-                prefix_input_units=envelope["shared_prefix_units"], episode_offset_ms=source["episode_offset_ms"],
+                prefix_input_units=envelope["shared_prefix_units"], episode_offset_ms=offset_ms,
                 scheme01=envelope, events=events, actions=actions)
 
 

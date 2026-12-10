@@ -32,6 +32,7 @@ class Scheme01B800Dataset(B800Dataset):
         waveform = row["raw_prompt"][-1]["content"][0]["audio"]
         meta["scheme01_source"] = {
             "sample_id": event["id"],
+            "episode_offset_ms": 0,
             "opportunities": gt["opportunities"],
             "evaluation": gt.get("evaluation"),
             "target_event_id": inputs["target_event_id"],

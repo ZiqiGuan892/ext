@@ -25,7 +25,7 @@ def modules():
             if name == "verl_omni_ext" or name.startswith("verl_omni_ext."):
                 del sys.modules[name]
         for part in ("", "plugins", "plugins.scheme01", "features", "features.fullduplex",
-                     "features.fullduplex.rollout", "data"):
+                     "features.fullduplex.rollout", "data", "reward", "reward.duplex_audio"):
             name = "verl_omni_ext" + ("." + part if part else "")
             package = sys.modules[name] = ModuleType(name)
             package.__path__ = [str(EXT.joinpath(*part.split(".")))]
@@ -65,8 +65,9 @@ def test_mixed_manifest_selects_prefill_per_row(modules, tmp_path):
         dataset[3]
     from verl_omni_ext.features.fullduplex.rollout_input import DuplexRolloutInput
     from verl_omni_ext.features.fullduplex.rollout.reply_meta import get_reply_meta_builder
+    from verl_omni_ext.reward.duplex_audio.scheme01_b02 import validated_timing
     assert [DuplexRolloutInput.from_sidecar(r["duplex_meta"], SimpleNamespace(), request_id="test").replay
-            for r in (plain, context, empty)] == ["audio_rows", "scheduled_appends", "scheduled_appends"]
+            for r in (plain, context, empty)] == ["scheduled_appends"] * 3
     plain_meta, meta = plain["duplex_meta"], context["duplex_meta"]
     builder = get_reply_meta_builder("duplex_audio")
     assert builder is get_reply_meta_builder("duplex_audio_prefill")
@@ -89,23 +90,33 @@ def test_mixed_manifest_selects_prefill_per_row(modules, tmp_path):
         prefix = sidecar["scheme01_source"]["shared_prefix_units"]
         sample_id = sidecar["scheme01_source"]["sample_id"]
         timeline = [dict(unit_idx=i, token_ids=[248088], decision="listen", out_text="") for i in range(prefix)]
-        timeline.append(dict(unit_idx=prefix, token_ids=[248089, 123, 99], decision="speak", out_text="答"))
+        timeline.append(dict(unit_idx=prefix, token_ids=[248088], decision="listen", out_text=""))
+        timeline.append(dict(unit_idx=prefix+1, token_ids=[248089, 123, 99, 248091], decision="speak", out_text="答"))
         req = dict(sample_id=sample_id, member=0, group_size=8, policy_version=0, sampling_enabled=True)
-        if sidecar is meta:
-            req["context_appends"] = [
-                dict(kind="live", force_listen=i < prefix, input_ids=[10], audio_spans=[], prompt_length=6*(i+1),
-                     sampled_ids=row["token_ids"], sampled_log_probs=[-.25]*len(row["token_ids"]),
-                     sampled_trainable=[i >= prefix]*len(row["token_ids"]))
-                for i, row in enumerate(timeline)
-            ]
+        with pytest.raises(ValueError, match="missing B800 live worker receipts"):
+            builder(timeline, None, {}, .96, duplex_meta=sidecar, request_meta=req)
+        req["context_appends"] = [
+            dict(kind="live", force_listen=i < prefix, input_ids=[10+i], audio_spans=[], prompt_length=6*(i+1),
+                 sampled_ids=row["token_ids"], sampled_log_probs=[-.25]*len(row["token_ids"]),
+                 sampled_trainable=[i >= prefix and token != 248091 for token in row["token_ids"]])
+            for i, row in enumerate(timeline)
+        ]
         result, = builder(timeline, None, {"turn_eos_token_id": 99, "speak_token_id": 248089}, .96,
                           duplex_meta=sidecar, request_meta=req)
-        assert result["scheme01"]["stop_unit"] == prefix
+        assert result["scheme01"]["stop_unit"] == prefix + 1
         assert result["scheme01"]["ground_truth"] == sidecar["scheme01_source"]["ground_truth"]
-        assert result.get("episode_offset_ms") == (2880 if sidecar is meta else None)
-        if sidecar is meta:
-            assert [a["token_id"] for a in result["actions"] if a["trainable"]] == [248089, 123, 99]
-            assert all(a["logprob"] == -.25 for a in result["actions"])
+        assert result["episode_offset_ms"] == (2880 if sidecar is meta else 0)
+        assert [a["token_id"] for a in result["actions"] if a["loss_mask"]] == [248088, 248089, 123, 99]
+        assert result["actions"][-1]["token_id"] == 248091 and not result["actions"][-1]["sampled"]
+        assert all(a["logprob"] == -.25 for a in result["actions"])
+        assert [e["audit"]["input_token_ids"] for e in result["events"]] == [[10+i] for i in range(len(timeline))]
+        sample = SimpleNamespace(**result["scheme01"]["identity"], context={"scheme01": result["scheme01"]},
+                                 events=result["events"], actions=result["actions"])
+        timing = validated_timing(sample)
+        assert (timing["status"], timing["extra_wait_units"], timing["score"]) == ("scored", 1, .5)
+        req["context_appends"][prefix]["sampled_ids"] = [248089]
+        with pytest.raises(ValueError, match="ownership mismatch"):
+            builder(timeline, None, {"turn_eos_token_id": 99}, .96, duplex_meta=sidecar, request_meta=req)
 
 
 def test_minimal_prefill_manifest_history(modules):
@@ -124,7 +135,8 @@ def test_minimal_prefill_manifest_history(modules):
     assert any(u.get("annotated_out_text") for u in units)
 
 
-def test_agent_passes_history_to_reward(modules, monkeypatch):
+@pytest.mark.parametrize("with_history", [False, True])
+def test_agent_passes_receipts_and_optional_history_to_reward(modules, monkeypatch, with_history):
     stub = ModuleType("verl.experimental.agent_loop.agent_loop")
     stub.AgentLoopBase = object
     stub.AgentLoopOutput = SimpleNamespace
@@ -138,10 +150,15 @@ def test_agent_passes_history_to_reward(modules, monkeypatch):
     agent.rollout_config = SimpleNamespace(prompt_length=32, response_length=32)
     agent.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(model=None))
     agent.mm_processor_kwargs = {"duplex_meta": {
-        "instructions": "system", "scheme01_context_prefill": True, "prior_turns": [], "prior_reply_units": [],
+        "instructions": "system",
         "scheme01_source": {"episode_offset_ms": 0, "shared_prefix_units": 1, "sample_id": "zero-cut",
                             "last_user_end_ms": 1500, "kind": "wait"},
     }}
+    sidecar = agent.mm_processor_kwargs["duplex_meta"]
+    if with_history:
+        sidecar.update(scheme01_context_prefill=True, prior_turns=[], prior_reply_units=[])
+    else:
+        sidecar["scheme01_input_schema"] = "huanyu_scheme01_input_v1"
     agent.process_multi_modal_info = AsyncMock(return_value={"audios": [np.ones(32, dtype=np.float32)]})
     agent._get_mm_processor_kwargs = lambda _image: agent.mm_processor_kwargs
     agent.processor = agent.tokenizer = None
@@ -166,5 +183,7 @@ def test_agent_passes_history_to_reward(modules, monkeypatch):
     out = asyncio.run(agent.run({}, raw_prompt=[]))
     assert out.response_logprobs[-1] == -.4 and out.response_mask[-1] == 1
     assert out.extra_fields["duplex_timeline"] == live_rows
-    assert agent.mm_processor_kwargs["duplex_meta"]["prior_reply_units"] == []
-    assert out.extra_fields["reply_meta"][0]["prior_reply_units"] == []
+    assert out.extra_fields["duplex_streaming_assembly"]["observation_source"] == "vllm_omni_native_receipt"
+    assert out.multi_modal_data["duplex_context_audio"]["bf16"] == b""
+    assert sidecar.get("prior_reply_units") == ([] if with_history else None)
+    assert out.extra_fields["reply_meta"][0].get("prior_reply_units") == sidecar.get("prior_reply_units")

@@ -1,6 +1,5 @@
 """Normalize a dataset sidecar into the stream and replay contract sent to rollout."""
 
-import os
 from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
@@ -14,7 +13,7 @@ from . import scheme01_audio as audio
 class DuplexRolloutInput:
     instructions: str | None
     initial_user_text: str | None
-    replay: Literal["audio_rows", "scheduled_appends"] | None = None
+    replay: Literal["scheduled_appends"] | None = None
     request_key: str | None = None
     prefix_units: int = 0
     last_user_end_ms: float | None = None
@@ -24,30 +23,30 @@ class DuplexRolloutInput:
     def from_sidecar(cls, meta, config, *, request_id=None):
         source = meta.get("scheme01_source") or {}
         prefix = source.get("shared_prefix_units")
-        audio_rows = audio.uses_share_audio(meta)
-        scheduled = meta.get("scheme01_context_prefill") is True
-        if not (audio_rows or scheduled):
+        full_episode = audio.uses_share_audio(meta)
+        with_history = meta.get("scheme01_context_prefill") is True
+        if not (full_episode or with_history):
             return cls(
                 meta.get("instructions") or getattr(config, "instructions", None),
                 meta.get("initial_user_text") or getattr(config, "initial_user_text", None),
                 prefix_units=prefix if isinstance(prefix, int) and prefix > 0 else 0,
             )
-        if audio_rows and scheduled:
-            raise ValueError("Audio-row and scheduled-append replay are mutually exclusive")
+        if full_episode and with_history:
+            raise ValueError("B800 row specifies both a full episode and a cropped live window")
         if meta.get("ref_audio") is not None or meta.get("video_frames"):
             raise ValueError("Duplex audio replay requires a single live audio track")
         context_fields = ("prior_turns", "prior_text_chunks", "initial_user_text")
-        if audio_rows and any(meta.get(k) is not None and len(meta[k]) for k in context_fields):
-            raise ValueError("Audio-row replay cannot encode extra context")
+        if full_episode and any(meta.get(k) is not None and len(meta[k]) for k in context_fields):
+            raise ValueError("Full-episode B800 replay cannot also inject prior context")
         key = request_id or meta.get("scheme01_cache_id")
-        if scheduled and not key:
+        if with_history and not key:
             raise ValueError("Scheduled-append replay is missing its trajectory ID")
         if source.get("last_user_end_ms") is None:
             raise ValueError("An event window requires a target input endpoint")
         return cls(
             instructions=meta["instructions"],
             initial_user_text=None,
-            replay="scheduled_appends" if scheduled else "audio_rows",
+            replay="scheduled_appends",
             request_key=key or uuid4().hex,
             prefix_units=source["shared_prefix_units"],
             last_user_end_ms=source["last_user_end_ms"],
@@ -65,33 +64,19 @@ class DuplexRolloutInput:
             return self.prefix_units + 2
         return 0
 
-    def waveform_key(self, fingerprint):
-        return self.request_key if fingerprint and self.replay == "audio_rows" else fingerprint
-
-    def configure_replay(self, runtime, model, rollout, sample_rate):
+    def configure_replay(self, runtime, rollout, sample_rate):
         if self.replay is None:
             return
         if sample_rate != audio.SAMPLE_RATE or rollout.duplex.unit_ms != audio.UNIT_MS:
             raise ValueError("Duplex audio replay requires 16 kHz audio and 960 ms units")
-        runtime.update(scheme01_input_transport="tq", duplex_speak_head_inject=False)
-        if self.replay == "scheduled_appends":
-            if runtime["duplex_stage_sampling_params"]["0"]["temperature"] <= 0:
-                raise ValueError("Scheduled-append replay requires stochastic Stage 0 sampling")
-            runtime.update(scheme01_context_prefill=True, scheme01_actor_temperature=float(rollout.temperature))
-        elif self.replay == "audio_rows":
-            checkpoint = getattr(model, "local_path", None) or getattr(model, "path", None)
-            if not checkpoint or getattr(model, "tokenizer", None) is None:
-                raise ValueError("Audio-row replay requires the checkpoint path and tokenizer")
-            prefix = f"<|im_start|>system\n{self.instructions}<|im_end|>" if self.instructions is not None else ""
-            ids = list(model.tokenizer.encode(prefix, add_special_tokens=False))
-            runtime.update(
-                scheme01_input_schema=audio.INPUT_SCHEMA,
-                scheme01_prefix_ids=ids,
-                scheme01_checkpoint=os.path.abspath(os.path.expanduser(checkpoint)),
-                duplex_first_append_context_tokens=len(ids),
-            )
-        else:
+        if self.replay != "scheduled_appends":
             raise ValueError(f"Unknown duplex replay format: {self.replay!r}")
+        if runtime["duplex_stage_sampling_params"]["0"]["temperature"] <= 0:
+            raise ValueError("Scheduled-append replay requires stochastic Stage 0 sampling")
+        # This worker protocol captures scheduled inputs and sampled actions.
+        # The presence of prior turns in the dataset independently controls history injection.
+        runtime.update(scheme01_context_prefill=True, scheme01_input_transport="tq",
+                       scheme01_actor_temperature=float(rollout.temperature), duplex_speak_head_inject=False)
 
     def stop_controller(self):
         if self.last_user_end_ms is None:

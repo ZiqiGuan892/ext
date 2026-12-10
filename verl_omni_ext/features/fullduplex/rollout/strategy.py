@@ -633,12 +633,14 @@ class DuplexStrategy(ARStrategy):
         # Streaming clients normalize the sample before generate(). Direct API callers
         # can still send the original sidecar and use the same adapter at ingress.
         wire_stream = request_meta.get("duplex_stream")
-        stream = (
-            DuplexRolloutInput(**wire_stream) if wire_stream is not None
-            else DuplexRolloutInput.from_sidecar(duplex_meta, duplex)
-        )
+        if wire_stream is None:
+            stream = DuplexRolloutInput.from_sidecar(duplex_meta, duplex)
+        else:
+            if wire_stream.get("replay") == "audio_rows":
+                wire_stream = {**wire_stream, "replay": "scheduled_appends"}
+            stream = DuplexRolloutInput(**wire_stream)
         instructions, initial_user_text = stream.instructions, stream.initial_user_text
-        stream.configure_replay(runtime_config, self.server.model_config, self.server.config, input_sample_rate_hz)
+        stream.configure_replay(runtime_config, self.server.config, input_sample_rate_hz)
 
         # 数据完整性校验：跨 dataloader → agent loop → server 三层序列化后，波形
         # 必须与数据集逐字节一致。不一致说明链路丢帧/改采样率/被 padding，模型看到的
@@ -672,7 +674,7 @@ class DuplexStrategy(ARStrategy):
         # 引擎音频 embedding 缓存的内容 key：user audio 用 dataset 已校验的指纹
         # （engine 与训练两侧同一个值），ref audio 用 agent loop 对 trim 后波形的哈希。
         if isinstance(expected_audio, Mapping) and isinstance(expected_audio.get("sha256"), str):
-            runtime_config["duplex_waveform_sha256"] = stream.waveform_key(expected_audio["sha256"])
+            runtime_config["duplex_waveform_sha256"] = expected_audio["sha256"]
         ref_audio_sha = duplex_meta.get("ref_audio_sha256")
         if isinstance(ref_audio_sha, str) and ref_audio_sha:
             runtime_config["duplex_ref_audio_sha256"] = ref_audio_sha
