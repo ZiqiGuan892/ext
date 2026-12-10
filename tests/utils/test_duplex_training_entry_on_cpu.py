@@ -47,7 +47,8 @@ def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
     assert cfg["++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_USE_PRECOMPUTE"] == f'"{precompute}"'
     if mode in ("b800", "prefill"):
         data_dir = "/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117"
-        assert cfg["data.train_files"] == f"['{data_dir}/train_prefill.jsonl']"
+        train_file = "train_prefill.jsonl" if mode == "prefill" else "train.jsonl"
+        assert cfg["data.train_files"] == f"['{data_dir}/{train_file}']"
         val_file = "valid_prefill.jsonl" if mode == "prefill" else "valid.jsonl"
         assert cfg["data.val_files"] == f"['{data_dir}/{val_file}']"
         assert cfg["actor_rollout_ref.rollout.calculate_log_probs"] == "true"
