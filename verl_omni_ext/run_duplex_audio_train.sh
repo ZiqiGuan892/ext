@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Huanyu 双工 Omni RL 入口。ModelArts 每节点执行同一命令，rank 0 启动训练。
-# 复用已有多节点 Ray：在 head 执行 NNODES=2 bash run_duplex_train.sh --ray-address=<head-ip>:6925。
-# bash run_duplex_train.sh --dry-run 预览；环境变量或 Q36_ENV_FILE 可覆盖默认值，末尾 Hydra 参数优先。
+# B800、context prefill 和 duplex AQA 从 Ray 主节点提交。
 set -eo pipefail
 
 _SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,10 +10,70 @@ if [[ -n "${Q36_ENV_FILE:-}" ]]; then
     unset Q36_ENV_FILE
 fi
 
+if [[ ${1:-} == --preview-b800 ]]; then
+    shift
+    if (( $# > 1 )); then
+        echo 'Usage: bash run_duplex_audio_train.sh --preview-b800 [train.jsonl]' >&2
+        exit 2
+    fi
+
+    manifest=${1:-${B800_TRAIN_FILE:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/analysis/duplex_b1_all_then_b800_20261113/inputs/b800.jsonl}}
+    # 服务端脚本可放在工程根目录，导出的本地副本中脚本与 data/ 同级。
+    ext_dir="$_SCRIPT_DIR"
+    if [[ ! -f "$ext_dir/data/duplex_b800_dataset.py" ]]; then
+        ext_dir="${PROJECT_ROOT:-$_SCRIPT_DIR}/verl_omni_ext"
+    fi
+    if [[ ! -f "$ext_dir/data/duplex_b800_dataset.py" ]]; then
+        echo "Missing B800 dataset module: $ext_dir/data/duplex_b800_dataset.py" >&2
+        exit 1
+    fi
+
+    exec "${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}" - "$ext_dir" "$manifest" <<'PY'
+import json
+import sys
+
+# 直接加载该 checkout 的数据包，预览无需执行扩展顶层的训练插件注册。
+sys.path.insert(0, sys.argv[1])
+from data.duplex_b800_dataset import B800DatasetLoader
+from torch.utils.data import DataLoader
+
+loader = B800DatasetLoader(sys.argv[2])
+dataset = loader.load()
+print(f"DatasetLoader={type(loader).__name__} manifest={loader.paths[0]}", flush=True)
+print(f"Dataset={type(dataset).__name__} rows={len(dataset)}", flush=True)
+
+data_loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0, collate_fn=list)
+sample, = next(iter(data_loader))
+case = sample["event"]["scheme01_input"]["case"]
+audio = sample["raw_prompt"][-1]["content"][0]["audio"]
+print(f"DataLoader={type(data_loader).__module__}.{type(data_loader).__name__} batch_size={data_loader.batch_size}")
+print(json.dumps({
+    "sample_id": sample["extra_info"]["sample_id"],
+    "data_source": sample["data_source"],
+    "sample_fields": sorted(sample),
+    "kind": case["kind"],
+    "wav": case["audio"],
+    "audio_shape": list(audio.shape),
+    "audio_dtype": str(audio.dtype),
+    "audio_seconds": sample["duplex_meta"]["audio_fingerprint"]["seconds"],
+    "ground_truth_fields": sorted(sample["reward_model"]["ground_truth"]),
+}, ensure_ascii=False, indent=2))
+PY
+fi
+
+mode=b800
+b800_builder="${DUPLEX_REPLY_META_BUILDER:-duplex_audio}"
 _dry_run=0
 _train_args=()
 for _arg in "$@"; do
     case "$_arg" in
+        --mode=b800) mode=b800; b800_builder=duplex_audio ;;
+        --mode=prefill|--mode=stream_forward) mode="${_arg#*=}" ;;
+        --mode|--mode=*) echo 'Usage: --mode=b800|prefill|stream_forward' >&2; exit 2 ;;
+        -h|--help)
+            echo 'Usage: bash run_duplex_audio_train.sh [--mode=b800|prefill|stream_forward] [--ray-address=auto|HOST:PORT] [--dry-run] [Hydra key=value ...]'
+            echo 'Default: b800. Preview a B800 manifest with --preview-b800 [train.jsonl].'
+            exit 0 ;;
         --dry-run) _dry_run=1 ;;
         --ray-address=*)
             RAY_ADDRESS="${_arg#*=}"
@@ -36,36 +94,134 @@ for _arg in "$@"; do
 done
 set -- "${_train_args[@]}"
 
-# ===== 1. 数据、权重与 Ray =====
 PROJECT_ROOT="${PROJECT_ROOT:-${_SCRIPT_DIR%/verl_omni_ext}}"
+export RAY_ADDRESS="${RAY_ADDRESS:-auto}"
 PYTHON_BIN="${PYTHON:-${PYTHON_BIN:-/usr/local/python3.12.13/bin/python}}"
-RAY_ADDRESS="${RAY_ADDRESS:-auto}" # 已有集群可显式指定地址。
-MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
-B800="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
-VAL_FILE="${SCHEME01_VAL_FILE:-$B800}"
+shuffle=true
+val_temperature=1.0
+val_top_p=1.0
+val_top_k=-1
+
+if [[ "$mode" == stream_forward ]]; then
+    DUPLEX_DATA_DIR="${DUPLEX_DATA_DIR:-/opt/huawei/dataset/ccb_data/data/omni/duplex_aqa}"
+    DUPLEX_VAL_DIR="${DUPLEX_VAL_DIR:-$DUPLEX_DATA_DIR}"
+    MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/infra_data/downloaded_models/2748}"
+    RM_MODEL_PATH="${RM_MODEL_PATH:-/opt/huawei/dataset/downloaded_models/Qwen3.8-27B}" # streamreward 评分模型权重路径，最后不要加/
+    # ===== 2. 资源、batch 与长度 =====
+    # verifier 共用训练资源；llm 使用 RM_NNODES 指定的独立奖励池。
+    export STREAMING_REWARD_SCORER="${STREAMING_REWARD_SCORER:-verifier}"
+    case "$STREAMING_REWARD_SCORER" in
+        verifier) export HUANYU_REWARD_MODE=rule_based RM_NNODES=0 ;;
+        llm) export HUANYU_REWARD_MODE=RM RM_NNODES="${RM_NNODES:-1}" ;;
+        *) echo 'FATAL: STREAMING_REWARD_SCORER 必须为 llm 或 verifier' >&2; exit 2 ;;
+    esac
+
+    export NPUS_PER_NODE="${NPUS_PER_NODE:-${MA_NUM_GPUS:-16}}"
+    export NUM_NPUS="${NUM_NPUS:-$NPUS_PER_NODE}" # Actor 资源池每节点卡数，包含其共置 rollout。
+    export NNODES="${NNODES:-$(( ${MA_NUM_HOSTS:-2} - RM_NNODES ))}"
+    export RM_N_GPUS_PER_NODE="${RM_N_GPUS_PER_NODE:-$NPUS_PER_NODE}"
+    export RM_TP="${RM_TP:-4}"
+
+    TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-16}"
+    PPO_MICRO_BATCH_SIZE_PER_GPU="${PPO_MICRO_BATCH_SIZE_PER_GPU:-4}"
+    LOG_PROB_MICRO_BATCH_SIZE_PER_GPU="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-4}"
+    # DUPLEX_MAX_SESSIONS 可提高每副本的会话上限，ROLLOUT_MAX_NUM_SEQS 可进一步限制。
+    ROLLOUT_MAX_NUM_SEQS="${ROLLOUT_MAX_NUM_SEQS:-${DUPLEX_MAX_SESSIONS:-16}}"
+    MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
+    MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}" # 包含逐 unit 观测及生成 token。
+    ROLLOUT_PROMPT_LENGTH="${ROLLOUT_PROMPT_LENGTH:-$((MAX_PROMPT_LENGTH + 32))}" # 引擎 prompt 预算，保留模板余量。
+    ROLLOUT_MAX_MODEL_LEN="${ROLLOUT_MAX_MODEL_LEN:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH + 128))}" # 引擎总上下文上限。
+    ROLLOUT_MAX_NUM_BATCHED_TOKENS="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-$ROLLOUT_MAX_MODEL_LEN}" # 每次引擎调度的 token 总预算。
+    MAX_TOKEN_LEN_PER_GPU="${MAX_TOKEN_LEN_PER_GPU:-$ROLLOUT_MAX_MODEL_LEN}" # 动态 batch 下每卡训练及 log_prob 的 token 预算。
+    RM_RESPONSE_LENGTH="${RM_RESPONSE_LENGTH:-2048}" # GenRM 最多生成的评分 token 数。
+    RM_MAX_MODEL_LEN="${RM_MAX_MODEL_LEN:-32768}" # GenRM 总上下文上限。
+    RM_PROMPT_LENGTH="${RM_PROMPT_LENGTH:-$((RM_MAX_MODEL_LEN - RM_RESPONSE_LENGTH))}" # GenRM 输入 prompt 上限。
+
+    PROJECT_NAME="${PROJECT_NAME:-omni_mix_qwen36}" # 日志平台的项目名。
+    EXPERIMENT_NAME="${EXPERIMENT_NAME:-huanyu_duplex_aqa}"
+    TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-2}" # 正整数限制训练 step，null 或 -1 按 epoch 结束。
+    train_files=$DUPLEX_DATA_DIR
+    val_files=$DUPLEX_VAL_DIR
+    dataset_module=verl_omni_ext.data.duplex_nqna_dataset
+    dataset_class=DuplexNQNADataset
+    reply_builder=default
+    trainer_mode=omni_sync
+    DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-128}"
+    DUPLEX_MAX_SESSIONS="${DUPLEX_MAX_SESSIONS:-16}"
+    HUANYU_USE_PRECOMPUTE="${HUANYU_USE_PRECOMPUTE:-0}"
+    RAY_DEDUP_LOGS="${RAY_DEDUP_LOGS:-0}"
+    ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-true}"
+    ACTOR_LR="${ACTOR_LR:-1e-6}"
+    ACTOR_WEIGHT_DECAY="${ACTOR_WEIGHT_DECAY:-0.1}"
+    ROLLOUT_INIT_TIMEOUT="${ROLLOUT_INIT_TIMEOUT:-3600}"
+    ROLLOUT_STAGE_INIT_TIMEOUT="${ROLLOUT_STAGE_INIT_TIMEOUT:-3600}"
+    ROLLOUT_TEMPERATURE="${ROLLOUT_TEMPERATURE:-1.0}"
+    ROLLOUT_TOP_K="${ROLLOUT_TOP_K:-20}"
+    ROLLOUT_TOP_P="${ROLLOUT_TOP_P:-0.95}"
+    ROLLOUT_REPETITION_PENALTY="${ROLLOUT_REPETITION_PENALTY:-1.05}"
+    SAVE_FREQ="${SAVE_FREQ:--1}"
+    TOTAL_EPOCHS="${TOTAL_EPOCHS:-10}"
+    CHECKPOINT_SAVE_CONTENTS="${CHECKPOINT_SAVE_CONTENTS:-['model','extra']}"
+else
+    MODEL_PATH="${MODEL_PATH:-/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000}" # 参考 b02 actor checkpoint（复现参考权重）。
+    NPUS_PER_NODE="${NPUS_PER_NODE:-16}"
+    NUM_NPUS="${NUM_NPUS:-$NPUS_PER_NODE}" # Actor 资源池每节点卡数，包含其共置 rollout。
+    TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-8}" # GBS，每步 prompt 数。
+    PPO_MICRO_BATCH_SIZE_PER_GPU="${PPO_MICRO_BATCH_SIZE_PER_GPU:-1}"
+    LOG_PROB_MICRO_BATCH_SIZE_PER_GPU="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-1}"
+    ROLLOUT_MAX_NUM_SEQS="${ROLLOUT_MAX_NUM_SEQS:-${DUPLEX_MAX_SESSIONS:-8}}"
+    MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
+    MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}" # 包含逐 unit 观测及生成 token；参考 b02 上下文预算 8192。
+    ROLLOUT_PROMPT_LENGTH="${ROLLOUT_PROMPT_LENGTH:-8192}" # 引擎 prompt 预算，参考 b02 配置。
+    ROLLOUT_MAX_MODEL_LEN="${ROLLOUT_MAX_MODEL_LEN:-8192}" # 引擎总上下文上限，参考 b02 配置。
+    ROLLOUT_MAX_NUM_BATCHED_TOKENS="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-8192}" # 每次引擎调度的 token 总预算，参考 b02 配置。
+    MAX_TOKEN_LEN_PER_GPU="${MAX_TOKEN_LEN_PER_GPU:-8192}" # 动态 batch 下每卡训练及 log_prob 的 token 预算，参考 b02 配置。
+    DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-1200}" # 单个样本最多喂多少个 unit，超过即标记 truncated。
+    ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-false}" # 默认将 Actor 参数保留在 NPU。
+    PROJECT_NAME="${PROJECT_NAME:-huanyu-duplex-gspo}" # 日志平台的项目名。
+    EXPERIMENT_NAME="${EXPERIMENT_NAME:-b02-G8-gbs32-lr2e-6-ep3-wu3-scheme01}" # 参考 b02 recipe 命名。
+    SAVE_FREQ="${SAVE_FREQ:-25}" # checkpoint 保存间隔，参考 b02 recipe。
+    TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-1}" # 正整数限制训练 step，null 或 -1 按 epoch 结束；参考 b02 recipe 75 步。
+    if [[ "$mode" == prefill ]]; then
+        data_dir=/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117
+        train_file="${SCHEME01_TRAIN_FILE:-$data_dir/train_prefill.jsonl}"
+        val_file="${SCHEME01_VAL_FILE:-$data_dir/valid_prefill.jsonl}"
+        SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json}"
+        dataset_module=verl_omni_ext.plugins.scheme01.b800_context_dataset
+        dataset_class=Scheme01B800ContextDataset
+        reply_builder=duplex_audio_prefill
+        Q36_CKPT_DIR=$MODEL_PATH
+        PYTHON_BIN="${PYTHON:-python3}"
+        NNODES="${NNODES:-1}"
+        TEST_FREQ="${TEST_FREQ:-5}"
+        HUANYU_RAW_ROLLOUT_LOGPROBS=1
+        HUANYU_GRAPH_MODE=0
+        HUANYU_PRECISION_PROFILE=full
+        ROLLOUT_PREFIX_CACHING=false
+        ROLLOUT_CORRECTION_BYPASS=false
+        shuffle=false
+        val_temperature=0.7
+        val_top_p=0.8
+        val_top_k=100
+    else
+        train_file="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
+        val_file="${SCHEME01_VAL_FILE:-$train_file}"
+        SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
+        dataset_module=verl_omni_ext.plugins.scheme01.b800_dataset
+        dataset_class=Scheme01B800Dataset
+        reply_builder=$b800_builder
+        NNODES="${NNODES:-2}"
+    fi
+    train_files="['$train_file']"
+    val_files="['$val_file']"
+    trainer_mode=duplex_audio_sync
+    HUANYU_USE_PRECOMPUTE="${HUANYU_USE_PRECOMPUTE:-1}"
+fi
+
 Q36_CKPT_DIR="${Q36_CKPT_DIR:-/opt/huawei/dataset/downloaded_models/Qwen3.6-35B-A3B-whisper-0814-rl}"
-SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
-
-# ===== 2. 资源、batch 与长度 =====
-NPUS_PER_NODE="${NPUS_PER_NODE:-16}"
-NUM_NPUS="${NUM_NPUS:-$NPUS_PER_NODE}" # Actor 资源池每节点卡数，包含其共置 rollout。
-NNODES="${NNODES:-2}" # Actor 节点数，独立奖励池另计。
 ROLLOUT_TP="${ROLLOUT_TP:-4}"
-
-TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-8}" # GBS，每步 prompt 数。
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-$TRAIN_BATCH_SIZE}"
-ROLLOUT_N="${ROLLOUT_N:-8}" # 每个 prompt 的轨迹数，默认每步 32 × 8。
-PPO_MICRO_BATCH_SIZE_PER_GPU="${PPO_MICRO_BATCH_SIZE_PER_GPU:-1}"
-LOG_PROB_MICRO_BATCH_SIZE_PER_GPU="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-1}"
-# DUPLEX_MAX_SESSIONS 可提高每副本的会话上限，ROLLOUT_MAX_NUM_SEQS 可进一步限制。
-# 32 卡实测为每副本 8，由上面两个 micro-batch 参数各设 4，并限制音频为 128 units。
-ROLLOUT_MAX_NUM_SEQS="${ROLLOUT_MAX_NUM_SEQS:-${DUPLEX_MAX_SESSIONS:-8}}"
-MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
-MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}" # 包含逐 unit 观测及生成 token；参考 b02 上下文预算 8192。
-ROLLOUT_PROMPT_LENGTH="${ROLLOUT_PROMPT_LENGTH:-8192}" # 引擎 prompt 预算，参考 b02 配置。
-ROLLOUT_MAX_MODEL_LEN="${ROLLOUT_MAX_MODEL_LEN:-8192}" # 引擎总上下文上限，参考 b02 配置。
-ROLLOUT_MAX_NUM_BATCHED_TOKENS="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-8192}" # 每次引擎调度的 token 总预算，参考 b02 配置。
-MAX_TOKEN_LEN_PER_GPU="${MAX_TOKEN_LEN_PER_GPU:-8192}" # 动态 batch 下每卡训练及 log_prob 的 token 预算，参考 b02 配置。
+ROLLOUT_N="${ROLLOUT_N:-8}" # 每个 prompt 的轨迹数。
 # ===== 双工 NQNA 适配器参数 =====
 NQNA_FPS="${NQNA_FPS:-1.0}" # 视频帧率。
 NQNA_CHUNK_SEC="${NQNA_CHUNK_SEC:-1.0}" # chunk 粒度（秒），对齐 vllm-omni 的 unit（1秒=16000samples）。
@@ -73,18 +229,8 @@ NQNA_CONTEXT_RATIO="${NQNA_CONTEXT_RATIO:-0.005}" # context 段占总时长的�
 
 # ===== 双工 rollout 节奏与 reply_meta =====
 DUPLEX_MAX_EMPTY_POLLS="${DUPLEX_MAX_EMPTY_POLLS:-60}" # 每次决策前最多空轮询次数；调大容忍更长的尾部静默（收尾竞态窗口）。
-DUPLEX_MAX_UNITS="${DUPLEX_MAX_UNITS:-1200}" # 单个样本最多喂多少个 unit，超过即标记 truncated。
-DUPLEX_REPLY_META_BUILDER="${DUPLEX_REPLY_META_BUILDER:-duplex_audio}" # reply_meta 轮切分构建器注册名（rollout/reply_meta.py），未知名启动即报。
-
-ACTOR_PARAM_OFFLOAD="${ACTOR_PARAM_OFFLOAD:-false}" # 默认将 Actor 参数保留在 NPU。
 ACTOR_OPTIMIZER_OFFLOAD="${ACTOR_OPTIMIZER_OFFLOAD:-true}"
 ACTOR_OFFLOAD_POLICY="${ACTOR_OFFLOAD_POLICY:-true}"
-
-# ===== 3. 训练周期、输出目录 =====
-PROJECT_NAME="${PROJECT_NAME:-huanyu-duplex-gspo}" # 日志平台的项目名。
-EXPERIMENT_NAME="${EXPERIMENT_NAME:-b02-G8-gbs32-lr2e-6-ep3-wu3-scheme01}" # 参考 b02 recipe 命名。
-SAVE_FREQ="${SAVE_FREQ:-25}" # checkpoint 保存间隔，参考 b02 recipe。
-TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-1}" # 正整数限制训练 step，null 或 -1 按 epoch 结束；参考 b02 recipe 75 步。
 HUANYU_RUN_DIR="${HUANYU_RUN_DIR:-$PROJECT_ROOT/runs/huanyu_$(date +%Y%m%d_%H%M%S)_$$}" # 本次日志、checkpoint 和生成结果目录。
 if [[ "$TOTAL_TRAINING_STEPS" == -1 ]]; then TOTAL_TRAINING_STEPS=null; fi
 
@@ -124,19 +270,52 @@ for _arg in "$@"; do
     fi
 done
 
+
+duplex_prepare_ascend() {
+    # 1) 加载 Ascend CANN 与 ATB 运行时环境（需临时放宽 -eu 避免官方脚本读取未定义变量退出）
+    export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}
+    for _env_file in "$ASCEND_HOME_PATH/set_env.sh" "$ASCEND_HOME_PATH/../nnal/atb/set_env.sh"; do
+        if [[ -f "$_env_file" ]]; then
+            set +eu
+            source "$_env_file"
+            _source_status=$?
+            set -eo pipefail
+            if (( _source_status != 0 )); then
+                echo "FATAL: could not source $_env_file (exit $_source_status)" >&2
+                exit "$_source_status"
+            fi
+        fi
+    done
+
+    # 2) 强制注入 jemalloc 规避当前镜像 glibc ptmalloc 在多模态/MoE 扩展析构时的堆损坏 ("corrupted size vs. prev_size")
+    if [[ "${LD_PRELOAD:-}" != *jemalloc* ]]; then
+        _JEMALLOC=${Q36_JEMALLOC_LIBRARY:-}
+        if [[ -z "$_JEMALLOC" ]]; then
+            for _candidate in /usr/lib/"$(uname -m)"-linux-gnu/libjemalloc.so.2 /usr/lib64/libjemalloc.so.2 /usr/lib/libjemalloc.so.2; do
+                if [[ -r "$_candidate" ]]; then
+                    _JEMALLOC=$_candidate
+                    break
+                fi
+            done
+        fi
+        if [[ -z "$_JEMALLOC" || ! -r "$_JEMALLOC" ]]; then
+            echo "FATAL: jemalloc is required on this image to prevent heap corruption; set Q36_JEMALLOC_LIBRARY to its path" >&2
+            exit 1
+        fi
+        export LD_PRELOAD="$_JEMALLOC${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
+}
+
+if [[ "$mode" == stream_forward ]] && (( !_dry_run )); then duplex_prepare_ascend; fi
+
 # ===== 4. 进程环境：同时显式传给 Ray worker，避免沿用旧 raylet 的变量 =====
 RUNTIME_ENV=(
     "PYTHONPATH=$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" # 让各节点的 worker 导入当前 ext 仓库。
     "Q36_CKPT_DIR=$Q36_CKPT_DIR" # 同时导出给 driver 和 Ray worker，避免继承旧 raylet 的视觉权重路径。
-    "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext" # 激活训练插件和适配器注册。
     "VERL_OMNI_EXT_DUPLEX_WORKER_PATCHES=1" # 双工 worker 补丁走 vllm_omni.general_plugins 入口；AR/NPU worker 不消费 worker_extension_cls。
     "VERL_OMNI_EXT_PATCH_STRICT=1" # 必要的兼容补丁失效时立即报错。
     "CANN_KNOWLEDGE_BANK_PROCESS_NUM=0" # 关闭 CANN 算子调优知识库：它用 multiprocessing.Manager()（fork）起服务进程，会继承训练 actor 的整堆，每 rank 白占 ~10GB。
     "DUPLEX_MAX_SESSIONS=${DUPLEX_MAX_SESSIONS:-}" # Huanyu duplex 自带部署配置的单副本并发，空值沿用 profile。
-
-
-
-
 
     "VLLM_OMNI_REAL_STREAM=${VLLM_OMNI_REAL_STREAM:-1}" # 1=发布逐请求真实流整数快照，不缓存媒体特征。
     "HUANYU_NATIVE_SDPA_REFERENCE=${HUANYU_NATIVE_SDPA_REFERENCE:-1}" # 1=原生文本注意力读取现有 KV cache 用 SDPA 计算；需 actor text=sdpa、eager、无 CP，不缓存媒体特征。
@@ -146,9 +325,6 @@ RUNTIME_ENV=(
     "HUANYU_RAW_ROLLOUT_LOGPROBS=${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" # 1=引擎报告原始模型 logprob（不做重复惩罚/温度），仅影响诊断字段，便于与 actor old_log_probs 对齐比较。
     "HUANYU_BULK_EXPERT_LOAD=${HUANYU_BULK_EXPERT_LOAD:-0}" # 1=未量化 Huanyu MoE 整块加载；保留原生 TP 切分，减少逐专家小拷贝。
 
-
-
-    "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 加载 Huanyu 推理端兼容补丁。
     "VLLM_WORKER_MULTIPROC_METHOD=spawn" # 推理子进程使用 spawn 启动方式。
     "VLLM_USE_V1=0" # 沿用当前 OmniMix 后端的版本兼容开关。
     "USE_OPTIMIZED_MODEL=0" # 关闭镜像中的替代模型实现。
@@ -171,7 +347,7 @@ RUNTIME_ENV+=(
     "HUANYU_AQA_AUDIO_TRAIN=0" # 使用通用多模态路径，不启用纯音频 AQA 限制。
     "HUANYU_STEM_TEXT_TRAIN=0" # 不强制纯文本 STEM 路径。
     "HUANYU_LOGPROBS_CHUNK_SIZE=${HUANYU_LOGPROBS_CHUNK_SIZE:-256}" # 按 token 分块计算 log-prob，0 使用上游路径。
-    "HUANYU_USE_PRECOMPUTE=${HUANYU_USE_PRECOMPUTE:-0}" # 设为 1 时使用 Huanyu 预计算 embedding。
+    "HUANYU_USE_PRECOMPUTE=$HUANYU_USE_PRECOMPUTE" # B800/prefill 使用 TQ 音频 embedding，AQA 在线编码。
     "HUANYU_EMBED_CACHE_DIR=${HUANYU_EMBED_CACHE_DIR:-}" # 启用缓存时填写与模型、数据匹配的缓存目录。
 
     "MINICPMO_USE_PRECOMPUTE=0" # 禁用不兼容的 Whisper 旧缓存路径。
@@ -273,20 +449,20 @@ RUNTIME_ENV+=(
 ARGS=(
     "trainer.device=npu" # 使用 Ascend NPU 训练。
     "++ray_kwargs.ray_init.address=\"$RAY_ADDRESS\"" # 强制连接已经启动的 Ray 集群。
-    "data.train_files=['$B800']" # Scheme01 B800 训练清单（jsonl）。
-    "data.val_files=['$VAL_FILE']"
+    "data.train_files=$train_files"
+    "data.val_files=$val_files"
     "data.train_batch_size=$TRAIN_BATCH_SIZE" # 每个采样批次的 prompt 数。
     "data.train_max_samples=${TRAIN_MAX_SAMPLES:--1}" # -1 使用全部训练样本。
     "data.val_max_samples=${VAL_MAX_SAMPLES:--1}" # -1 使用全部验证样本。
     "data.max_prompt_length=$MAX_PROMPT_LENGTH" # 展开后的 prompt 长度上限。
     "data.max_response_length=$MAX_RESPONSE_LENGTH" # 训练侧 response 长度上限。
-    "data.shuffle=true" # 每轮打乱训练样本。
+    "data.shuffle=$shuffle"
     "data.seed=${DATA_SEED:-42}" # 数据随机种子。
     "data.filter_overlong_prompts=${FILTER_OVERLONG:-false}" # 是否预先过滤超长 prompt，沿用 OmniMix 默认关闭。
     "data.filter_overlong_prompts_workers=${FILTER_WORKERS:-64}" # 超长样本预过滤并行进程数。
     "data.truncation=error" # 遇到仍超限的样本时报告错误，避免静默截断媒体。
-    "data.custom_cls.path=pkg://verl_omni_ext.plugins.scheme01.b800_dataset" # Scheme01 B800 数据集，包装参考 system prompt。
-    "data.custom_cls.name=Scheme01B800Dataset"
+    "data.custom_cls.path=pkg://$dataset_module"
+    "data.custom_cls.name=$dataset_class"
     "++data.nqna_fps=$NQNA_FPS" # NQNA 视频帧率。
     "++data.nqna_chunk_sec=$NQNA_CHUNK_SEC" # NQNA chunk 粒度（秒）。
     "++data.nqna_context_ratio=$NQNA_CONTEXT_RATIO" # NQNA context 段比例。
@@ -298,7 +474,7 @@ ARGS=(
     "++actor_rollout_ref.rollout.duplex.max_empty_polls=$DUPLEX_MAX_EMPTY_POLLS" # 每次决策前最多空轮询次数。
     "++actor_rollout_ref.rollout.duplex.max_units=$DUPLEX_MAX_UNITS" # 单样本 unit 上限，超过标记 truncated。
     "++actor_rollout_ref.rollout.duplex.unit_ms=${DUPLEX_UNIT_MS:-960}" # 参考 b02 的 unit 时长 960ms。
-    "++actor_rollout_ref.rollout.duplex.reply_meta_builder=$DUPLEX_REPLY_META_BUILDER" # reply_meta 轮切分构建器注册名。
+    "++actor_rollout_ref.rollout.duplex.reply_meta_builder=$reply_builder" # reply_meta 轮切分构建器注册名。
 )
 
 # ===== 10. 模型适配、冻结范围与训练精度 =====
@@ -346,9 +522,6 @@ ARGS+=(
     "actor_rollout_ref.actor.clip_ratio_high=4e-4" # GSPO 概率比上侧裁剪范围。
     "actor_rollout_ref.actor.clip_ratio_c=10.0" # 双重裁剪的额外边界。
     "actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean" # 先按序列内 token 再按序列平均 loss。
-    "++actor_rollout_ref.actor.optim.lr_warmup_steps=${ACTOR_LR_WARMUP_STEPS:-3}" # 参考 b02 预热 3 步。
-    "++actor_rollout_ref.actor.optim.lr_scheduler_type=${ACTOR_LR_SCHEDULER_TYPE:-cosine}" # 参考 b02 余弦衰减。
-    "++actor_rollout_ref.actor.optim.min_lr_ratio=${ACTOR_MIN_LR_RATIO:-0.1}" # 最低 LR 比例 0.1（衰减至 2e-7）。
 )
 
 # ===== 12. FSDP 分片、offload 与 Ref log_prob =====
@@ -419,9 +592,9 @@ ARGS+=(
     "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=${UPDATE_WEIGHTS_BUCKET_MB:-1024}" # 权重同步分桶大小，单位 MiB。
     "actor_rollout_ref.rollout.agent.default_agent_loop=omni_single_turn_agent" # 双工请求必须走能携带 pipeline/多模态音频的 agent loop；默认 single_turn_agent 不带。
     "actor_rollout_ref.rollout.val_kwargs.n=1" # 每个验证 prompt 只生成一条结果。
-    "actor_rollout_ref.rollout.val_kwargs.temperature=1.0"
-    "actor_rollout_ref.rollout.val_kwargs.top_p=1.0"
-    "actor_rollout_ref.rollout.val_kwargs.top_k=-1"
+    "actor_rollout_ref.rollout.val_kwargs.temperature=$val_temperature"
+    "actor_rollout_ref.rollout.val_kwargs.top_p=$val_top_p"
+    "actor_rollout_ref.rollout.val_kwargs.top_k=$val_top_k"
 )
 # 如果 TP 是 Hydra 插值，交给配置解析，shell 只对已知的整数计算默认并发。
 _agent_workers="${ROLLOUT_NUM_WORKERS:-}"
@@ -432,25 +605,129 @@ if [[ -n "$_agent_workers" ]]; then
     ARGS+=("actor_rollout_ref.rollout.agent.num_workers=$_agent_workers")
 fi
 
-# ===== 14. 奖励：外部API =====
-RUNTIME_ENV+=(
-    "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext,verl_omni_ext.models.qwen3_6_huanyu,verl_omni_ext.models.qwen3_5_moe" # 显式加载 Actor 和 GenRM 的训练侧适配器，不只依赖安装元数据发现。
-    "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks,verl_omni_ext.models.qwen3_5_moe.vllm_omni" # 每个推理进程同时注册 Huanyu 与 GenRM 的 AR pipeline。
-    "MISSING_REWARD_MASK=True" # 缺失奖励掩蔽开关
-    "MAX_MISSING_REWARDS_PER_GROUP=2"
-    "MAX_MISSING_REWARD_FRACTION=0.05"
-    "SCHEME01_SCORE_HTTP_CONFIG=$SCHEME01_SCORE_HTTP_CONFIG"
-    "DEBUG_MISSING_REWARD_SAMPLE=False"
-    "DEBUG_SELECTED_DATA=False"
-)
+if [[ "$mode" == stream_forward ]]; then
+    RUNTIME_ENV+=(
+        "LD_PRELOAD=${LD_PRELOAD:-}" # 显式透传 jemalloc 给所有 Ray worker，防止 Ray 剥离 preload 导致堆损坏。
+        "CPATH=/usr/include${CPATH:+:$CPATH}"
+        "TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-/cache/.torch_extension}"
+        "RAY_USAGE_STATS_ENABLED=0"
+        "HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-auto}"
+        "HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
+        "SOCKET_IFNAME=${SOCKET_IFNAME:-eth0}"
+        "STREAMING_REWARD_SCORER=$STREAMING_REWARD_SCORER" # Ray reward worker 与 driver 使用同一 scorer。
+        "GENRM_FALLBACK_ON_ERROR=${GENRM_FALLBACK_ON_ERROR:-similarity}" # GenRM 调用失败时的评分回退方式。
+        "GENRM_DUMP_DIR=${GENRM_DUMP_DIR:-}" # 非空才落盘 GenRM 逐样本请求和评分。
+    )
+    # ===== 14. 奖励：默认 verifier 规则奖励，可通过 STREAMING_REWARD_SCORER=llm 切换独立 reward 池 =====
+    export STREAMING_REWARD_AGGREGATOR=${STREAMING_REWARD_AGGREGATOR:-pauc}
+    export FORCE_QWENVL_VIDEO_READER=${FORCE_QWENVL_VIDEO_READER:-decord}
+    export STREAMING_SILENT_SENTINEL=${STREAMING_SILENT_SENTINEL:-$'\n\n<|vision_start|>'}
+    export STREAMING_ROLLOUT_MODE=${STREAMING_ROLLOUT_MODE:-boundary_gate}
 
-ARGS+=(
-"reward.reward_manager.source=register"
-    "reward.reward_manager.name=duplex_audio_reward" 
-    "reward.custom_reward_function.path=pkg://verl_omni_ext.reward.duplex_audio.scheme01_b02"
-    "reward.custom_reward_function.name=score"
-    "reward.reward_model.enable=false"
-)
+    export STREAMING_REWARD_OUTSPAN_WEIGHT_END=1.0
+    export STREAMING_REWARD_OUTSPAN_WEIGHT_START=0.0
+    export STREAMING_REWARD_OUTSPAN_WARMUP_STEPS=10
+    export STREAMING_REWARD_OUTSPAN_ANNEAL_STEPS=20
+    export STREAMING_REWARD_SPAN_PROXIMITY_SEC=0
+    export STREAMING_REWARD_OUTSPAN_PER_TURN=${STREAMING_REWARD_OUTSPAN_PER_TURN:-0.05}
+    export STREAMING_REWARD_OUTSPAN_SILENCE_BONUS=${STREAMING_REWARD_OUTSPAN_SILENCE_BONUS:-0.1}
+    export STREAMING_REWARD_OUTSPAN_SILENCE_BONUS_START=0.0
+    export STREAMING_REWARD_OUTSPAN_SILENCE_BONUS_WARMUP_STEPS=10
+    export STREAMING_REWARD_OUTSPAN_SILENCE_BONUS_ANNEAL_STEPS=20
+
+    export STREAMING_REWARD_MISS_WEIGHT_END=${STREAMING_REWARD_MISS_WEIGHT_END:-0.5}
+    export STREAMING_REWARD_MISS_WEIGHT_START=${STREAMING_REWARD_MISS_WEIGHT_START:-0.0}
+    export STREAMING_REWARD_MISS_WARMUP_STEPS=${STREAMING_REWARD_MISS_WARMUP_STEPS:-10}
+    export STREAMING_REWARD_MISS_ANNEAL_STEPS=${STREAMING_REWARD_MISS_ANNEAL_STEPS:-30}
+
+    export STREAMING_REWARD_REPETITION_WEIGHT=${STREAMING_REWARD_REPETITION_WEIGHT:-2}
+    export STREAMING_REWARD_COMMON_PREFIX_WEIGHT=${STREAMING_REWARD_COMMON_PREFIX_WEIGHT:-2}
+
+    ARGS+=(
+        "reward.reward_manager.source=register"
+        "reward.reward_manager.name=stream_reward"  # 使用双工 stream reward 评分的 StreamingRewardManager
+        "reward.custom_reward_function.path=pkg://verl_omni_ext.reward.video_r1" # 使用 stream 评分函数
+        "reward.custom_reward_function.name=compute_score" # stream 评分函数入口。
+    )
+    # 通过 STREAMING_REWARD_SCORER 环境变量控制走 reward 打分方式
+    case "$STREAMING_REWARD_SCORER" in
+        llm)
+            RUNTIME_ENV+=(
+                "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext,verl_omni_ext.models.qwen3_6_huanyu,verl_omni_ext.models.qwen3_5_moe" # 显式加载 Actor 和 GenRM 的训练侧适配器，不只依赖安装元数据发现。
+                "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks,verl_omni_ext.models.qwen3_5_moe.vllm_omni" # 每个推理进程同时注册 Huanyu 与 GenRM 的 AR pipeline。
+            )
+
+            ARGS+=(
+                "reward.reward_model.enable=true" # 启用奖励模型
+                "reward.reward_model.enable_resource_pool=true" # 奖励模型使用独立卡池。
+                "reward.reward_model.model_path=$RM_MODEL_PATH" # 奖励模型 checkpoint。
+                "reward.reward_model.n_gpus_per_node=$RM_N_GPUS_PER_NODE" # 奖励池每节点卡数。
+                "reward.reward_model.nnodes=$RM_NNODES" # 奖励池节点数。
+                "reward.reward_model.rollout.name=vllm" # stream 使用 vLLM 部署 Qwen3.8-27B
+                "reward.reward_model.rollout.tensor_model_parallel_size=$RM_TP" # stream 每副本 TP 卡数。
+                "reward.reward_model.rollout.gpu_memory_utilization=${RM_GPU_MEM_UTIL:-0.7}"  # 独立奖励池内存比例。
+                "reward.reward_model.rollout.free_cache_engine=false" # 独立奖励池保留引擎缓存。
+                "reward.reward_model.rollout.prompt_length=$RM_PROMPT_LENGTH" # stream prompt 上限。
+                "reward.reward_model.rollout.response_length=$RM_RESPONSE_LENGTH" # stream 输出上限。
+                "reward.reward_model.rollout.max_model_len=$RM_MAX_MODEL_LEN" # stream 总上下文上限。
+                "reward.reward_model.rollout.max_num_batched_tokens=${RM_MAX_NUM_BATCHED_TOKENS:-$RM_MAX_MODEL_LEN}" # stream 单轮调度 token 预算。
+                "reward.reward_model.rollout.max_num_seqs=${RM_MAX_NUM_SEQS:-64}" # stream 每副本并发序列上限。
+                "reward.reward_model.rollout.dtype=${RM_DTYPE:-bfloat16}" # 奖励模型推理精度。
+                "reward.reward_model.rollout.enable_prefix_caching=false" # stream 关闭前缀缓存。
+                "reward.reward_model.rollout.enable_chunked_prefill=false" # stream 不使用分块 prefill。
+                "reward.reward_model.rollout.skip_tokenizer_init=false" # stream 初始化 tokenizer。
+                "++reward.reward_model.rollout.full_determinism=false" # stream 不启用全确定性模式。
+                "++reward.reward_model.rollout.seed=42" # stream 随机种子。
+                "reward.reward_model.rollout.enforce_eager=false" # 默认图模式。
+            )
+            # Qwen3.8 reward 服务启动时默认使用快思考，所有评分请求沿用同一模板参数。
+            if [[ "${RM_MODEL_PATH,,}" == *qwen3.8* ]]; then
+                ARGS+=(
+                    '++reward.reward_model.rollout.engine_kwargs.vllm.default_chat_template_kwargs={enable_thinking:true,reasoning_effort:low}'
+                )
+            fi
+            ;;
+        verifier)
+            RUNTIME_ENV+=(
+                "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext,verl_omni_ext.models.qwen3_6_huanyu" # 规则模式显式加载 Huanyu 训练适配器。
+                "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks" # 规则模式只需要 Huanyu 推理扩展。
+            )
+            ARGS+=(
+                "reward.reward_model.enable=false" # 规则模式不加载奖励模型。
+                "reward.reward_model.enable_resource_pool=false" # 规则模式不申请额外奖励卡池。
+            )
+            ;;
+        *) echo 'FATAL: STREAMING_REWARD_SCORER 必须为 llm 或 verifier' >&2; exit 2 ;;
+    esac
+else
+    # ===== 14. 奖励：外部API =====
+    RUNTIME_ENV+=(
+        "VERL_USE_EXTERNAL_MODULES=verl_omni,verl_omni_ext,verl_omni_ext.models.qwen3_6_huanyu,verl_omni_ext.models.qwen3_5_moe" # 显式加载 Actor 和 GenRM 的训练侧适配器，不只依赖安装元数据发现。
+        "VLLM_OMNI_EXTERNAL_MODULES=verl_omni_ext.models.qwen3_6_huanyu.engine_hooks,verl_omni_ext.models.qwen3_5_moe.vllm_omni" # 每个推理进程同时注册 Huanyu 与 GenRM 的 AR pipeline。
+        "MISSING_REWARD_MASK=True" # 缺失奖励掩蔽开关
+        "MAX_MISSING_REWARDS_PER_GROUP=2"
+        "MAX_MISSING_REWARD_FRACTION=0.05"
+        "SCHEME01_SCORE_HTTP_CONFIG=$SCHEME01_SCORE_HTTP_CONFIG"
+        "DEBUG_MISSING_REWARD_SAMPLE=False"
+        "DEBUG_SELECTED_DATA=False"
+    )
+
+    ARGS+=(
+        "reward.reward_manager.source=register"
+        "reward.reward_manager.name=duplex_audio_reward"
+        "reward.custom_reward_function.path=pkg://verl_omni_ext.reward.duplex_audio.scheme01_b02"
+        "reward.custom_reward_function.name=score"
+        "reward.reward_model.enable=false"
+    )
+    ARGS+=(
+        "++actor_rollout_ref.actor.optim.lr_warmup_steps=${ACTOR_LR_WARMUP_STEPS:-3}" # 参考 b02 预热 3 步。
+        "++actor_rollout_ref.actor.optim.lr_scheduler_type=${ACTOR_LR_SCHEDULER_TYPE:-cosine}" # 参考 b02 余弦衰减。
+        "++actor_rollout_ref.actor.optim.min_lr_ratio=${ACTOR_MIN_LR_RATIO:-0.1}" # 最低 LR 比例 0.1（衰减至 2e-7）。
+    )
+fi
+if [[ "$mode" == prefill ]]; then
+    ARGS+=("actor_rollout_ref.rollout.calculate_log_probs=true" "actor_rollout_ref.rollout.val_kwargs.do_sample=true")
+fi
 
 # ===== 15. 算法、训练调度、验证与 checkpoint =====
 ARGS+=(
@@ -460,7 +737,7 @@ ARGS+=(
     "algorithm.use_kl_in_reward=false" # 不在奖励中附加 KL 惩罚。
     "algorithm.norm_adv_by_std_in_grpo=true" # 按组内标准差归一化优势。
     "algorithm.rollout_correction.bypass_mode=${ROLLOUT_CORRECTION_BYPASS:-false}" # true=用引擎 rollout 的原始 logprob 作 old_log_probs（behavior policy），显式修正训推不一致；需 HUANYU_RAW_ROLLOUT_LOGPROBS=1。
-    "trainer.v1.trainer_mode=duplex_audio_sync" # 采用duplex_audio_sync注册训练器，_compute_advantage与reward配套。
+    "trainer.v1.trainer_mode=$trainer_mode"
     "trainer.n_gpus_per_node=$NUM_NPUS" # Actor 池每节点设备数，NPU 仍沿用此配置键名。
     "trainer.nnodes=$NNODES" # Actor 池节点数。
     "trainer.resume_mode=${RESUME_MODE:-disable}" # 默认不自动恢复旧 checkpoint。
@@ -523,6 +800,62 @@ if (( _dry_run )); then
     exit 0
 fi
 
+duplex_check_existing_cluster() {
+    "$PYTHON_BIN" - "$RAY_ADDRESS" "$NNODES" "$NUM_NPUS" "$RM_NNODES" "$RM_N_GPUS_PER_NODE" <<'PY'
+import sys
+
+import ray
+
+address = sys.argv[1]
+actor_nodes, actor_npus, rm_nodes, rm_npus = map(int, sys.argv[2:])
+if actor_nodes < 1 or actor_npus < 1 or rm_nodes < 0 or (rm_nodes and rm_npus < 1):
+    sys.exit("Invalid actor or reward pool size")
+required = sorted([actor_npus] * actor_nodes + [rm_npus] * rm_nodes, reverse=True)
+ray.init(address=address, log_to_driver=False)
+try:
+    registered = sorted(
+        (n["Resources"].get("NPU", 0) for n in ray.nodes() if n["Alive"]),
+        reverse=True,
+    )
+    print(f"[duplex] Ray {address}: NPU/node={registered}, required={required} "
+          f"(Actor/rollout: {actor_nodes} x {actor_npus} NPU, RM: {rm_nodes} x {rm_npus} NPU)", flush=True)
+    if len(registered) < len(required) or any(have < need for have, need in zip(registered, required)):
+        sys.exit("The requested pools do not fit the registered Ray nodes. NNODES counts Actor/rollout "
+                 "nodes. LLM scoring also reserves RM_NNODES separate nodes. "
+                 "For rule-based scoring set STREAMING_REWARD_SCORER=verifier.")
+finally:
+    ray.shutdown()  # Disconnect this probe from the existing cluster.
+PY
+}
+
+[[ -d "$PROJECT_ROOT" ]] || { echo "FATAL: 仓库不存在：$PROJECT_ROOT" >&2; exit 2; }
+# 数据、权重和缓存由框架按最终 Hydra 配置检查，避免误检查被 CLI 覆盖的默认路径。
+cd -- "$PROJECT_ROOT"
+mkdir -p -- "$HUANYU_RUN_DIR"
+exec > >(tee -a "$HUANYU_RUN_DIR/console.log") 2>&1
+printf '[duplex-train] mode=%s dataset=%s model=%s train=%s val=%s\n' \
+    "$mode" "$dataset_class" "$MODEL_PATH" "$train_files" "$val_files"
+if [[ "$mode" == stream_forward ]]; then
+    printf '[duplex-train] reward=stream_reward scorer=%s\n' "$STREAMING_REWARD_SCORER"
+    duplex_check_existing_cluster
+else
+    printf '[duplex-train] reward=duplex_audio_reward transport=tq\n'
+fi
+if [[ "$mode" == prefill ]]; then
+    # CLI 可以覆盖 JSONL 清单，此时由 Dataset 按最终的 Hydra 配置读入。
+    for arg in "$@"; do
+        case "$arg" in
+            data.train_files=*|++data.train_files=*) train_file='' ;;
+            data.val_files=*|++data.val_files=*) val_file='' ;;
+        esac
+    done
+    for file in "$train_file" "$val_file" "$SCHEME01_SCORE_HTTP_CONFIG"; do
+        if [[ -n "$file" && ! -f "$file" ]]; then
+            echo "Missing prefill input: $file" >&2
+            exit 1
+        fi
+    done
+fi
 # ===== 前置自检：双工链路的三块硬契约，启动即验，不等到 worker 起引擎 =====
 echo "=== 前置自检（duplex） ==="
 "$PYTHON_BIN" - <<'PY'
@@ -547,17 +880,8 @@ print("✓ duplex_thinker 拓扑 + server patch")
 PY
 echo "=== 自检通过 ==="
 
-[[ -d "$PROJECT_ROOT" ]] || { echo "FATAL: 仓库不存在：$PROJECT_ROOT" >&2; exit 2; }
-# 数据、权重和缓存由框架按最终 Hydra 配置检查，避免误检查被 CLI 覆盖的默认路径。
-cd -- "$PROJECT_ROOT"
-mkdir -p -- "$HUANYU_RUN_DIR"
-exec > >(tee -a "$HUANYU_RUN_DIR/console.log") 2>&1
-printf '[duplex-train] model=%s data=%s val=%s\n' "$MODEL_PATH" "$B800" "$VAL_FILE"
 printf '[duplex-train] Q36_CKPT_DIR=%s (exported; forwarded to Ray runtime_env)\n' "$Q36_CKPT_DIR"
-printf '[duplex-train] actor=%sx%s reward=duplex_audio_reward ray=%s run=%s\n' "$NUM_NPUS" "$NNODES" "$RAY_ADDRESS" "$HUANYU_RUN_DIR"
-# 把直接影响「音频 span 数 / host 权重同步峰值」的实际取值写进日志；少一个 export 就能在这里看出来。
-printf '[duplex-train] B800 input transport=tq max_units=%s raw_logprobs=%s bypass_mode=%s\n' \
-    "$DUPLEX_MAX_UNITS" "${HUANYU_RAW_ROLLOUT_LOGPROBS:-1}" "${ROLLOUT_CORRECTION_BYPASS:-false}"
+printf '[duplex-train] actor=%sx%s ray=%s run=%s\n' "$NNODES" "$NUM_NPUS" "$RAY_ADDRESS" "$HUANYU_RUN_DIR"
 printf '[duplex-train] host-memory offload: actor_param=%s actor_optim=%s ref_param=%s offload_policy=%s bucket_mb=%s TE_PARALLEL_COMPILER=%s\n' \
     "$ACTOR_PARAM_OFFLOAD" "$ACTOR_OPTIMIZER_OFFLOAD" "${REF_PARAM_OFFLOAD:-true}" \
     "$ACTOR_OFFLOAD_POLICY" "${UPDATE_WEIGHTS_BUCKET_MB:-1024}" "${TE_PARALLEL_COMPILER:-1}"
@@ -579,7 +903,7 @@ printf '[duplex-train] cgroup memory: limit=%s current=%s events=%s\n' "$_cg_lim
 printf '[duplex-train] cgroup memory note: host MemTotal above can exceed the job cgroup limit; the actor SIGKILL at update_weights is judged by the cgroup limit shown here.\n'
 # 每 10s 采样 host/cgroup 与 RSS 前 5 进程，供下一次 update_weights 崩溃时还原内存曲线。
 # 监控进程以脚本 PID 为父进程，exec 后 PID 不变，python 退出时监控自行结束。
-if [[ "${HOST_MEM_MONITOR:-1}" == "1" ]]; then
+if [[ "$mode" != stream_forward && "${HOST_MEM_MONITOR:-1}" == "1" ]]; then
     (
         set +e
         while kill -0 "$$" 2>/dev/null; do

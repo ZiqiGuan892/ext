@@ -1,0 +1,75 @@
+"""Check the arguments passed to VeRL without starting Ray or loading a model."""
+
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ENTRY = ROOT / "verl_omni_ext/run_duplex_audio_train.sh"
+
+
+def dry_run(*args, **overrides):
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "HOME") if key in os.environ}
+    env.update(NNODES="1", PROJECT_ROOT="/train", HUANYU_RUN_DIR="/train/runs/test")
+    env.update(overrides)
+    return subprocess.run(
+        [shutil.which("bash"), ENTRY.as_posix(), "--dry-run", *args],
+        env=env, capture_output=True, text=True, encoding="utf-8",
+    )
+
+
+def config(*args, **env):
+    result = dry_run(*args, **env)
+    assert result.returncode == 0, result.stderr
+    argv = shlex.split(result.stdout)
+    assert argv[1:3] == ["-m", "verl_omni.trainer.main_omni"]
+    return dict(arg.split("=", 1) for arg in argv[3:])
+
+
+@pytest.mark.parametrize("mode,dataset,builder,scorer,trainer,precompute", [
+    ("b800", "Scheme01B800Dataset", "duplex_audio", "duplex_audio_reward", "duplex_audio_sync", "1"),
+    ("prefill", "Scheme01B800ContextDataset", "duplex_audio_prefill", "duplex_audio_reward", "duplex_audio_sync", "1"),
+    ("stream_forward", "DuplexNQNADataset", "default", "stream_reward", "omni_sync", "0"),
+])
+def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
+    cfg = config("--mode=" + mode, DUPLEX_REPLY_META_BUILDER="duplex_audio_prefill")
+    assert cfg["data.custom_cls.name"] == dataset
+    assert cfg["++actor_rollout_ref.rollout.duplex.reply_meta_builder"] == builder
+    assert cfg["reward.reward_manager.name"] == scorer
+    assert cfg["trainer.v1.trainer_mode"] == trainer
+    assert cfg["trainer.n_gpus_per_node"] == "16"
+    assert cfg["actor_rollout_ref.rollout.agent.num_workers"] == "4"
+    assert cfg["++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_USE_PRECOMPUTE"] == f'"{precompute}"'
+    if mode == "prefill":
+        assert cfg["data.train_files"].endswith("/train_prefill.jsonl']")
+        assert cfg["data.val_files"].endswith("/valid_prefill.jsonl']")
+        assert cfg["data.shuffle"] == "false"
+        assert cfg["actor_rollout_ref.rollout.calculate_log_probs"] == "true"
+    elif mode == "stream_forward":
+        assert cfg["data.train_files"].endswith("/duplex_aqa")
+        assert cfg["reward.reward_model.enable"] == "false"
+        assert cfg["data.train_batch_size"] == cfg["actor_rollout_ref.actor.ppo_mini_batch_size"] == "16"
+        assert cfg["++actor_rollout_ref.rollout.duplex.max_units"] == "128"
+    else:
+        assert cfg["data.train_files"].endswith("/smoke_train.jsonl']")
+        assert cfg == config()
+
+
+def test_llm_reward_pool_and_last_override():
+    cfg = config("--mode=stream_forward", "--ray-address=head:6379", "trainer.total_training_steps=75",
+                 "actor_rollout_ref.rollout.tensor_model_parallel_size=8", STREAMING_REWARD_SCORER="llm")
+    assert cfg["reward.reward_model.enable_resource_pool"] == "true"
+    assert cfg["reward.reward_model.nnodes"] == "1"
+    assert cfg["++ray_kwargs.ray_init.address"] == '"head:6379"'
+    assert cfg["trainer.total_training_steps"] == "75"
+    assert cfg["actor_rollout_ref.rollout.agent.num_workers"] == "2"
+
+
+def test_invalid_mode():
+    result = dry_run("--mode=typo")
+    assert result.returncode == 2 and "--mode=" in result.stderr

@@ -75,11 +75,11 @@ def main():
     manifest = args.manifest or Path(
         '/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/valid_prefill.jsonl'
     )
-    entry = project / 'verl_omni_ext/run_b800_context_prefill.sh'
+    entry = project / 'verl_omni_ext/run_duplex_audio_train.sh'
     if not entry.is_file():
-        entry = project / 'run_b800_context_prefill.sh'
+        entry = project / 'run_duplex_audio_train.sh'
     if not entry.is_file():
-        parser.error(f'Cannot find run_b800_context_prefill.sh under {project}')
+        parser.error(f'Cannot find run_duplex_audio_train.sh under {project}')
     runs = project / 'runs'
     runs.mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix='b800_prefill_onset_val_', dir=runs))
@@ -94,7 +94,7 @@ def main():
                ROLLOUT_MAX_NUM_SEQS='1024', DUPLEX_MAX_SESSIONS='1024',
                VAL_BEFORE_TRAIN='true', TOTAL_TRAINING_STEPS='1', RESUME_MODE='disable',
                TEST_FREQ='-1', SAVE_FREQ='-1')
-    subprocess.run(['bash', str(entry), 'trainer.val_only=true', 'trainer.resume_from_path=null'],
+    subprocess.run(['bash', str(entry), '--mode=prefill', 'trainer.val_only=true', 'trainer.resume_from_path=null'],
                    cwd=project, env=env, check=True)
     result = run / 'validation_dump/0.jsonl'
     seen = set()

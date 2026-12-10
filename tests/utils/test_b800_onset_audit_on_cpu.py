@@ -106,7 +106,7 @@ def test_replay_entry_runs_only_validation(modules, tmp_path, monkeypatch, capsy
     _, _, replay = modules
     project = tmp_path / 'project'
     project.mkdir()
-    entry = project / 'run_b800_context_prefill.sh'
+    entry = project / 'run_duplex_audio_train.sh'
     entry.touch()
     gt = dict(source={'uid': 'parent'}, opportunities=[{'event_id': 'x'}], evaluation={'stratum': 'ask'})
     manifest, previous = tmp_path / 'valid_prefill.jsonl', tmp_path / '0.jsonl'
@@ -116,7 +116,7 @@ def test_replay_entry_runs_only_validation(modules, tmp_path, monkeypatch, capsy
     monkeypatch.setattr(sys, 'argv', ['replay', str(previous), '--manifest', str(manifest)])
 
     def validate(cmd, cwd, env, check):
-        assert cwd == project and check and cmd[:2] == ['bash', str(entry)]
+        assert cwd == project and check and cmd[:3] == ['bash', str(entry), '--mode=prefill']
         assert 'trainer.val_only=true' in cmd and env['VAL_BEFORE_TRAIN'] == 'true'
         assert list(replay.rows(Path(env['SCHEME01_VAL_FILE'])))[0]['gt'] == gt
         dump = Path(env['HUANYU_RUN_DIR']) / 'validation_dump'
