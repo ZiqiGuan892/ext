@@ -5,7 +5,7 @@ from pathlib import Path
 
 from torch.utils.data import DataLoader, Dataset
 
-from .checklist_schema import SCHEMA, VIEW_SCHEMA, VIEWS, checklist_prefill, select_view_units
+from .checklist_schema import RAW_VIEW_SCHEMA, SCHEMA, VIEW_SCHEMA, VIEWS, build_timeline, checklist_prefill, select_view_units
 
 
 def _prefill_view(row, message, units):
@@ -45,7 +45,9 @@ def _prefill_view(row, message, units):
 
 
 class ChecklistOmniDataset(Dataset):
-    """Load one stored modality view per row or expand an older recording manifest.
+    """Build units and the prior/live split from one raw modality view on access.
+
+    Older manifests with precomputed timelines use their stored clock.
 
     With view="all" all stored views are returned in file order. Units retain original
     timestamps even when the selected streams have no observations. `units` is the
@@ -55,11 +57,13 @@ class ChecklistOmniDataset(Dataset):
     and `target` remain on the recording clock; live units also expose a local clock.
     """
 
-    def __init__(self, path, *, view="all", decode_media=False, media_root=None):
+    def __init__(self, path, *, view="all", decode_media=False, media_root=None, unit_ms=960, availability=None):
         if view != "all" and view not in VIEWS:
             raise ValueError(f"unknown view {view!r}; choose 'all' or one of {tuple(VIEWS)}")
         self.path = Path(path).resolve()
         self.media_root = self.path.parent if media_root is None else Path(media_root).resolve()
+        self.unit_ms = unit_ms
+        self.availability = availability or {}
         self.decode_media = decode_media
         self.entries = []
         with self.path.open("rb") as stream:
@@ -70,9 +74,10 @@ class ChecklistOmniDataset(Dataset):
                     messages = row.get("messages")
                     timeline = messages[-1] if isinstance(messages, list) and messages else {}
                     schema = timeline.get("schema")
-                    if timeline.get("from") != "omni_units" or schema not in (SCHEMA, VIEW_SCHEMA):
+                    raw = row.get("schema") == RAW_VIEW_SCHEMA
+                    if not raw and (timeline.get("from") != "omni_units" or schema not in (SCHEMA, VIEW_SCHEMA)):
                         raise ValueError(f"{self.path}, row {number}: expected a converted checklist")
-                    if schema == VIEW_SCHEMA:
+                    if raw or schema == VIEW_SCHEMA:
                         stored_view = row.get("view")
                         if stored_view not in VIEWS:
                             raise ValueError(f"{self.path}, row {number}: invalid stored view {stored_view!r}")
@@ -90,7 +95,12 @@ class ChecklistOmniDataset(Dataset):
         with self.path.open("rb") as stream:
             stream.seek(offset)
             row = json.loads(stream.readline())
-        message = row["messages"][-1]
+        if row.get("schema") == RAW_VIEW_SCHEMA:
+            message = build_timeline(
+                row, view=view, unit_ms=self.unit_ms, availability=self.availability.get(row["hashid"]),
+            )
+        else:
+            message = row["messages"][-1]
         if message["schema"] == VIEW_SCHEMA:
             units = message["units"]
         else:

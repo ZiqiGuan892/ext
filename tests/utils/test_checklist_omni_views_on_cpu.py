@@ -164,8 +164,8 @@ def test_prefill_at_lookahead_boundary(convert, onset_ms, offset_ms, prefix):
     assert len(p["prior_reply_units"]) * 960 == offset_ms
 
 
-def test_upgrade_existing_manifest_preserves_clock_and_all_view_masks(convert, tmp_path):
-    from tools.convert_checklist_views import convert_files
+def test_legacy_grouped_dataset_recovers_missing_prefill(convert, tmp_path):
+    from data.checklist_dataset import ChecklistOmniDataset
 
     row = source_row()
     # The second character finishes 0.2 ms past the 19 s live boundary.
@@ -177,10 +177,12 @@ def test_upgrade_existing_manifest_preserves_clock_and_all_view_masks(convert, t
     assert raw["messages"][-1]["context_prefill"]["prior_turn_spans"][-1]["text"] == "甲"
     old = copy.deepcopy(raw)
     del old["messages"][-1]["context_prefill"]
-    src, dst = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+    src = tmp_path / "old.jsonl"
     write_rows(src, [old])
-    convert_files([src], dst)
-    assert json.loads(dst.read_bytes()) == raw
+    sample = ChecklistOmniDataset(src, view="audio")[0]
+    expected = raw["messages"][-1]["context_prefill"]["prior_reply_units"]
+    assert [u["out_text"] for u in sample["context_prefill"]["prior_units"]] == [u["out_text"] for u in expected]
+    assert sample["units"][0]["audio"][0]["start_ms"] == 100
 
 
 def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
@@ -226,11 +228,14 @@ def test_convert_pilots_via_cli(tmp_path, monkeypatch):
     result = subprocess.run(command, cwd=tmp_path, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     if published.is_file():
-        assert destination.read_bytes().splitlines() == published.read_bytes().splitlines()
+        assert destination.read_bytes().splitlines() == (EXT / "checklist_views_210.jsonl").read_bytes().splitlines()
     rows = [json.loads(line) for line in destination.read_bytes().splitlines()]
-    assert len({r["hashid"] for r in rows}) == len(rows) == 30
+    assert len({r["sample_id"] for r in rows}) == len(rows) == 210
+    from data.checklist_schema import convert_row
     for row in rows:
-        timeline = row["messages"][-1]
+        if row["view"] != "video_audio_text":
+            continue
+        timeline = convert_row(row)["messages"][-1]
         units = timeline["units"]
         p = timeline["context_prefill"]
         assert len(p["prior_reply_units"]) * 960 == p["episode_offset_ms"]
@@ -246,7 +251,7 @@ def test_convert_pilots_via_cli(tmp_path, monkeypatch):
             for t in u["inputs"].get("text", []):
                 key = (t["message_index"], t["segment_index"])
                 by_segment.setdefault(key, []).append((u["index"], t["speaker"], t["text"]))
-        for mi, msg in enumerate(row["messages"][:-1]):
+        for mi, msg in enumerate(row["messages"]):
             if msg["from"] != "user":
                 continue
             for si, segment in enumerate(msg["segments"]):
@@ -311,7 +316,7 @@ def test_materialized_release_matches_all_online_views(tmp_path, monkeypatch):
     source = EXT / "checklist_views_30.jsonl"
     release = EXT / "checklist_views_210.jsonl"
     rebuilt = tmp_path / "offline.jsonl"
-    convert_files([source], rebuilt, per_view=True)
+    assert convert_files([source], rebuilt) == (30, 210)
     assert rebuilt.read_bytes().splitlines() == release.read_bytes().splitlines()
 
     old = ChecklistOmniDataset(source)
@@ -321,9 +326,26 @@ def test_materialized_release_matches_all_online_views(tmp_path, monkeypatch):
     samples = [s for batch in make_checklist_dataloader(offline, batch_size=16) for s in batch]
     assert len(rows) == len(samples) == len({row["sample_id"] for row in rows}) == 210
     for index, (row, sample) in enumerate(zip(rows, samples, strict=True)):
-        assert sample == old[index]
+        reference = old[index]
+        modalities = set(row["view"].split("_"))
+        disallowed = set()
+        if "audio" not in modalities:
+            disallowed.update(("audio", "audios", "asst_audios"))
+        if "video" not in modalities:
+            disallowed.update(("video", "videos"))
+        if "text" not in modalities:
+            disallowed.update(("text", "chars"))
+            for unit in reference["context_prefill"]["prior_units"]:
+                unit["out_text"] = ""
+        assert sample == reference
         assert (row["sample_id"], row["view"]) == (sample["sample_id"], sample["view"])
-        assert row["messages"][-1]["units"] == sample["units"]
+        assert disallowed.isdisjoint(row)
+        assert all(msg["from"] in ("sys", "user", "asst") for msg in row["messages"])
+        assert not ({"units", "context_prefill", "prior_units", "live_units"} & row.keys())
+        for msg in row["messages"]:
+            assert disallowed.isdisjoint(msg)
+            for segment in msg.get("segments", ()):
+                assert disallowed.isdisjoint(segment)
         assert all(set(u) - CLOCK_KEYS <= set(sample["view"].split("_")) for u in sample["units"])
     for view in ALL_VIEWS:
         selected = ChecklistOmniDataset(release, view=view)

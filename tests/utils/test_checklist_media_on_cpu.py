@@ -44,8 +44,13 @@ def test_decode_masked_checklist_media(tmp_path, monkeypatch, per_view):
     assert probed["units"][0]["inputs"]["video"][0]["start_ms"] == 400
     raw.write_text(json.dumps(row), encoding="utf-8")
     availability = {"demo": {"audio": [[500, 1100], [1350, 1600]], "video": [[500, 1240], [1500, 1950]]}}
-    convert_files([raw], converted, media_root=tmp_path, availability=availability, unit_ms=600, per_view=per_view)
-    ds = ChecklistOmniDataset(converted, view="video_audio", decode_media=True, media_root=tmp_path)
+    if per_view:
+        convert_files([raw], converted)
+    else:
+        grouped = convert_row(row, media_root=tmp_path, availability=availability["demo"], unit_ms=600)
+        converted.write_text(json.dumps(grouped), encoding="utf-8")
+    ds = ChecklistOmniDataset(converted, view="video_audio", decode_media=True, media_root=tmp_path,
+                              availability=availability, unit_ms=600)
     units = next(iter(make_checklist_dataloader(ds)))[0]["units"]
     assert [(u["start_ms"], u["end_ms"]) for u in units] == [(0, 600), (600, 1200), (1200, 1800), (1800, 2300)]
     assert [u["video"][0]["timestamp_ms"] if "video" in u else None for u in units] == [None, 800, 1600, 1900]
@@ -59,5 +64,6 @@ def test_decode_masked_checklist_media(tmp_path, monkeypatch, per_view):
         np.testing.assert_array_equal(piece["pcm"], pcm[begin:end].astype(np.float32) / 32768)
 
     (tmp_path / "track.mp4").unlink()
-    audio_view = ChecklistOmniDataset(converted, view="audio_text", decode_media=True, media_root=tmp_path)
+    audio_view = ChecklistOmniDataset(converted, view="audio_text", decode_media=True, media_root=tmp_path,
+                              availability=availability, unit_ms=600)
     assert all("video" not in u for u in audio_view[0]["units"])

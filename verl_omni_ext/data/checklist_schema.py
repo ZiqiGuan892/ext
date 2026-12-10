@@ -10,6 +10,7 @@ else:  # Standalone checklist conversion with the ext directory on sys.path.
 
 SCHEMA = "checklist_omni_views_v1"
 VIEW_SCHEMA = "checklist_omni_view_v1"
+RAW_VIEW_SCHEMA = "checklist_raw_view_v1"
 VIEWS = {
     "text": ("text",),
     "audio": ("audio",),
@@ -48,7 +49,7 @@ def _intervals(raw):
     return merged
 
 
-def _annotations(row):
+def _annotations(row, with_text):
     messages = row["messages"]
     if not isinstance(messages, list):
         raise ValueError("expected a checklist messages list")
@@ -67,7 +68,7 @@ def _annotations(row):
             if end <= start:
                 raise ValueError(f"invalid {role} segment [{start}, {end}) ms")
             horizon = max(horizon, end)
-            if role == "user":
+            if role == "user" and with_text:
                 speaker, text = segment["speaker"], segment["text"]
                 if speaker not in ("user", "peer") or not isinstance(text, str):
                     raise ValueError("expected a user-side transcript with speaker=user or peer")
@@ -108,9 +109,11 @@ def _add_unit_text(units, events, unit_ms, available):
             unit["inputs"]["text"].sort(key=lambda part: part["start_ms"])
 
 
-def _media_tracks(row, media_root):
+def _media_tracks(row, media_root, modalities):
     tracks = {}
     for modality, field in (("audio", "audios"), ("video", "videos")):
+        if modality not in modalities:
+            continue
         paths = row[field]
         if not isinstance(paths, list) or len(paths) > 1:
             raise ValueError(f"{field} must contain at most one original-clock track; got {paths!r}")
@@ -159,7 +162,7 @@ def _prior_reply(segment, offset_ms):
     return None
 
 
-def checklist_prefill(row, unit_ms):
+def checklist_prefill(row, unit_ms, *, with_text=True):
     """Project the checklist target onto B800's original-clock live window."""
     target_ms = _ms(row["cut"]["t"])
     utterance_ms = target_ms
@@ -186,7 +189,7 @@ def checklist_prefill(row, unit_ms):
         if role == "user":
             spans.append(dict(role="user", speaker=segment["speaker"], start_time=start / 1000,
                               end_time=min(end, offset_ms) / 1000))
-        else:
+        elif with_text:
             reply = _prior_reply(segment, offset_ms)
             if reply is not None:
                 spans.append(reply)
@@ -199,8 +202,8 @@ def checklist_prefill(row, unit_ms):
                 prior_reply_units=[{"out_text": u["asst"]} for u in history])
 
 
-def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
-    """Append a derived message. All times refer to the source recording; gaps consume time.
+def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view=None):
+    """Build a timeline on the source recording clock; gaps consume time.
 
     availability optionally maps modalities to lists of half-open intervals in ms.
     Explicit [] disables a track everywhere. Without media_root, media ranges without
@@ -216,10 +219,11 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
     if not isinstance(availability, dict) or set(availability) - {"text", "audio", "video"}:
         raise ValueError("availability keys must be text, audio, or video")
     ranges = {key: _intervals(value) for key, value in availability.items()}
-    horizon, events = _annotations(row)
-    tracks = _media_tracks(row, media_root)
+    modalities = VIEWS[view] if view is not None else VIEWS["video_audio_text"]
+    horizon, events = _annotations(row, "text" in modalities)
+    tracks = _media_tracks(row, media_root, modalities)
     for key in ("audio", "video"):
-        if key not in tracks and ranges.get(key):
+        if key in modalities and key not in tracks and ranges.get(key):
             raise ValueError(f"{key} availability specified without a {key} path")
     for modality, (_, bounds) in tracks.items():
         if bounds is not None:
@@ -252,16 +256,27 @@ def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
 
     _add_unit_text(units, events, unit_ms, ranges.get("text"))
 
-    for unit in units:
-        unit["views"] = {
-            name: [modality for modality in allowed if modality in unit["inputs"]]
-            for name, allowed in VIEWS.items()
-        }
-    derived = dict(
-        schema=SCHEMA, unit_ms=unit_ms, end_ms=horizon, media_coverage_source=coverage_source,
-        text_alignment="weighted_char_onset", context_prefill=checklist_prefill(row, unit_ms), units=units
+    if view is None:
+        for unit in units:
+            unit["views"] = {
+                name: [m for m in allowed if m in unit["inputs"]]
+                for name, allowed in VIEWS.items()
+            }
+    else:
+        for unit in units:
+            inputs = unit.pop("inputs")
+            unit.update((m, inputs[m]) for m in modalities if m in inputs)
+    return dict(
+        schema=SCHEMA if view is None else VIEW_SCHEMA, unit_ms=unit_ms, end_ms=horizon,
+        media_coverage_source=coverage_source, text_alignment="weighted_char_onset",
+        context_prefill=checklist_prefill(row, unit_ms, with_text="text" in modalities), units=units,
     )
-    return {**row, "messages": [*row["messages"], {"from": "omni_units", **derived}]}
+
+
+def convert_row(row, *, unit_ms=960, media_root=None, availability=None):
+    """Build the grouped recording manifest used by earlier checklist consumers."""
+    timeline = build_timeline(row, unit_ms=unit_ms, media_root=media_root, availability=availability)
+    return {**row, "messages": [*row["messages"], {"from": "omni_units", **timeline}]}
 
 
 def select_view_units(message, view):
@@ -295,24 +310,26 @@ def select_view_units(message, view):
 
 
 def iter_view_rows(row):
-    """Write the model-facing observation timeline for one modality combination per row."""
-    timeline = row["messages"][-1]
-    prompts = [msg for msg in row["messages"][:-1] if msg["from"] == "sys"]
-    for view in VIEWS:
-        message = {
-            **timeline,
-            "schema": VIEW_SCHEMA,
-            "media_coverage_source": {
-                key: value for key, value in timeline["media_coverage_source"].items() if key in VIEWS[view]
-            },
-            "units": select_view_units(timeline, view),
-        }
-        yield {
-            "hashid": row["hashid"],
-            "sample_id": f"{row['hashid']}:{view}",
-            "view": view,
-            "batch": row["batch"],
-            "cut": row["cut"],
-            "checklist": row["checklist"],
-            "messages": [*prompts, message],
-        }
+    """Project source messages into seven raw views without interpreting their clock."""
+    if "view" in row:
+        raise ValueError("input already contains a modality view; supply the source recording")
+    messages = row["messages"]
+    if messages and messages[-1].get("from") == "omni_units":
+        timeline = messages[-1]
+        if timeline.get("schema") != SCHEMA:
+            raise ValueError("this manifest does not contain original checklist messages")
+        messages = messages[:-1]
+    fields = {"audio": {"audio", "audios", "asst_audios"}, "video": {"video", "videos"}, "text": {"text", "chars"}}
+    for view, allowed in VIEWS.items():
+        omitted = set().union(*(keys for modality, keys in fields.items() if modality not in allowed))
+        record = {k: v for k, v in row.items() if k not in omitted and k != "messages"}
+        projected = []
+        for msg in messages:
+            item = {k: v for k, v in msg.items() if k not in omitted}
+            if "segments" in msg:
+                item["segments"] = [
+                    {k: v for k, v in segment.items() if k not in omitted} for segment in msg["segments"]
+                ]
+            projected.append(item)
+        yield {**record, "schema": RAW_VIEW_SCHEMA, "sample_id": f"{row['hashid']}:{view}",
+               "view": view, "messages": projected}
