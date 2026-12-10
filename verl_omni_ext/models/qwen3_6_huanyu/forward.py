@@ -301,29 +301,54 @@ def install_huanyu_forward(module, *, start_token_id, end_token_id, placeholder_
             if (any(kwargs.get(key) is not None and kwargs[key].numel() for key in ("image_grid_thw", "video_grid_thw"))
                     and kwargs.get("position_ids") is None):
                 raise ValueError("Huanyu cached images/videos require processor-generated multimodal position_ids")
-            if 3 in modes:
-                if any(mode != 3 for mode in modes):
-                    raise ValueError("context-prefill and legacy rows mixed within actor microbatch")
-                from .context_inputs import actor_samples
-                samples, prefills, ids = actor_samples(ids, context_data, embedding.weight.shape[-1],
-                                                       kwargs.get("attention_mask"))
-                # VeRL retains the sampled IDs outside this forward for its rolled labels.
-                if args:
-                    args = (ids, *args[1:])
-                else:
-                    kwargs["input_ids"] = ids
-            else:
-                prefills = None
-                samples = _cached_samples(
-                    ids, _feature_chunks(cached_audio), _feature_chunks(cached_vision),
+            # VeRL concatenates each media key over just the rows that supply it.
+            # Keep the row indices when unpacking each format, then run HF once.
+            context_rows = [i for i, mode in enumerate(modes) if mode == 3]
+            cached_rows = [i for i, mode in enumerate(modes) if mode != 3]
+            mixed = bool(context_rows and cached_rows)
+            if mixed and 1 in modes:
+                raise ValueError("context prefill can only be mixed with B800 audio-row replay")
+            samples = [None] * len(modes)
+            prefills = None
+            if cached_rows:
+                cached_samples = _cached_samples(
+                    ids[cached_rows] if mixed else ids, _feature_chunks(cached_audio), _feature_chunks(cached_vision),
                     _lengths(lengths), _lengths(chunk_counts), _lengths(image_counts),
                     kwargs.get("image_grid_thw"), marker_ids, image_token_id, spatial_merge_size,
                     embedding.weight.shape[-1],
                     video_chunks=_feature_chunks(cached_video),
-                    video_counts=_lengths(video_counts) if video_counts is not None else [0] * len(ids),
+                    video_counts=_lengths(video_counts) if video_counts is not None else [0] * len(cached_rows),
                     video_grids=kwargs.get("video_grid_thw"), video_token_id=video_token_id,
-                    native_placeholders=[next(native_ids) if mode == 2 else None for mode in modes],
+                    native_placeholders=[next(native_ids) if modes[i] == 2 else None for i in cached_rows],
                 )
+                for i, sample in zip(cached_rows, cached_samples, strict=True):
+                    samples[i] = sample
+            if context_rows:
+                from .context_inputs import actor_samples
+
+                context_ids = ids[context_rows] if mixed else ids
+                mask = kwargs.get("attention_mask")
+                if mixed and isinstance(mask, torch.Tensor) and mask.shape == ids.shape:
+                    mask = mask[context_rows]
+                context_samples, schedules, actual_ids = actor_samples(
+                    context_ids, context_data, embedding.weight.shape[-1], mask,
+                )
+                per_row = [None] * len(modes)
+                for i, sample, schedule in zip(context_rows, context_samples, schedules, strict=True):
+                    samples[i] = sample
+                    per_row[i] = schedule
+                prefills = tuple(per_row)
+                # Re-feed IDs only change the model input. PPO retains the original labels.
+                if actual_ids is not context_ids:
+                    if mixed:
+                        ids = ids.clone()
+                        ids[context_rows] = actual_ids
+                    else:
+                        ids = actual_ids
+                    if args:
+                        args = (ids, *args[1:])
+                    else:
+                        kwargs["input_ids"] = ids
             active = {"owner": self, "ids": ids, "samples": samples, "calls": 0}
             if prefills is not None:
                 active["scheduled_prefills"] = prefills

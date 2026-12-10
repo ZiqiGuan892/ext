@@ -203,10 +203,12 @@ def install_actor(module, token_ids=None):
         active = _ACTIVE_AUDIO.get()
         if active is None or active['owner'] is not module:
             return
-        spans = active.get('scheduled_prefills')
-        if spans is None:
+        spans = active.get('scheduled_prefills', (None,) * len(active['ids']))
+        if None in spans:
+            # Plain B800 rows use their token framing, context rows keep the worker schedule.
             rows = active['ids'].detach().cpu().tolist()
-            spans = tuple(derive_segments(row, *token_ids) for row in rows)
+            spans = tuple(derive_segments(row, *token_ids) if span is None else span
+                          for row, span in zip(rows, spans, strict=True))
         if not any(spans):
             return
         if not all(spans):

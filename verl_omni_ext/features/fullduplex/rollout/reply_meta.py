@@ -270,6 +270,7 @@ def _project_prior_turns(raw_turns: Any) -> list[dict[str, Any]]:
     return out
 
 
+@register_reply_meta_builder("duplex_audio_prefill")  # Compatibility name for existing jobs.
 @register_reply_meta_builder("duplex_audio")
 def build_duplex_audio_reply_meta(
     timeline,
@@ -280,7 +281,6 @@ def build_duplex_audio_reply_meta(
     *,
     duplex_meta=None,
     request_meta=None,
-    _context_appends=None,
 ):
     """把连续流 timeline 拼装成官方 duplex_audio_reward 的 reply_meta[0]。
 
@@ -299,10 +299,21 @@ def build_duplex_audio_reply_meta(
     turn_eos_id = int(tokens.get("turn_eos_token_id", _DUPLEX_AUDIO_TURN_EOS) or _DUPLEX_AUDIO_TURN_EOS)
 
     meta = duplex_meta if isinstance(duplex_meta, dict) else {}
-    b800 = meta.get("scheme01_input_schema") == "huanyu_scheme01_input_v1" or _context_appends is not None
+    req = request_meta if isinstance(request_meta, dict) else {}
+    appends = None
+    if meta.get("scheme01_context_prefill") is True:
+        if unit_seconds != 0.96:
+            raise ValueError("prefill b02 requires the native 960 ms clock")
+        if req.get("sampling_enabled") is not True:
+            raise ValueError("prefill b02 requires sampled rollout actions in both training and validation")
+        if any(req.get(key) is None for key in ("sample_id", "member", "group_size", "policy_version")):
+            raise ValueError("missing actual b02 rollout identity")
+        appends = req.get("context_appends")
+        if not appends:
+            raise ValueError("missing live prefill worker observations")
+    b800 = meta.get("scheme01_input_schema") == "huanyu_scheme01_input_v1" or appends is not None
     if b800:
         from ..scheme01_audio import decision_kind as scheme01_kind
-    req = request_meta if isinstance(request_meta, dict) else {}
     source = meta.get("scheme01_source") or {}
     opportunities = source.get("opportunities") or []
     if not opportunities:
@@ -353,7 +364,7 @@ def build_duplex_audio_reply_meta(
         # 唯一真源）；无 out_text 时用 tokenizer 解码。剥离双工控制 token 文本。
         text = ""
         raw_text = _row_field(row, "out_text")
-        if _context_appends is not None and tokenizer is not None:
+        if appends is not None and tokenizer is not None:
             # Only actual model text can serve as judge evidence. In particular,
             # some checkpoint tokenizers leave duplex controls visible in decode.
             controls = {value for key, value in tokens.items() if key.endswith("_token_id") and type(value) is int}
@@ -364,7 +375,7 @@ def build_duplex_audio_reply_meta(
             text = _re.sub(r"<\|[^|>]*\|>|</?unit>", "", raw_text).strip()
         elif tokenizer is not None and token_ids:
             text = tokenizer.decode(token_ids, skip_special_tokens=True).strip()
-        elif _context_appends is not None and row["decision"] != "listen" and raw_text is None:
+        elif appends is not None and row["decision"] != "listen" and raw_text is None:
             raise ValueError(f"prefill b02 cannot score unit {unit} without decoded speech")
         decisions.append(
             {
@@ -476,8 +487,8 @@ def build_duplex_audio_reply_meta(
         },
     }
 
-    if _context_appends is not None:
-        return [_prefill_receipt(envelope, _context_appends, source, unit_ms)]
+    if appends is not None:
+        return [_prefill_receipt(envelope, appends, source, unit_ms)]
 
     # ---- events：与 decisions 逐条镜像 + audit 13 键（与官方 mock 逐键一致）----
     events = [
@@ -595,19 +606,5 @@ def _prefill_receipt(envelope, appends, source, unit_ms):
                 scheme01=envelope, events=events, actions=actions)
 
 
-@register_reply_meta_builder("duplex_audio_prefill")
-def build_duplex_audio_prefill_reply_meta(timeline, tokenizer, decision_token_ids, unit_seconds, qa=None, *,
-                                         duplex_meta=None, request_meta=None):
-    """Score actual generated live decisions. The teacher-provided context has no reward actions."""
-    if not (duplex_meta or {}).get("scheme01_context_prefill") or unit_seconds != 0.96:
-        raise ValueError("prefill b02 requires a context dataset and the native 960 ms clock")
-    req = request_meta or {}
-    if req.get("sampling_enabled") is not True:
-        raise ValueError("prefill b02 requires sampled rollout actions in both training and validation")
-    if any(req.get(key) is None for key in ("sample_id", "member", "group_size", "policy_version")):
-        raise ValueError("missing actual b02 rollout identity")
-    appends = req["context_appends"]
-    if not appends:
-        raise ValueError("missing live prefill worker observations")
-    return build_duplex_audio_reply_meta(timeline, tokenizer, decision_token_ids, unit_seconds, qa,
-                                         duplex_meta=duplex_meta, request_meta=req, _context_appends=appends)
+# Older integrations import the builder directly, in addition to using its registry name.
+build_duplex_audio_prefill_reply_meta = build_duplex_audio_reply_meta

@@ -157,29 +157,44 @@ def test_installed_actor_forward_injects_the_scheduled_tensor_and_preserves_grad
     assert model.embedding.weight.grad[80].sum() > 0
 
 
-def test_native_refeeds_keep_policy_labels_through_tq_and_actor(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_native_refeeds_keep_policy_labels_through_tq_and_actor(monkeypatch, mixed):
     pkg = types.ModuleType("_context_refeed_test")
     pkg.__path__ = [str(ROOT / "models/qwen3_6_huanyu")]
     monkeypatch.setitem(sys.modules, pkg.__name__, pkg)
     forward = importlib.import_module(pkg.__name__ + ".forward")
+
+    class Language(torch.nn.Module):
+        layers = ()
+
+        def forward(self, x, huanyu_gdn_segments):
+            self.schedules = huanyu_gdn_segments
+            return x.cumsum(dim=1)
 
     class Actor(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.embedding = torch.nn.Embedding(100, 3)
             self.head = torch.nn.Linear(3, 100)
+            self.model = torch.nn.Module()
+            self.model.language_model = Language()
 
         def get_input_embeddings(self):
             return self.embedding
 
         def forward(self, input_ids, attention_mask):
             self.seen = input_ids.clone()
-            return self.head((self.embedding(input_ids) * attention_mask[..., None]).cumsum(dim=1))
+            return self.head(self.model.language_model(self.embedding(input_ids) * attention_mask[..., None]))
 
     model = Actor()
     forward.install_huanyu_forward(model, start_token_id=12, end_token_id=18, placeholder_token_id=29,
                                    encode_audio=lambda *args: pytest.fail("online encoder used"),
                                    use_precompute=True, image_token_id=50)
+    monkeypatch.setenv("HUANYU_GDN_STREAM_REFERENCE", "1")
+    gdn = importlib.import_module(pkg.__name__ + ".qwen_precision.streaming_gdn_precision")
+    tp = importlib.import_module(pkg.__name__ + ".qwen_precision.rollout_tp")
+    with tp.rollout_tp_scope(1):
+        gdn.install_actor(model, token_ids=(11, 13, 12, 18))
     audio = torch.arange(15, dtype=torch.bfloat16).reshape(5, 3) / 8
     batch, attention, packed, native, target_masks = [], [], [], [], []
     # One full decision re-injected in two scheduler slices, and one deferred
@@ -208,17 +223,37 @@ def test_native_refeeds_keep_policy_labels_through_tq_and_actor(monkeypatch):
                   duplex_context_refeeds=result.context_refeeds)
         bundle = dict(request_key="r", shape=[5, 3], bf16=audio.view(torch.uint16).numpy().tobytes())
         packed.append(binding.processor_inputs(torch.tensor(batch[-1]), bundle, kw, 3))
+    if mixed:
+        plain_ids = [0, 10, 11, 12] + [28] * 12 + [18, 60, 0]
+        plain_audio = torch.arange(36, dtype=torch.bfloat16).reshape(1, 12, 3)
+        processor_module = importlib.import_module(pkg.__name__ + ".processor")
+        proc = object.__new__(processor_module.HuanyuProcessor)
+        proc.audio_start_token_id, proc.audio_end_token_id = 12, 18
+        proc.config = {"text_config": {"hidden_size": 3}}
+        payload = dict(request_key="plain", shape=[1, 12, 3], bf16=plain_audio.view(torch.uint16).numpy().tobytes())
+        kw = dict(duplex_waveform_sha256="plain", scheme01_audio_spans=[(3, 15)], scheme01_audio_placeholder_id=28)
+        packed.insert(1, proc.build_multi_modal_inputs(torch.tensor(plain_ids), {"scheme01_audio_bundle": payload}, kw))
+        batch.insert(1, plain_ids)
+        native.insert(1, plain_ids)
+        attention.insert(1, [False] + [True] * 17 + [False])
+        target_masks.insert(1, [0] * 17 + [1, 0])
     inputs = torch.tensor(batch)
     attn = torch.tensor(attention)
-    fields = {k: torch.cat([row[k] for row in packed]) for k in packed[0]}
+    fields = {k: torch.cat([row[k] for row in packed if k in row]) for k in set().union(*packed)}
     actual_logits = model(input_ids=inputs, attention_mask=attn, **fields)
     torch.testing.assert_close(model.seen, torch.tensor(native))
     torch.testing.assert_close(inputs, torch.tensor(batch))
+    if mixed:
+        assert model.model.language_model.schedules[1] == ((0, 17),)
+    assert len(model.model.language_model.schedules[0]) > 1
     # Compare logprobs and gradients to a direct teacher-forced execution with
     # the actual Stage 0 inputs and the independently recorded sampled targets.
     expected_emb = model.embedding.weight[torch.tensor(native)].clone()
     for i, row in enumerate(native):
-        expected_emb[i, torch.tensor(row) == 29] = audio.float()
+        if mixed and i == 1:
+            expected_emb[i, torch.tensor(row) == 28] = plain_audio[0].float()
+        else:
+            expected_emb[i, torch.tensor(row) == 29] = audio.float()
     expected_logits = model.head((expected_emb * attn[..., None]).cumsum(dim=1))
     positions = torch.tensor(target_masks, dtype=torch.bool)[:, 1:]
     labels = inputs[:, 1:, None]

@@ -67,11 +67,12 @@ _dry_run=0
 _train_args=()
 for _arg in "$@"; do
     case "$_arg" in
-        --mode=b800) mode=b800; b800_builder=duplex_audio ;;
-        --mode=prefill|--mode=stream_forward) mode="${_arg#*=}" ;;
+        --mode=b800|--mode=prefill) mode="${_arg#*=}"; b800_builder=duplex_audio ;;
+        --mode=stream_forward) mode=stream_forward ;;
         --mode|--mode=*) echo 'Usage: --mode=b800|prefill|stream_forward' >&2; exit 2 ;;
         -h|--help)
             echo 'Usage: bash run_duplex_audio_train.sh [--mode=b800|prefill|stream_forward] [--ray-address=auto|HOST:PORT] [--dry-run] [Hydra key=value ...]'
+            echo 'B800 and prefill presets use the same Dataset. Each row with case.prior_turn_spans uses context prefill.'
             echo 'Default: b800. Preview a B800 manifest with --preview-b800 [train.jsonl].'
             exit 0 ;;
         --dry-run) _dry_run=1 ;;
@@ -187,9 +188,6 @@ else
         train_file="${SCHEME01_TRAIN_FILE:-$data_dir/train_prefill.jsonl}"
         val_file="${SCHEME01_VAL_FILE:-$data_dir/valid_prefill.jsonl}"
         SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/workspace_lyj_guiyang/0328/VeRL_omni_actor_sft_model_20261109/artifacts/mtp128-b02-20261115/http/client-cloud.json}"
-        dataset_module=verl_omni_ext.plugins.scheme01.b800_context_dataset
-        dataset_class=Scheme01B800ContextDataset
-        reply_builder=duplex_audio_prefill
         Q36_CKPT_DIR=$MODEL_PATH
         PYTHON_BIN="${PYTHON:-python3}"
         NNODES="${NNODES:-1}"
@@ -207,11 +205,11 @@ else
         train_file="${SCHEME01_TRAIN_FILE:-/opt/huawei/dataset/ccb_data/data/omni/smoke_train.jsonl}"
         val_file="${SCHEME01_VAL_FILE:-$train_file}"
         SCHEME01_SCORE_HTTP_CONFIG="${SCHEME01_SCORE_HTTP_CONFIG:-/opt/huawei/dataset/hfy_guiyang/code/config/client-cloud.json}"
-        dataset_module=verl_omni_ext.plugins.scheme01.b800_dataset
-        dataset_class=Scheme01B800Dataset
-        reply_builder=$b800_builder
         NNODES="${NNODES:-2}"
     fi
+    dataset_module=verl_omni_ext.plugins.scheme01.b800_dataset
+    dataset_class=Scheme01B800Dataset
+    reply_builder=$b800_builder
     train_files="['$train_file']"
     val_files="['$val_file']"
     trainer_mode=duplex_audio_sync
@@ -725,7 +723,8 @@ else
         "++actor_rollout_ref.actor.optim.min_lr_ratio=${ACTOR_MIN_LR_RATIO:-0.1}" # 最低 LR 比例 0.1（衰减至 2e-7）。
     )
 fi
-if [[ "$mode" == prefill ]]; then
+if [[ "$mode" != stream_forward ]]; then
+    # Any B800 validation batch can contain scheduled prefill rows and needs sampled actions.
     ARGS+=("actor_rollout_ref.rollout.calculate_log_probs=true" "actor_rollout_ref.rollout.val_kwargs.do_sample=true")
 fi
 

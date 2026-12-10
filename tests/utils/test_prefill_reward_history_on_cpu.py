@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import importlib
 import json
 import sys
+import wave
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -30,7 +32,7 @@ def modules():
         yield importlib.import_module("verl_omni_ext.plugins.scheme01.b800_context_dataset")
 
 
-def test_dataset_preserves_prior_reply_text(modules):
+def test_mixed_manifest_selects_prefill_per_row(modules, tmp_path):
     ds = modules
     spans = [
         dict(role="assistant", start_time=0, end_time=.96, text="好。"),
@@ -39,21 +41,72 @@ def test_dataset_preserves_prior_reply_text(modules):
         dict(role="assistant", start_time=2.88, end_time=3.2, text="未来"),
     ]
     # The live origin is 2880 ms; the original causal prefix is four units.
-    event = {"id": "sample", "gt": {"opportunities": [{"start_ms": 4000, "end_ms": 4600}]},
-             "scheme01_input": {"case": {"prior_turn_spans": spans}}}
-    base_row = {"event": event, "raw_prompt": [{"content": [{"audio": np.zeros(80000, dtype=np.float32)}]}],
-                "duplex_meta": {"scheme01_input_schema": "native", "scheme01_source": {
-                    "sample_id": "sample", "unit_audio_sha256": ["hash"] * 6}}}
-    context = object.__new__(ds.Scheme01B800ContextDataset)
-    context._system_prompt = "system"
-    with patch.object(ds.Scheme01B800Dataset, "__getitem__", return_value=base_row):
-        meta = context[0]["duplex_meta"]
+    with (EXT / "prior_episode_minimal_x16.jsonl").open(encoding="utf-8") as f:
+        event = json.loads(next(f))
+    pcm = np.arange(80000, dtype="<i2").tobytes()
+    with wave.open(str(tmp_path / "episode.wav"), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(pcm)
+    case = event["scheme01_input"]["case"]
+    case.update(audio="episode.wav", pcm_sha256=hashlib.sha256(pcm).hexdigest(), last_user_end_ms=4600, resume_unit=4)
+    event["gt"]["opportunities"][0].update(start_ms=4000, end_ms=4600, event_annotation={})
+    path = tmp_path / "mixed.jsonl"
+    with path.open("w", encoding="utf-8") as f:
+        for i, fields in enumerate(({}, {"prior_turn_spans": spans}, {"prior_turn_spans": []}, {"prior_turn_spans": None})):
+            case.pop("prior_turn_spans", None)
+            case.update(fields)
+            event["id"] = case["id"] = f"sample-{i}"
+            f.write(json.dumps(event) + "\n")
+    assert ds.Scheme01B800ContextDataset is ds.Scheme01B800Dataset
+    dataset = ds.Scheme01B800Dataset(path)
+    from torch.utils.data import DataLoader, Subset
+    plain, context, empty = next(iter(DataLoader(Subset(dataset, range(3)), batch_size=3, collate_fn=list)))
+    with pytest.raises(ValueError, match="sample-3: prior_turn_spans must be a list"):
+        dataset[3]
+    from verl_omni_ext.features.fullduplex.rollout_input import DuplexRolloutInput
+    from verl_omni_ext.features.fullduplex.rollout.reply_meta import get_reply_meta_builder
+    assert [DuplexRolloutInput.from_sidecar(r["duplex_meta"], SimpleNamespace(), request_id="test").replay
+            for r in (plain, context, empty)] == ["audio_rows", "scheduled_appends", "scheduled_appends"]
+    plain_meta, meta = plain["duplex_meta"], context["duplex_meta"]
+    builder = get_reply_meta_builder("duplex_audio")
+    assert builder is get_reply_meta_builder("duplex_audio_prefill")
+    with pytest.raises(ValueError, match="requires sampled rollout actions"):
+        builder([], None, {}, .96, duplex_meta=meta)
+    assert "prior_turns" not in plain_meta and empty["duplex_meta"]["prior_turns"] == []
+    full_audio = plain["raw_prompt"][-1]["content"][0]["audio"]
+    assert len(full_audio) == 80000
+    np.testing.assert_array_equal(context["raw_prompt"][-1]["content"][0]["audio"], full_audio[46080:])
+    assert plain_meta["scheme01_source"]["shared_prefix_units"] == 4
+    assert meta["scheme01_source"]["shared_prefix_units"] == 1
     assert [row["text"] for row in meta["prior_turns"] if "text" in row] == ["好。"]
     assert ds.prior_reply_units(spans, 0) == []
     assert meta["scheme01_source"]["episode_offset_ms"] == 2880
     history = meta["prior_reply_units"]
     assert "".join(row["out_text"] for row in history) == "好。"
     assert "".join(row.get("annotated_out_text", row["out_text"]) for row in history) == "好。AB"
+
+    for sidecar in (plain_meta, meta):
+        prefix = sidecar["scheme01_source"]["shared_prefix_units"]
+        sample_id = sidecar["scheme01_source"]["sample_id"]
+        timeline = [dict(unit_idx=i, token_ids=[248088], decision="listen", out_text="") for i in range(prefix)]
+        timeline.append(dict(unit_idx=prefix, token_ids=[248089, 123, 99], decision="speak", out_text="答"))
+        req = dict(sample_id=sample_id, member=0, group_size=8, policy_version=0, sampling_enabled=True)
+        if sidecar is meta:
+            req["context_appends"] = [
+                dict(kind="live", force_listen=i < prefix, input_ids=[10], audio_spans=[], prompt_length=6*(i+1),
+                     sampled_ids=row["token_ids"], sampled_log_probs=[-.25]*len(row["token_ids"]),
+                     sampled_trainable=[i >= prefix]*len(row["token_ids"]))
+                for i, row in enumerate(timeline)
+            ]
+        result, = builder(timeline, None, {"turn_eos_token_id": 99, "speak_token_id": 248089}, .96,
+                          duplex_meta=sidecar, request_meta=req)
+        assert result["scheme01"]["stop_unit"] == prefix
+        assert result["scheme01"]["ground_truth"] == sidecar["scheme01_source"]["ground_truth"]
+        assert result.get("episode_offset_ms") == (2880 if sidecar is meta else None)
+        if sidecar is meta:
+            assert [a["token_id"] for a in result["actions"] if a["trainable"]] == [248089, 123, 99]
+            assert all(a["logprob"] == -.25 for a in result["actions"])
+
 
 def test_minimal_prefill_manifest_history(modules):
     ds = modules

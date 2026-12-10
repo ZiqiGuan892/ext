@@ -5,13 +5,14 @@ import hashlib
 from copy import deepcopy
 
 from verl_omni_ext.data.duplex_b800_dataset import B800Dataset
+from .b800_context import apply_context_prefill
 from .system_prompt import load_system_prompt
 
 _UNIT_SAMPLES = 15360  # 960 ms at 16 kHz
 
 
 class Scheme01B800Dataset(B800Dataset):
-    """Send the full validated source waveform. The rollout decides when to stop."""
+    """Read B800 rows. Presence of case.prior_turn_spans (including []) selects context prefill."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -51,4 +52,6 @@ class Scheme01B800Dataset(B800Dataset):
             ],
             "unit_audio_sha256_scope": "source_waveform_float32_15360_samples",
         }
+        if "prior_turn_spans" in case:
+            return apply_context_prefill(row, index, case["prior_turn_spans"])
         return row

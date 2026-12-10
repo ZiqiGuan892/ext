@@ -33,7 +33,7 @@ def config(*args, **env):
 
 @pytest.mark.parametrize("mode,dataset,builder,scorer,trainer,precompute", [
     ("b800", "Scheme01B800Dataset", "duplex_audio", "duplex_audio_reward", "duplex_audio_sync", "1"),
-    ("prefill", "Scheme01B800ContextDataset", "duplex_audio_prefill", "duplex_audio_reward", "duplex_audio_sync", "1"),
+    ("prefill", "Scheme01B800Dataset", "duplex_audio", "duplex_audio_reward", "duplex_audio_sync", "1"),
     ("stream_forward", "DuplexNQNADataset", "default", "stream_reward", "omni_sync", "0"),
 ])
 def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
@@ -45,11 +45,13 @@ def test_recipe(mode, dataset, builder, scorer, trainer, precompute):
     assert cfg["trainer.n_gpus_per_node"] == "16"
     assert cfg["actor_rollout_ref.rollout.agent.num_workers"] == "4"
     assert cfg["++ray_kwargs.ray_init.runtime_env.env_vars.HUANYU_USE_PRECOMPUTE"] == f'"{precompute}"'
+    if mode in ("b800", "prefill"):
+        assert cfg["actor_rollout_ref.rollout.calculate_log_probs"] == "true"
+        assert cfg["actor_rollout_ref.rollout.val_kwargs.do_sample"] == "true"
     if mode == "prefill":
         assert cfg["data.train_files"].endswith("/train_prefill.jsonl']")
         assert cfg["data.val_files"].endswith("/valid_prefill.jsonl']")
         assert cfg["data.shuffle"] == "false"
-        assert cfg["actor_rollout_ref.rollout.calculate_log_probs"] == "true"
     elif mode == "stream_forward":
         assert cfg["data.train_files"].endswith("/duplex_aqa")
         assert cfg["reward.reward_model.enable"] == "false"
