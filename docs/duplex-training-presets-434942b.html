@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双工训练 · 三种启动模式配置对照</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #182d34; --muted: #4e6469; --accent: #095c53;
+      --rule: #c9d6d3; --paper: #fbfcfa; --tint: #eaf2ef;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper);
+      font: 16px/1.65 "Source Sans 3", "Microsoft YaHei", "PingFang SC", sans-serif; }
+    main { max-width: 1180px; margin: auto; padding: 48px clamp(16px, 5vw, 68px) 56px; }
+    header { padding: 16px 0 22px; border-top: 5px solid var(--accent); border-bottom: 1px solid var(--rule); }
+    h1, h2 { line-height: 1.25; text-wrap: balance; }
+    h1 { margin: 9px 0 12px; font-size: clamp(1.8rem, 4vw, 3rem); letter-spacing: -.04em; }
+    h2 { margin: 0 0 14px; font-size: 1.4rem; }
+    header p, section p { margin: 8px 0; }
+    .meta, footer { color: var(--muted); font-size: .88rem; }
+    section { margin: 34px 0; }
+    code { font: .9em/1.5 "IBM Plex Mono", Consolas, "Microsoft YaHei", monospace; overflow-wrap: anywhere; }
+    a { color: var(--accent); text-underline-offset: 3px; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .scroll { overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; background: white; }
+    table { border-collapse: separate; border-spacing: 0; width: 100%; }
+    th, td { text-align: left; vertical-align: top; padding: 11px 15px; }
+    thead th { background: var(--ink); color: white; vertical-align: middle; font-weight: 600; }
+    tbody th { font-weight: 600; }
+    tbody tr + tr > * { border-top: 1px solid var(--rule); }
+    tbody tr:nth-child(even) { background: #f4f7f5; }
+    #modes { min-width: 650px; table-layout: fixed; }
+    #modes th:first-child { width: 15%; }
+    #modes thead code { font-size: .94rem; }
+    #common tbody th { width: 24%; }
+    .notes { margin: 14px 0 0; padding: 10px 16px; border-left: 3px solid var(--accent); background: var(--tint); }
+    footer { border-top: 1px solid var(--rule); padding-top: 16px; }
+    @media (max-width: 680px) {
+      main { padding-top: 18px; } th, td { padding: 9px 10px; }
+      #modes tr > :first-child { position: sticky; left: 0; background: white; border-right: 1px solid var(--rule); }
+      #modes thead tr > :first-child { background: var(--ink); }
+      #modes tbody tr:nth-child(even) > :first-child { background: #f4f7f5; }
+      #common tbody th { width: 29%; }
+    }
+    @page { size: A4 landscape; margin: 14mm; }
+    @media print {
+      body { background: white; font-size: 10pt; }
+      main { padding: 0; max-width: none; }
+      header { padding: 5px 0 10px; } h1 { font-size: 23pt; } h2 { break-after: avoid; }
+      section { margin: 14px 0; }
+      .scroll { overflow: visible; border-radius: 0; }
+      #modes { min-width: 0; } th, td { padding: 5px 9px; }
+      thead { display: table-header-group; }
+      thead th { background: white; color: black; border-bottom: 2px solid #607470; }
+      tr, .notes { break-inside: avoid; }
+      section[aria-labelledby="common-title"] { break-before: page; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="meta"><code>run_duplex_audio_train.sh</code> · <code>duplex_prefill</code> · <a href="https://github.com/ZiqiGuan892/ext/blob/434942b/verl_omni_ext/run_duplex_audio_train.sh">查看脚本 434942b</a></div>
+      <h1>双工训练的三种启动模式</h1>
+      <p>普通 B800 和 prefill 共用同一套训练配置，默认读取不同的 JSONL。流式 AQA 沿用相同的 Actor 权重和训练预算，使用在线音频编码和 <code>stream_reward</code>。</p>
+    </header>
+
+    <section aria-labelledby="modes-title">
+      <h2 id="modes-title">入口差异</h2>
+      <div class="scroll" role="region" aria-labelledby="modes-title" tabindex="0">
+        <table id="modes" aria-labelledby="modes-title">
+          <thead><tr><th scope="col">配置</th><th scope="col"><code>--mode=b800</code><br>默认入口</th><th scope="col"><code>--mode=prefill</code><br>上下文预填充</th><th scope="col"><code>--mode=stream_forward</code><br>流式 AQA</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">训练集</th><td><code>train.jsonl</code></td><td><code>train_prefill.jsonl</code></td><td><code>duplex_aqa/</code></td></tr>
+            <tr><th scope="row">验证集</th><td><code>valid.jsonl</code></td><td><code>valid_prefill.jsonl</code></td><td>默认使用训练目录</td></tr>
+            <tr><th scope="row">Dataset</th><td><code>Scheme01B800Dataset</code></td><td><code>Scheme01B800Dataset</code></td><td><code>DuplexNQNADataset</code></td></tr>
+            <tr><th scope="row">音频处理</th><td>通过 TQ 复用 rollout 的音频 embedding</td><td>通过 TQ 复用 rollout 的音频 embedding</td><td>在线编码</td></tr>
+            <tr><th scope="row">奖励</th><td>b02 HTTP</td><td>b02 HTTP，使用同一份客户端配置</td><td><code>stream_reward</code>，默认 <code>verifier</code></td></tr>
+            <tr><th scope="row">回复构造器</th><td><code>duplex_audio</code></td><td><code>duplex_audio</code></td><td><code>default</code></td></tr>
+            <tr><th scope="row">Trainer</th><td><code>duplex_audio_sync</code></td><td><code>duplex_audio_sync</code></td><td><code>omni_sync</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>B800 数据根目录为 <code>/opt/huawei/dataset/workspace_lyj_guiyang/0328/huanyu_rl_share_20261117/</code>。流式 AQA 的默认数据目录为 <code>/opt/huawei/dataset/ccb_data/data/omni/duplex_aqa</code>。</p>
+      <div class="notes">
+        <p><strong>B800 按样本选择 prefill。</strong> <code>scheme01_input.case.prior_turn_spans</code> 缺失时走普通双工；字段为列表时启用 prefill，空列表 <code>[]</code> 表示没有历史轮次。</p>
+        <p><strong>流式 AQA 的资源。</strong> 默认规则评分与 Actor 共用资源。设置 <code>STREAMING_REWARD_SCORER=llm</code> 时，默认额外使用 1 个 16 卡奖励节点。该入口使用独立的实验名和 checkpoint 目录，并在启动时准备 Ascend 与 jemalloc 环境。</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="common-title">
+      <h2 id="common-title">三种模式共用的默认配置</h2>
+      <div class="scroll">
+        <table id="common" aria-labelledby="common-title">
+          <thead><tr><th scope="col">项目</th><th scope="col">脚本默认值</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Actor 与 worker 权重</th><td><code>MODEL_PATH</code> 与 <code>Q36_CKPT_DIR</code> 均指向 <code>/opt/huawei/dataset/qwen35_ckpt_lyj_guiyang/omni/sft_1021_stage1/2000</code></td></tr>
+            <tr><th scope="row">计算资源</th><td><strong>1 节点 × 16 NPU</strong>，rollout TP 为 4，agent worker 为 4 个</td></tr>
+            <tr><th scope="row">Batch</th><td>GBS 为 8，PPO mini batch 为 8，每卡 PPO 与 logprob micro batch 均为 1</td></tr>
+            <tr><th scope="row">Rollout</th><td>每个训练样本采样 8 次，<code>max_num_seqs=8</code>，<code>max_units=1200</code></td></tr>
+            <tr><th scope="row">Token 预算</th><td>rollout 的 <code>prompt_length</code>、<code>max_model_len</code>、<code>max_num_batched_tokens</code> 均为 8192</td></tr>
+            <tr><th scope="row">训练与验证采样</th><td><code>temperature=0.7</code>，<code>top_k=100</code>，<code>top_p=0.8</code>。训练重复惩罚为 1.0；验证开启采样，每个样本采样 1 次。</td></tr>
+            <tr><th scope="row">优化</th><td>GRPO 优势估计，GSPO loss；学习率 <code>2e-6</code>，cosine 调度，预热 3 步，weight decay 为 0</td></tr>
+            <tr><th scope="row">精度与回放</th><td>BF16，eager，<code>HUANYU_PRECISION_PROFILE=full</code>。开启原始 rollout logprob，关闭 prefix caching 和 rollout correction bypass。</td></tr>
+            <tr><th scope="row">Offload</th><td>Actor 参数 offload 关闭，优化器 offload 开启</td></tr>
+            <tr><th scope="row">训练与验证调度</th><td><strong>默认总步数为 1</strong>，epoch 上限为 3。<code>data.shuffle=false</code>，<code>val_before_train=false</code>，<code>test_freq=5</code>，<code>save_freq=25</code>。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <footer><strong>验证范围</strong>　三个入口均已执行 <code>--dry-run</code> 并逐项比对默认参数。CPU 回归通过 78 项，2 项媒体测试因缺少 PyAV 跳过。本版本尚未在 NPU 上运行训练。</footer>
+  </main>
+</body>
+</html>
