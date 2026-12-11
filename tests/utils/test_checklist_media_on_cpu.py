@@ -63,6 +63,16 @@ def test_decode_masked_checklist_media(tmp_path, monkeypatch, per_view):
         assert piece["first_sample"] == begin and piece["sample_rate"] == rate
         np.testing.assert_array_equal(piece["pcm"], pcm[begin:end].astype(np.float32) / 32768)
 
+    if per_view:
+        windows = {"demo": {"video": [[400, 590], [1100, 1240], [1970, 2050]]}}
+        fine = ChecklistOmniDataset(converted, view="video_audio", unit_ms=320, media_root=tmp_path,
+                                    availability=windows, decode_media=True)
+        sample, = next(iter(make_checklist_dataloader(fine)))
+        vision = [(u["index"], u["video"][0]["timestamp_ms"]) for u in sample["units"] if "video" in u]
+        assert vision == [(2, 400), (5, 1200), (7, 2000)]
+        audio = [p["pcm"] for u in sample["units"] for p in u.get("audio", [])]
+        np.testing.assert_array_equal(np.concatenate(audio), pcm.astype(np.float32) / 32768)
+
     (tmp_path / "track.mp4").unlink()
     audio_view = ChecklistOmniDataset(converted, view="audio_text", decode_media=True, media_root=tmp_path,
                               availability=availability, unit_ms=600)

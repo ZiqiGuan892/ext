@@ -100,10 +100,11 @@ def _video_frames(path, requests):
             yield candidate
 
 
-def decode_units(units, media_root: Path):
+def decode_units(units, media_root: Path, *, video_unit_ms=None):
     """Return selected units with PCM samples and at most one timestamped RGB frame each.
 
-    Units use nonoverlapping half-open intervals on a common clock. Absence of
+    A video reference can cover earlier audio units in the same visual window.
+    Deliver its last frame on the unit that closes the window. Absence of
     a selected sample/frame leaves the modality absent. WAV clips retain their
     source sample rate. Each distinct requested file is opened once per call.
     """
@@ -113,7 +114,12 @@ def decode_units(units, media_root: Path):
         result.append({key: [] if key in files else value for key, value in unit.items()})
         for modality, tracks in files.items():
             for ref in unit.get(modality, ()):
-                if not unit["start_ms"] <= ref["start_ms"] < ref["end_ms"] <= unit["end_ms"]:
+                start = unit["start_ms"]
+                if modality == "video" and video_unit_ms is not None:
+                    start = start // video_unit_ms * video_unit_ms
+                    if unit["end_ms"] != min(start + video_unit_ms, units[-1]["end_ms"]):
+                        raise ValueError(f"video assigned before its window closes at unit {unit['index']}")
+                if not start <= ref["start_ms"] < ref["end_ms"] <= unit["end_ms"]:
                     raise ValueError(f"{modality} interval outside unit {unit['index']}: {ref}")
                 tracks[Path(media_root) / ref["path"]].append((index, ref))
     for path, requests in files["audio"].items():

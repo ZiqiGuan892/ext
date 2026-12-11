@@ -65,11 +65,11 @@ def test_clock_intersections_and_character_availability(convert):
     assert timeline["from"] == "omni_units"
     units = timeline["units"]
     assert (len(units), units[-1]["end_ms"]) == (53, 50000)
-    assert timeline["text_alignment"] == "weighted_char_onset"
+    assert timeline["text_alignment"] == "segment_end"
     # At the text cutoff retain only complete characters inside the available interval.
     assert [(u["index"], t["speaker"], t["text"]) for u in units for t in u["inputs"].get("text", [])] == [
         (0, "user", "boundary"), (20, "peer", "all three"),
-        (30, "user", "cro"), (31, "user", "sses text c"),
+        (31, "user", "crosses text c"),
     ]
     assert units[10]["inputs"]["audio"] == [{"path": "track.wav", "start_ms": 10000, "end_ms": 10560}]
     assert units[20]["inputs"]["video"] == [{"path": "track.mp4", "start_ms": 20000, "end_ms": 20160}]
@@ -82,7 +82,7 @@ def test_clock_intersections_and_character_availability(convert):
             assert u["views"][view] == [m for m in view.split("_") if m in u["inputs"]]
 
 
-def test_character_onset_uses_original_recording_clock(convert):
+def test_whole_segment_arrives_in_its_last_overlapping_unit(convert):
     row = source_row()
     row["messages"][1]["segments"] = [
         dict(speaker="user", start_time=47.5, end_time=49.0, text="停，不用念了，"),
@@ -90,10 +90,10 @@ def test_character_onset_uses_original_recording_clock(convert):
     ]
     units = convert(row)["messages"][-1]["units"]
     assert [[(t["speaker"], t["text"]) for t in u["inputs"].get("text", [])] for u in units[49:52]] == [
-        [("user", "停，不")], [("peer", "A1"), ("user", "用念了，")], [],
+        [], [("peer", "A1")], [("user", "停，不用念了，")],
     ]
-    assert units[49]["inputs"]["text"][0]["end_ms"] > units[49]["end_ms"]
-    assert units[50]["inputs"]["text"][-1]["end_ms"] == 49000
+    assert units[51]["inputs"]["text"][0]["start_ms"] == 47500
+    assert units[51]["inputs"]["text"][0]["end_ms"] == 49000
 
 
 def test_gap_inside_one_unit_does_not_join_separate_fragments(convert):
@@ -103,6 +103,55 @@ def test_gap_inside_one_unit_does_not_join_separate_fragments(convert):
     assert [(p["text"], p["start_ms"], p["end_ms"]) for p in unit["inputs"]["text"]] == [
         ("a", 0, 200), ("cd", 400, 800),
     ]
+
+
+@pytest.mark.parametrize(("horizon", "last"), [(2.24, 6), (2.56, 7), (2.88, 8)])
+def test_320ms_dataset_delivers_completed_segments_and_visual_windows(convert, tmp_path, horizon, last):
+    from data.checklist_dataset import ChecklistOmniDataset, make_checklist_dataloader
+    from data.checklist_schema import iter_view_rows
+
+    row = source_row()
+    row["messages"][1]["segments"] = [
+        dict(speaker="user", start_time=.12, end_time=.96, text="第一句"),
+        dict(speaker="peer", start_time=.95, end_time=1.55, text="第二句"),
+        dict(speaker="user", start_time=1.3, end_time=1.6, text="第三句"),
+    ]
+    row["messages"][2]["segments"] = [dict(start_time=.1, end_time=.64, text="历史回复")]
+    row["cut"]["t"] = 2.1
+    row["checklist"]["timing"][0]["params"] = {"s": 2.1, "e": horizon}
+    path = tmp_path / "views.jsonl"
+    write_rows(path, iter_view_rows(row))
+    # Both windows have observations earlier than the 320 ms slot that emits them.
+    available = {"clock-example": {"video": [[10, 80], [400, 570], [980, 1050], [2000, 2100]]}}
+    small = ChecklistOmniDataset(path, unit_ms=320, availability=available)
+    large = ChecklistOmniDataset(path, unit_ms=960, availability=available)
+    samples, = make_checklist_dataloader(small, batch_size=7)
+    for index, sample in enumerate(samples):
+        view = sample["view"].split("_")
+        units = sample["units"]
+        assert [u["start_ms"] for u in units] == list(range(0, round(horizon * 1000), 320))
+        assert all(set(u) - CLOCK_KEYS <= set(view) for u in units)
+        assert [key for key in units[2] if key not in CLOCK_KEYS] == [
+            key for key in ("audio", "video", "text") if key in view
+        ]
+        if "audio" in view:
+            assert all([(s["start_ms"], s["end_ms"]) for s in u["audio"]] ==
+                       [(u["start_ms"], u["end_ms"])] for u in units)
+        if "video" in view:
+            assert [u["index"] for u in units if "video" in u] == [2, 5, last]
+            assert [u["video"] for u in units if "video" in u] == [
+                u["video"] for u in large[index]["units"] if "video" in u
+            ]
+        if "text" in view:
+            assert [(u["index"], t["text"]) for u in units for t in u.get("text", [])] == [
+                (2, "第一句"), (4, "第二句"), (4, "第三句"),
+            ]
+        prior = sample["context_prefill"]["prior_units"]
+        live = sample["context_prefill"]["live_units"]
+        assert [u["index"] for u in prior + live] == list(range(len(units)))
+        assert [(u["index"], u["out_text"]) for u in prior if u["out_text"]] == (
+            [(1, "历史回复")] if "text" in view else []
+        )
 
 
 def test_prefill_uses_only_spoken_history_and_keeps_the_target_utterance(convert, tmp_path):
@@ -183,6 +232,8 @@ def test_legacy_grouped_dataset_recovers_missing_prefill(convert, tmp_path):
     expected = raw["messages"][-1]["context_prefill"]["prior_reply_units"]
     assert [u["out_text"] for u in sample["context_prefill"]["prior_units"]] == [u["out_text"] for u in expected]
     assert sample["units"][0]["audio"][0]["start_ms"] == 100
+    with pytest.raises(ValueError, match="stored clock is 1000 ms"):
+        ChecklistOmniDataset(src, unit_ms=320)
 
 
 def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
@@ -200,7 +251,6 @@ def test_disjoint_slices_keep_gaps_and_extend_past_scoring_window(convert):
 
 def test_convert_pilots_via_cli(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(EXT))
-    from transform import _alloc_unit_texts
 
     sources = sorted(EXT.glob("checklist_pilot_*_10.jsonl"))
     published = EXT / "checklist_views_30.jsonl"
@@ -256,10 +306,9 @@ def test_convert_pilots_via_cli(tmp_path, monkeypatch):
                 continue
             for si, segment in enumerate(msg["segments"]):
                 actual = by_segment.pop((mi, si), [])
-                reference = _alloc_unit_texts([{"from": "user", "segments": [segment]}],
-                                              len(units), timeline["unit_ms"] / 1000, None)
-                assert actual == [(u["i"], segment["speaker"], u["user"]) for u in reference if u["user"]]
-                assert "".join(text for _, _, text in actual) == segment["text"]
+                last_unit = (round(segment["end_time"] * 1000) - 1) // timeline["unit_ms"]
+                expected = [(last_unit, segment["speaker"], segment["text"])] if segment["text"].strip() else []
+                assert actual == expected
         assert not by_segment
 
 
@@ -319,7 +368,15 @@ def test_materialized_release_matches_all_online_views(tmp_path, monkeypatch):
     assert convert_files([source], rebuilt) == (30, 210)
     assert rebuilt.read_bytes().splitlines() == release.read_bytes().splitlines()
 
-    old = ChecklistOmniDataset(source)
+    # Rebuild the grouped reference from source. The published v1 timeline
+    # otherwise retains its historical character-onset allocation on read.
+    from data.checklist_schema import convert_row
+    grouped = tmp_path / "grouped.jsonl"
+    sources = [json.loads(line) for line in source.read_bytes().splitlines()]
+    for row in sources:
+        row["messages"].pop()
+    write_rows(grouped, [convert_row(row) for row in sources])
+    old = ChecklistOmniDataset(grouped)
     offline = ChecklistOmniDataset(release)
     assert len(old) == len(offline) == 210
     rows = [json.loads(line) for line in release.read_bytes().splitlines()]

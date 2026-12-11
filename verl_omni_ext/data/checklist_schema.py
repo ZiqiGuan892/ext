@@ -4,9 +4,9 @@ import math
 from pathlib import Path
 
 if "." in __package__:
-    from ..transform import _alloc_unit_texts, weighted_char_spans
+    from ..transform import weighted_char_spans
 else:  # Standalone checklist conversion with the ext directory on sys.path.
-    from transform import _alloc_unit_texts, weighted_char_spans
+    from transform import weighted_char_spans
 
 SCHEMA = "checklist_omni_views_v1"
 VIEW_SCHEMA = "checklist_omni_view_v1"
@@ -20,6 +20,12 @@ VIEWS = {
     "video_audio": ("video", "audio"),
     "video_audio_text": ("video", "audio", "text"),
 }
+
+
+def _unit_modalities(view, unit_ms):
+    if unit_ms == 320:
+        return tuple(name for name in ("audio", "video", "text") if name in VIEWS[view])
+    return VIEWS[view]
 
 
 def _ms(seconds):
@@ -81,29 +87,29 @@ def _annotations(row, with_text):
 
 
 def _add_unit_text(units, events, unit_ms, available):
-    """Group each source segment by the unit containing each character's estimated onset."""
-    unit_seconds = unit_ms / 1000
+    """Deliver a transcript at segment end. Optional masks still hide unavailable characters."""
     for event in events:
+        inputs = units[(event["end_ms"] - 1) // unit_ms]["inputs"]
+        if available is None:
+            inputs.setdefault("text", []).append(event)
+            continue
         fragment = None
-        previous_index = None
         for ch, onset, end in weighted_char_spans(
             event["text"], event["start_ms"] / 1000, event["end_ms"] / 1000
         ):
             # Keep sub-ms precision for masking so a hidden character cannot round into view.
             left_ms, right_ms = round(onset * 1000, 9), round(end * 1000, 9)
-            if available is not None and not any(a <= left_ms and right_ms <= b for a, b in available):
+            if not any(a <= left_ms and right_ms <= b for a, b in available):
                 fragment = None
                 continue
-            index = int(onset / unit_seconds)  # Same user-ASR rule as transform._alloc_unit_texts.
-            if fragment is None or index != previous_index:
+            if fragment is None:
                 fragment = dict(
                     message_index=event["message_index"], segment_index=event["segment_index"],
                     speaker=event["speaker"], text="", start_ms=round(left_ms),
                 )
-                units[index]["inputs"].setdefault("text", []).append(fragment)
+                inputs.setdefault("text", []).append(fragment)
             fragment["text"] += ch
             fragment["end_ms"] = round(right_ms)
-            previous_index = index
     for unit in units:
         if "text" in unit["inputs"]:
             unit["inputs"]["text"].sort(key=lambda part: part["start_ms"])
@@ -193,13 +199,15 @@ def checklist_prefill(row, unit_ms, *, with_text=True):
             reply = _prior_reply(segment, offset_ms)
             if reply is not None:
                 spans.append(reply)
-    assistant = [span for span in spans if span["role"] == "assistant"]
-    history = _alloc_unit_texts([{"from": "asst", "segments": assistant}], first_live,
-                                unit_ms / 1000, offset_ms / 1000)
+    history = [{"out_text": ""} for _ in range(first_live)]
+    for span in spans:
+        if span["role"] == "assistant":
+            index = (_ms(span["end_time"]) - 1) // unit_ms
+            history[index]["out_text"] += span["text"]
     return dict(target_onset_ms=target_ms, episode_offset_ms=offset_ms,
                 target_live_ms=target_ms - offset_ms, shared_prefix_units=causal_units - first_live,
                 lookahead_ms=lookahead_ms, prior_turn_spans=spans,
-                prior_reply_units=[{"out_text": u["asst"]} for u in history])
+                prior_reply_units=history)
 
 
 def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view=None):
@@ -219,7 +227,7 @@ def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view
     if not isinstance(availability, dict) or set(availability) - {"text", "audio", "video"}:
         raise ValueError("availability keys must be text, audio, or video")
     ranges = {key: _intervals(value) for key, value in availability.items()}
-    modalities = VIEWS[view] if view is not None else VIEWS["video_audio_text"]
+    modalities = _unit_modalities(view or "video_audio_text", unit_ms)
     horizon, events = _annotations(row, "text" in modalities)
     tracks = _media_tracks(row, media_root, modalities)
     for key in ("audio", "video"):
@@ -241,7 +249,11 @@ def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view
         for i, start in enumerate(range(0, horizon, unit_ms))
     ]
     coverage_source = {}
+    # 320 ms audio shares a single visual observation across a triplet.
+    # Existing custom single-grid manifests retain their original video cadence.
+    video_unit_ms = 960 if unit_ms == 320 else unit_ms
     for modality, (path, bounds) in tracks.items():
+        window_ms = video_unit_ms if modality == "video" else unit_ms
         if modality in ranges:
             coverage_source[modality] = "explicit_intervals"
         else:
@@ -249,9 +261,10 @@ def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view
         for begin, end in ranges.get(modality, [bounds if bounds is not None else (0, horizon)]):
             if begin == end:
                 continue
-            for i in range(begin // unit_ms, (end - 1) // unit_ms + 1):
-                unit = units[i]
-                part = dict(path=path, start_ms=max(unit["start_ms"], begin), end_ms=min(unit["end_ms"], end))
+            for start in range(begin // window_ms * window_ms, end, window_ms):
+                stop = min(start + window_ms, horizon)
+                unit = units[(stop - 1) // unit_ms]
+                part = dict(path=path, start_ms=max(start, begin), end_ms=min(stop, end))
                 unit["inputs"].setdefault(modality, []).append(part)
 
     _add_unit_text(units, events, unit_ms, ranges.get("text"))
@@ -259,8 +272,8 @@ def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view
     if view is None:
         for unit in units:
             unit["views"] = {
-                name: [m for m in allowed if m in unit["inputs"]]
-                for name, allowed in VIEWS.items()
+                name: [m for m in _unit_modalities(name, unit_ms) if m in unit["inputs"]]
+                for name in VIEWS
             }
     else:
         for unit in units:
@@ -268,7 +281,7 @@ def build_timeline(row, *, unit_ms=960, media_root=None, availability=None, view
             unit.update((m, inputs[m]) for m in modalities if m in inputs)
     return dict(
         schema=SCHEMA if view is None else VIEW_SCHEMA, unit_ms=unit_ms, end_ms=horizon,
-        media_coverage_source=coverage_source, text_alignment="weighted_char_onset",
+        media_coverage_source=coverage_source, text_alignment="segment_end", video_unit_ms=video_unit_ms,
         context_prefill=checklist_prefill(row, unit_ms, with_text="text" in modalities), units=units,
     )
 
@@ -297,7 +310,10 @@ def select_view_units(message, view):
         inputs = unit["inputs"]
         if inputs.keys() - VIEWS["video_audio_text"]:
             raise ValueError(f"unrecognized modality at unit {index}")
-        allowed = [name for name in VIEWS[view] if name in inputs]
+        # Old grouped manifests also accepted a 320 ms single clock, with
+        # their original video-first field order saved in each view mask.
+        order = _unit_modalities(view, step) if "video_unit_ms" in message else VIEWS[view]
+        allowed = [name for name in order if name in inputs]
         if unit["views"].get(view) != allowed:
             raise ValueError(f"stored {view} mask disagrees with available inputs at unit {index}")
         item = {"index": index, "start_ms": start, "end_ms": stop}

@@ -48,7 +48,8 @@ class ChecklistOmniDataset(Dataset):
     """Build units and the prior/live split from one raw modality view on access.
 
     See CHECKLIST_INPUT.md for speaker, media coverage and empty-unit semantics.
-    Older manifests with precomputed timelines use their stored clock.
+    Raw views default to a 960 ms clock. Set unit_ms=320 for three audio
+    units per visual window. Older precomputed manifests use their stored clock.
 
     With view="all" all stored views are returned in file order. Units retain original
     timestamps even when the selected streams have no observations. `units` is the
@@ -58,12 +59,14 @@ class ChecklistOmniDataset(Dataset):
     and `target` remain on the recording clock; live units also expose a local clock.
     """
 
-    def __init__(self, path, *, view="all", decode_media=False, media_root=None, unit_ms=960, availability=None):
+    def __init__(self, path, *, view="all", decode_media=False, media_root=None, unit_ms=None, availability=None):
         if view != "all" and view not in VIEWS:
             raise ValueError(f"unknown view {view!r}; choose 'all' or one of {tuple(VIEWS)}")
         self.path = Path(path).resolve()
         self.media_root = self.path.parent if media_root is None else Path(media_root).resolve()
-        self.unit_ms = unit_ms
+        if unit_ms is not None and (type(unit_ms) is not int or unit_ms <= 0):
+            raise ValueError("unit_ms must be a positive integer")
+        self.unit_ms = 960 if unit_ms is None else unit_ms
         self.availability = availability or {}
         self.decode_media = decode_media
         self.entries = []
@@ -78,6 +81,9 @@ class ChecklistOmniDataset(Dataset):
                     raw = row.get("schema") == RAW_VIEW_SCHEMA
                     if not raw and (timeline.get("from") != "omni_units" or schema not in (SCHEMA, VIEW_SCHEMA)):
                         raise ValueError(f"{self.path}, row {number}: expected a converted checklist")
+                    if not raw and unit_ms is not None and unit_ms != timeline["unit_ms"]:
+                        raise ValueError(f"{self.path}, row {number}: stored clock is {timeline['unit_ms']} ms; "
+                                         f"use raw checklist views for unit_ms={unit_ms}")
                     if raw or schema == VIEW_SCHEMA:
                         stored_view = row.get("view")
                         if stored_view not in VIEWS:
@@ -109,7 +115,7 @@ class ChecklistOmniDataset(Dataset):
         if self.decode_media:
             from .checklist_media import decode_units
 
-            units = decode_units(units, self.media_root)
+            units = decode_units(units, self.media_root, video_unit_ms=message.get("video_unit_ms", message["unit_ms"]))
         return {
             "hashid": row["hashid"],
             "sample_id": f"{row['hashid']}:{view}",
