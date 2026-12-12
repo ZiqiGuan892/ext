@@ -52,6 +52,35 @@ def _collect_video_frames(context_msgs, timeline):
 _DUPLEX_SAMPLE_RATE_HZ = 16000
 
 
+def prior_turns(spans, full, stop_sample):
+    """Pair each completed assistant span with the preceding user audio, if any."""
+    turns = []
+    pending = None
+    for span in spans:
+        role = span["role"]
+        if role not in ("user", "assistant"):
+            raise ValueError(f"unsupported prior role {role!r}")
+        start = round(span["start_time"] * _DUPLEX_SAMPLE_RATE_HZ)
+        end = round(span["end_time"] * _DUPLEX_SAMPLE_RATE_HZ)
+        if not 0 <= start < end <= len(full):
+            raise ValueError(f"invalid prior span [{start}, {end})")
+        if start >= stop_sample:
+            continue
+        if role == "user":
+            if pending is not None:
+                turns.append({"role": "user", "audio": pending})
+            pending = full[start:min(end, stop_sample)]
+        elif end <= stop_sample:
+            # A crossing reply may contain future words. Only include completed text.
+            turn = {"role": "assistant", "text": span["text"]}
+            if pending is not None:
+                turn["audio"], pending = pending, None
+            turns.append(turn)
+    if pending is not None:
+        turns.append({"role": "user", "audio": pending})
+    return turns
+
+
 def _waveform_fingerprint(waveform, index, sample_rate=_DUPLEX_SAMPLE_RATE_HZ):
     """完整波形的确定性指纹，供 rollout 侧逐样本比对。
 

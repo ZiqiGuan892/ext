@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import numpy as np
 
-from verl_omni_ext.data.duplex_rollout_dataset import _waveform_fingerprint
+from verl_omni_ext.data.duplex_rollout_dataset import _waveform_fingerprint, prior_turns
 from verl_omni_ext.transform import _alloc_unit_texts
 
 RATE = 16_000
@@ -75,36 +75,6 @@ def reward_ground_truth(gt, offset_ms, live_prefix):
         target["resume_unit"] = live_prefix
     _shift_annotation(target.get("original") or {}, offset_s)
     return local
-
-
-def prior_turns(spans, full, stop_sample):
-    """Pair each assistant text with the preceding user audio."""
-    turns = []
-    pending = None
-    for span in spans:
-        role = span["role"]
-        if role not in ("user", "assistant"):
-            raise ValueError(f"unsupported B800 prior role {role!r}")
-        start = round(span["start_time"] * RATE)
-        end = round(span["end_time"] * RATE)
-        if not 0 <= start < end <= len(full):
-            raise ValueError(f"invalid B800 prior span [{start}, {end})")
-        if start >= stop_sample:
-            continue
-        if role == "user":
-            if pending is not None:
-                turns.append({"role": "user", "audio": pending})
-            pending = full[start:min(end, stop_sample)]
-        elif end <= stop_sample:
-            # No character timestamps at this new cut. Only completed text is
-            # demonstrably in history; forwarding a whole crossing span leaks ahead.
-            turn = {"role": "assistant", "text": span["text"]}
-            if pending is not None:
-                turn["audio"], pending = pending, None
-            turns.append(turn)
-    if pending is not None:
-        turns.append({"role": "user", "audio": pending})
-    return turns
 
 
 def prior_reply_units(spans, offset_ms):
